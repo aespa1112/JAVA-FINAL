@@ -18,9 +18,26 @@ CREATE TABLE IF NOT EXISTS accounts (
     normal_side TEXT    NOT NULL CHECK (normal_side IN ('DEBIT','CREDIT')),
     parent_id   INTEGER REFERENCES accounts(id),
     is_leaf     INTEGER NOT NULL DEFAULT 1 CHECK (is_leaf IN (0,1)),
-    enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))
+    enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    -- EAS 流動／非流動分類（v4）：CURRENT 流動、NON_CURRENT 非流動；
+    -- 權益／損益類不分類（NULL）。舊庫由 DbManager.migrateToV4 回填。
+    classification TEXT CHECK (classification IS NULL OR classification IN ('CURRENT', 'NON_CURRENT'))
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_parent ON accounts(parent_id);
+
+-- ========== 1b. 最小固定資產登記簿（v4） ==========
+CREATE TABLE IF NOT EXISTS fixed_assets (
+    id                                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_code                          TEXT    NOT NULL UNIQUE,
+    name                                TEXT    NOT NULL,
+    asset_account_code                  TEXT    NOT NULL,
+    cost_minor                          INTEGER NOT NULL CHECK (cost_minor > 0),
+    useful_life_months                  INTEGER NOT NULL CHECK (useful_life_months > 0),
+    accumulated_depreciation_account_code TEXT  NOT NULL,
+    depreciation_expense_account_code   TEXT    NOT NULL,
+    start_date                          TEXT    NOT NULL,
+    status                              TEXT    NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED'))
+);
 
 -- ========== 2. 會計期間 ==========
 CREATE TABLE IF NOT EXISTS fiscal_periods (
@@ -65,7 +82,7 @@ CREATE TABLE IF NOT EXISTS voucher_entries (
 CREATE INDEX IF NOT EXISTS idx_entries_voucher ON voucher_entries(voucher_id);
 CREATE INDEX IF NOT EXISTS idx_entries_account ON voucher_entries(account_id);
 
--- ========== 5. 審計日誌 ==========
+-- ========== 5. 審計日誌（schema v4：雜湊鏈 prev_hash/hash，見 AuditDao） ==========
 CREATE TABLE IF NOT EXISTS audit_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     action      TEXT NOT NULL,
@@ -74,7 +91,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     operator    TEXT,
     old_data    TEXT,
     new_data    TEXT,
-    created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    prev_hash   TEXT NOT NULL DEFAULT 'GENESIS',
+    hash        TEXT NOT NULL DEFAULT ''
 );
 
 -- ========== 6. FTS5 全文檢索 ==========
@@ -182,32 +201,80 @@ BEGIN
 END;
 
 -- ========== 8. 預設標準會計科目種子資料 ==========
-INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled) VALUES
-('1101', '庫存現金', 'ASSET', 'DEBIT', 1, 1),
-('1102', '銀行存款', 'ASSET', 'DEBIT', 1, 1),
-('1122', '應收帳款', 'ASSET', 'DEBIT', 1, 1),
-('1141', '預付款項', 'ASSET', 'DEBIT', 1, 1),
-('1201', '存貨', 'ASSET', 'DEBIT', 1, 1),
-('1401', '不動產、廠房及設備', 'ASSET', 'DEBIT', 1, 1),
-('2101', '短期借款', 'LIABILITY', 'CREDIT', 1, 1),
-('2121', '應付票據', 'LIABILITY', 'CREDIT', 1, 1),
-('2122', '應付帳款', 'LIABILITY', 'CREDIT', 1, 1),
-('2124', '應付薪資', 'LIABILITY', 'CREDIT', 1, 1),
-('2125', '應付稅捐', 'LIABILITY', 'CREDIT', 1, 1),
-('3101', '普通股股本', 'EQUITY', 'CREDIT', 1, 1),
-('3201', '資本公積', 'EQUITY', 'CREDIT', 1, 1),
-('3301', '保留盈餘', 'EQUITY', 'CREDIT', 1, 1),
-('3302', '本期損益', 'EQUITY', 'CREDIT', 1, 1),
-('4101', '銷貨收入', 'REVENUE', 'CREDIT', 1, 1),
-('4102', '勞務收入', 'REVENUE', 'CREDIT', 1, 1),
-('4201', '其他營業收入', 'REVENUE', 'CREDIT', 1, 1),
-('5101', '銷貨成本', 'EXPENSE', 'DEBIT', 1, 1),
-('5201', '薪資支出', 'EXPENSE', 'DEBIT', 1, 1),
-('5202', '租金支出', 'EXPENSE', 'DEBIT', 1, 1),
-('5203', '水電瓦斯費', 'EXPENSE', 'DEBIT', 1, 1),
-('5204', '郵電費', 'EXPENSE', 'DEBIT', 1, 1),
-('5205', '差旅費', 'EXPENSE', 'DEBIT', 1, 1),
-('5206', '文具用品', 'EXPENSE', 'DEBIT', 1, 1),
-('5207', '稅捐', 'EXPENSE', 'DEBIT', 1, 1),
-('5208', '折舊費用', 'EXPENSE', 'DEBIT', 1, 1),
-('5301', '雜項支出', 'EXPENSE', 'DEBIT', 1, 1);
+INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled, classification) VALUES
+('1101', '庫存現金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1102', '銀行存款', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1122', '應收帳款', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1141', '預付款項', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1201', '存貨', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1401', '不動產、廠房及設備', 'ASSET', 'DEBIT', 1, 1, 'NON_CURRENT'),
+('2101', '短期借款', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2121', '應付票據', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2122', '應付帳款', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2124', '應付薪資', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2125', '應付稅捐', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('3101', '普通股股本', 'EQUITY', 'CREDIT', 1, 1, NULL),
+('3201', '資本公積', 'EQUITY', 'CREDIT', 1, 1, NULL),
+('3301', '保留盈餘', 'EQUITY', 'CREDIT', 1, 1, NULL),
+('3302', '本期損益', 'EQUITY', 'CREDIT', 1, 1, NULL),
+('4101', '銷貨收入', 'REVENUE', 'CREDIT', 1, 1, NULL),
+('4102', '勞務收入', 'REVENUE', 'CREDIT', 1, 1, NULL),
+('4201', '其他營業收入', 'REVENUE', 'CREDIT', 1, 1, NULL),
+('5101', '銷貨成本', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5201', '薪資支出', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5202', '租金支出', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5203', '水電瓦斯費', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5204', '郵電費', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5205', '差旅費', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5206', '文具用品', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5207', '稅捐', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5208', '折舊費用', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5301', '雜項支出', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+-- ========== v4（稅務＋科目階層化）新增科目：僅新增，28 筆原有科目一字未動 ==========
+-- 統制（非末級）科目：is_leaf=0，不得直接記帳（VoucherService.validateAccountsUsable 攔截）
+('1100', '流動資產', 'ASSET', 'DEBIT', 0, 1, 'CURRENT'),
+('1120', '應收帳款（統制）', 'ASSET', 'DEBIT', 0, 1, 'CURRENT'),
+('1200', '存貨（統制）', 'ASSET', 'DEBIT', 0, 1, 'CURRENT'),
+('1500', '不動產、廠房及設備（統制）', 'ASSET', 'DEBIT', 0, 1, 'NON_CURRENT'),
+('1700', '無形資產（統制）', 'ASSET', 'DEBIT', 0, 1, 'NON_CURRENT'),
+('2120', '應付稅捐（統制）', 'LIABILITY', 'CREDIT', 0, 1, 'CURRENT'),
+('6100', '製造成本（統制）', 'EXPENSE', 'DEBIT', 0, 1, NULL),
+-- 末級科目：營業稅相關
+('1142', '進項稅額', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1143', '留抵稅額', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1144', '預付租金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1145', '預付保險費', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1146', '暫付款', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('2126', '銷項稅額', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2127', '應付營業稅', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2128', '應付所得稅', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2129', '應付費用', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2130', '預收款項', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+-- 末級科目：備抵／累計折舊／累計攤銷（抵減科目，正常方向為貸方）
+('1123', '備抵呆帳', 'ASSET', 'CREDIT', 1, 1, 'CURRENT'),
+('1202', '備抵存貨跌價損失', 'ASSET', 'CREDIT', 1, 1, 'CURRENT'),
+('1511', '累計折舊—不動產、廠房及設備', 'ASSET', 'CREDIT', 1, 1, 'NON_CURRENT'),
+('1512', '累計折舊—運輸設備', 'ASSET', 'CREDIT', 1, 1, 'NON_CURRENT'),
+('1701', '電腦軟體', 'ASSET', 'DEBIT', 1, 1, 'NON_CURRENT'),
+('1711', '累計攤銷—電腦軟體', 'ASSET', 'CREDIT', 1, 1, 'NON_CURRENT'),
+-- 末級科目：所得稅費用、呆帳／攤銷費用、存貨跌價損失
+('5102', '存貨跌價損失', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5209', '所得稅費用', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5210', '呆帳費用', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('5211', '攤銷費用', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+-- 末級科目：6xxx 製造成本
+('6101', '製造成本—直接材料', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('6102', '製造成本—直接人工', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('6103', '製造費用', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+('6201', '勞務成本', 'EXPENSE', 'DEBIT', 1, 1, NULL);
+
+-- ========== v4 階層連結：將新增末級科目掛入統制科目 ==========
+-- 注意：原有 28 筆科目之 parent_id 刻意保持 NULL（不重新掛接），以免改變既有
+-- 餘額、報表與測試行為；新科目之階層由此處建立。1401 不動產、廠房及設備維持
+-- 末級可記帳狀態，不改為統制科目；其累計折舊 1511/1512 改掛 1500 統制科目。
+UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1120') WHERE code = '1123';
+UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1200') WHERE code = '1202';
+UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1500') WHERE code IN ('1511', '1512');
+UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1700') WHERE code IN ('1701', '1711');
+UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '2120') WHERE code IN ('2126', '2127', '2128');
+UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '6100') WHERE code IN ('6101', '6102', '6103');

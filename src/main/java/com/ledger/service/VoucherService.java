@@ -111,14 +111,12 @@ public class VoucherService {
     }
 
     public Voucher createDraft(Connection conn, String voucherDate, String summary, Long reversedId, String preparer, List<VoucherEntry> entries) {
+        // 職責分離白名單：僅 MAKER（記帳員）可建立傳票草稿。ADMIN（僅人員管理）、
+        // CHECKER（審核人不得兼任制單）與 AUDITOR（唯讀）一律拒絕。
+        // 紅字沖銷草稿不經此公開方法，改由 reverse() 直接呼叫 createDraftInternal，
+        // 故此處不再保留「CHECKER 可建沖銷草稿」的例外。
         String normPreparer = SessionContext.resolveOperator(preparer);
-        OperatorRole role = OperatorRole.resolve(normPreparer);
-        if (role == OperatorRole.AUDITOR) {
-            throw new BusinessException("權限不足：查帳員（" + normPreparer + "）為唯讀身分，無權建立傳票");
-        }
-        if (reversedId == null && role == OperatorRole.CHECKER) {
-            throw new BusinessException("職責分離原則：會計師（審核人 " + normPreparer + "）不得兼任制單人建立一般傳票");
-        }
+        SessionContext.requireOperatorRole(normPreparer, OperatorRole.MAKER);
 
         try {
             return createDraftInternal(conn, voucherDate, summary, reversedId, normPreparer, entries, null, null);
@@ -222,10 +220,9 @@ public class VoucherService {
         }
 
         String normReviewer = SessionContext.resolveOperator(reviewer);
-        OperatorRole role = OperatorRole.resolve(normReviewer);
-        if (role != OperatorRole.CHECKER) {
-            throw new BusinessException("權限不足：僅會計師（審核人）有權審核過帳傳票，當前身分無此權限！");
-        }
+        // 職責分離白名單：僅 CHECKER 可審核過帳；MAKER、ADMIN、AUDITOR 一律拒絕。
+        // 拒絕訊息維持舊版措辭「僅會計師（審核人）有權審核過帳」，既有測試與 UI 依賴此措辭。
+        SessionContext.requireOperatorRole(normReviewer, "僅會計師（審核人）有權審核過帳（職責分離原則：制單人不得自行過帳）", OperatorRole.CHECKER);
 
         try {
             Voucher voucher = voucherDao.findById(conn, voucherId)
@@ -321,13 +318,9 @@ public class VoucherService {
         }
 
         String normOp = SessionContext.resolveOperator(operator);
-        OperatorRole role = OperatorRole.resolve(normOp);
-        if (role == OperatorRole.AUDITOR) {
-            throw new BusinessException("權限不足：查帳員為唯讀身分，無權進行紅字沖銷");
-        }
-        if (role == OperatorRole.MAKER) {
-            throw new BusinessException("權限不足：紅字沖銷屬於重大更正分錄，需由會計師（Bob）發起！");
-        }
+        // 職責分離白名單：紅字沖銷為重大更正分錄，僅 CHECKER 可發起；
+        // MAKER、ADMIN、AUDITOR 一律拒絕。
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
 
         try {
             Voucher origin = voucherDao.findById(conn, originId)
@@ -380,13 +373,8 @@ public class VoucherService {
 
     public void updateDraft(long voucherId, String voucherDate, String summary, String operator, List<VoucherEntry> entries) {
         String normOp = SessionContext.resolveOperator(operator);
-        OperatorRole role = OperatorRole.resolve(normOp);
-        if (role == OperatorRole.AUDITOR) {
-            throw new BusinessException("權限不足：查帳員為唯讀身分，無權修改草稿傳票");
-        }
-        if (role == OperatorRole.CHECKER) {
-            throw new BusinessException("職責分離原則：會計師（審核人）無權修改制單草稿");
-        }
+        // 職責分離白名單：僅 MAKER 可修改草稿；CHECKER、ADMIN、AUDITOR 一律拒絕。
+        SessionContext.requireOperatorRole(normOp, OperatorRole.MAKER);
 
         validateBalance(entries);
 
@@ -457,10 +445,8 @@ public class VoucherService {
 
     public void deleteDraft(long voucherId, String operator) {
         String normOp = SessionContext.resolveOperator(operator);
-        OperatorRole role = OperatorRole.resolve(normOp);
-        if (role != OperatorRole.MAKER) {
-            throw new BusinessException("權限不足：僅記帳員（制單人）有權刪除草稿傳票");
-        }
+        // 職責分離白名單：僅 MAKER 可刪除草稿（已是白名單寫法，改用中央 helper 以求一致）。
+        SessionContext.requireOperatorRole(normOp, OperatorRole.MAKER);
 
         try (Connection conn = DbManager.get()) {
             boolean originAutoCommit = conn.getAutoCommit();
@@ -488,6 +474,75 @@ public class VoucherService {
             }
         } catch (SQLException e) {
             throw new BusinessException("資料庫連線失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 作廢（VOID）傳票草稿。
+     *
+     * <p>VOID 規則（以 schema.sql 觸發器為準）：
+     * <ul>
+     *   <li>僅 DRAFT 可作廢為 VOID：觸發器 trg_voucher_status_lock 僅禁止
+     *       POSTED -&gt; 非 POSTED 與 VOID -&gt; 非 VOID，DRAFT -&gt; VOID 不受阻。</li>
+     *   <li>POSTED 傳票絕對不得直接作廢：觸發器 trg_voucher_no_update /
+     *       trg_voucher_status_lock 禁止已過帳憑證任何修改，必須以紅字沖銷
+     *       {@link #reverse(long, String, String)} 更正，保留完整審計軌跡。</li>
+     *   <li>VOID 為終態，不可復原（VOID -&gt; 任何狀態皆被觸發器禁止）。</li>
+     *   <li>作廢須由 CHECKER 執行（審核權），理由必填，並寫入 VOID 審計日誌；
+     *       與物理刪除草稿（deleteDraft，MAKER 執行、整列刪除）不同，作廢保留
+     *       傳票列與分錄供日後查核。</li>
+     * </ul>
+     */
+    public void voidDraft(long voucherId, String reason, String operator) {
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                voidDraft(conn, voucherId, reason, operator);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                logDeniedAttempt(conn, "VOID_DRAFT", voucherId, operator, e.getMessage());
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("作廢草稿失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫連線失敗: " + e.getMessage(), e);
+        }
+    }
+
+    public void voidDraft(Connection conn, long voucherId, String reason, String operator) {
+        if (operator == null || operator.trim().isEmpty()) {
+            throw new BusinessException("作廢操作人不可為空");
+        }
+        if (reason == null || reason.trim().isEmpty()) {
+            throw new BusinessException("作廢必須填寫原因，以利事後稽核");
+        }
+        String normOp = SessionContext.resolveOperator(operator);
+        // 職責分離白名單：僅 CHECKER 可作廢草稿；MAKER、ADMIN、AUDITOR 一律拒絕。
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+
+        try {
+            Voucher voucher = voucherDao.findById(conn, voucherId)
+                    .orElseThrow(() -> new BusinessException("傳票不存在: ID " + voucherId));
+            if (voucher.isVoid()) {
+                throw new BusinessException("傳票 " + voucher.voucherNo() + " 已經作廢（VOID 為終態，不可重複作廢或復原）");
+            }
+            if (voucher.isPosted()) {
+                throw new BusinessException("已過帳傳票不得直接作廢（POSTED 為不可變狀態），請使用紅字沖銷更正");
+            }
+            if (!voucher.isDraft()) {
+                throw new BusinessException("僅草稿狀態傳票可作廢，目前狀態: " + voucher.status());
+            }
+
+            voucherDao.markVoid(conn, voucherId, normOp);
+            auditDao.log(conn, "VOID", "vouchers", voucherId, normOp, "DRAFT", "VOID; reason=" + reason.trim());
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
         }
     }
 

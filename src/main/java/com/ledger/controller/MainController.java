@@ -438,8 +438,8 @@ public class MainController {
     @FXML
     public void onNewVoucher() {
         OperatorRole role = OperatorRole.resolve(getSelectedOperator());
-        if (role == OperatorRole.AUDITOR) { showWarn("權限不足", "查帳員為唯讀身分，無權新增傳票。"); return; }
-        if (role == OperatorRole.CHECKER) { showWarn("職責分離限制", "會計師（審核人）不得兼任制單人建立一般傳票。請切換至記帳員建立！"); return; }
+        // 白名單：僅 MAKER 可建立傳票；ADMIN、CHECKER、AUDITOR 皆拒絕（服務層亦會擋下）。
+        if (role != OperatorRole.MAKER) { showWarn("權限不足", "僅記帳員（制單人）可建立傳票。"); return; }
         openVoucherEditorDialog(null);
     }
 
@@ -455,12 +455,9 @@ public class MainController {
             return;
         }
         OperatorRole role = OperatorRole.resolve(getSelectedOperator());
-        if (role == OperatorRole.AUDITOR) {
-            showWarn("權限不足", "查帳員為唯讀身分，無權修改傳票。");
-            return;
-        }
-        if (role == OperatorRole.CHECKER) {
-            showWarn("職責分離限制", "會計師（審核人）無權修改制單草稿。請切換至記帳員進行修改！");
+        // 白名單：僅 MAKER 可修改草稿；ADMIN、CHECKER、AUDITOR 皆拒絕。
+        if (role != OperatorRole.MAKER) {
+            showWarn("權限不足", "僅記帳員（制單人）可修改草稿傳票。");
             return;
         }
         openVoucherEditorDialog(selected);
@@ -476,8 +473,8 @@ public class MainController {
 
         String operator = getSelectedOperator();
         OperatorRole role = OperatorRole.resolve(operator);
-        if (role == OperatorRole.MAKER) { showWarn("職責分離限制", "當前身分為記帳員（制單人），無權執行審核過帳。\n請切換至會計師進行審核！"); return; }
-        if (role == OperatorRole.AUDITOR) { showWarn("權限不足", "查帳員為唯讀身分，無權審核過帳。"); return; }
+        // 白名單：僅 CHECKER 可審核過帳；MAKER、ADMIN、AUDITOR 皆拒絕。
+        if (role != OperatorRole.CHECKER) { showWarn("權限不足", "僅會計師（審核人）可執行審核過帳。"); return; }
         try {
             voucherService.post(selected.id(), operator);
             showInfo("過帳成功", "傳票 " + selected.voucherNo() + " 已成功過帳！\n審核人: " + operator);
@@ -1171,8 +1168,9 @@ public class MainController {
 
     @FXML
     public void onImportOpening() {
-        if (OperatorRole.resolve(getSelectedOperator()) != OperatorRole.CHECKER) {
-            showWarn("權限不足", "期初餘額僅會計師可匯入");
+        // 白名單：期初草稿僅 MAKER 可建立；建立後須由另一位 CHECKER 過帳才生效。
+        if (OperatorRole.resolve(getSelectedOperator()) != OperatorRole.MAKER) {
+            showWarn("權限不足", "期初餘額草稿僅記帳員可建立，須再由會計師審核過帳");
             return;
         }
         TextInputDialog dateDlg = new TextInputDialog(java.time.LocalDate.now().withDayOfYear(1).toString());
@@ -1190,7 +1188,7 @@ public class MainController {
                         new OpeningBalanceService.OpeningLine("3101", 0, major, "期初股本")
                     );
                     long id = openingBalanceService.importOpening(date.trim(), lines, getSelectedOperator());
-                    showInfo("期初匯入成功", "傳票 ID: " + id);
+                    showInfo("期初草稿已建立", "期初傳票草稿 ID: " + id + "（DRAFT）。\n請由會計師（審核人）審核過帳後才生效。");
                     loadVouchers(); loadReports(); loadAudits();
                 } catch (Exception ex) {
                     showError("期初失敗", ex.getMessage());

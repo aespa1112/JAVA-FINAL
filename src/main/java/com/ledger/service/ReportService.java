@@ -70,13 +70,30 @@ public class ReportService {
         }
     }
 
-    /** 現金流量表（簡化間接法） */
+    /** 現金流量表（簡化間接法，折舊／攤銷／呆帳以實際已過帳金額加回） */
     public List<FinancialStatementItem> getCashFlow(String startDate, String endDate) {
         try {
             return reportDaoExtra.getCashFlow(startDate, endDate);
         } catch (SQLException e) {
             throw new BusinessException("查詢現金流量表失敗: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 某年度年結傳票轉入保留盈餘的金額（分，通常等於該年度淨利；虧損為負）。
+     * 年結後損益表淨利應等於「資負表 3302 ＋ 本金額」。
+     */
+    public long getClosingTransferToRetained(int year) {
+        try {
+            return reportDao.closingTransferToRetained(year);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢年結轉入保留盈餘失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 損益表現已採 EAS 分層格式（營業收入→毛利→營業利益→稅前淨利→本期淨利）。 */
+    public List<FinancialStatementItem> getIncomeStatementLayers(String startDate, String endDate) {
+        return getIncomeStatement(startDate, endDate);
     }
 
     private String escapeCsv(Object val) {
@@ -127,6 +144,36 @@ public class ReportService {
 
     public void exportIncomeStatementCsv(String startDate, String endDate, Path targetFile) throws IOException {
         List<FinancialStatementItem> items = getIncomeStatement(startDate, endDate);
+        try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
+            writer.write('\ufeff');
+            writer.write("報表分類,科目代號,科目名稱,金額\n");
+            for (FinancialStatementItem item : items) {
+                writer.write(String.format("%s,%s,%s,%s\n",
+                        escapeCsv(item.section()),
+                        escapeCsv(item.code()),
+                        escapeCsv(item.name()),
+                        formatMoneyCsv(item.amountMinor())));
+            }
+        }
+    }
+
+    public void exportEquityChangesCsv(String startDate, String endDate, Path targetFile) throws IOException {
+        List<FinancialStatementItem> items = getEquityChanges(startDate, endDate);
+        try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
+            writer.write('\ufeff');
+            writer.write("報表分類,科目代號,科目名稱,金額\n");
+            for (FinancialStatementItem item : items) {
+                writer.write(String.format("%s,%s,%s,%s\n",
+                        escapeCsv(item.section()),
+                        escapeCsv(item.code()),
+                        escapeCsv(item.name()),
+                        formatMoneyCsv(item.amountMinor())));
+            }
+        }
+    }
+
+    public void exportCashFlowCsv(String startDate, String endDate, Path targetFile) throws IOException {
+        List<FinancialStatementItem> items = getCashFlow(startDate, endDate);
         try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
             writer.write('\ufeff');
             writer.write("報表分類,科目代號,科目名稱,金額\n");

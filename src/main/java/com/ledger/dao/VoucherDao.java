@@ -209,6 +209,23 @@ public class VoucherDao {
         }
     }
 
+    /**
+     * 將草稿傳票標記為 VOID（作廢）。僅 DRAFT -&gt; VOID 合法；
+     * POSTED -&gt; VOID 與 VOID -&gt; 其他狀態由 schema 觸發器
+     * trg_voucher_status_lock / trg_voucher_no_update 在資料庫層擋下。
+     */
+    public void markVoid(Connection conn, long voucherId, String operator) throws SQLException {
+        String sql = "UPDATE vouchers SET status = 'VOID', reviewer = ? WHERE id = ? AND status = 'DRAFT'";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, operator);
+            ps.setLong(2, voucherId);
+            int rows = ps.executeUpdate();
+            if (rows == 0) {
+                throw new SQLException("作廢失敗：傳票不存在或非草稿狀態");
+            }
+        }
+    }
+
     public void updateDraft(Connection conn, Voucher v, List<VoucherEntry> entries) throws SQLException {
         String sql = "UPDATE vouchers SET period_id = ?, voucher_no = ?, voucher_date = ?, summary = ? WHERE id = ? AND status = 'DRAFT'";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {

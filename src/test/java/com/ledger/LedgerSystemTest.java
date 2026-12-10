@@ -479,7 +479,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(3, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 3");
+                assertEquals(4, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 4");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='trg_entry_no_update_on_posted'")) {
                 assertTrue(rs.next());
@@ -491,7 +491,7 @@ public class LedgerSystemTest {
     }
 
     @Test
-    @DisplayName("第二版升第三版遷移: 版本 2 帳套升級至版本 3 並補齊 system_meta 與 voucher_sequences")
+    @DisplayName("第二版升第四版遷移: 版本 2 帳套升級至版本 4 並補齊 system_meta 與 voucher_sequences")
     void testV2ToV3DatabaseMigration() throws SQLException, IOException {
         String legacyV2DbPath = "data/legacy_v2.db";
         Path path = Paths.get(legacyV2DbPath);
@@ -507,13 +507,13 @@ public class LedgerSystemTest {
             }
         }
 
-        // 使用 DbManager 開啟，應自動觸發遷移至版本 3
+        // 使用 DbManager 開啟，應自動觸發遷移至版本 4
         DbManager.switchDatabase(legacyV2DbPath);
         try (Connection conn = DbManager.get();
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(3, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 3");
+                assertEquals(4, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 4");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {
                 assertTrue(rs.next());

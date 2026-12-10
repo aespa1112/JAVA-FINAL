@@ -184,6 +184,22 @@ public class ReportDao {
         }
     }
 
+    /**
+     * 損益表（EAS 分層格式），並排除年結傳票。
+     *
+     * <p>分層：營業收入淨額 → 營業成本 → 營業毛利 → 營業費用 → 營業利益 →
+     * 營業外收入／支出 → 稅前淨利 → 所得稅費用 → 本期淨利。
+     * 科目歸類依代號：41xx／42xx 營業收入、51xx 營業成本、52xx／53xx 營業費用、
+     * 59xx 所得稅費用、7xxx 營業外收支；未列舉者預設為營業項目。</p>
+     *
+     * <p>關鍵：年結傳票（voucher_type YEAR_END_CLOSE／YEAR_END_REVERSE）會把收入
+     * 費用餘額沖銷為零；若納入計算，年結「後」的損益表將全數歸零。
+     * 因此損益一律只計一般／調整傳票（voucher_type NULL／'NORMAL'／''），
+     * 年結前後皆呈現同一年度的真實經營成果。</p>
+     *
+     * <p>向下相容：保留 TOTAL_REV（全部收入合計）、TOTAL_EXP（全部費用合計）、
+     * NET_INCOME（本期淨利）三個代號，供既有測試與勾稽服務使用。</p>
+     */
     public List<FinancialStatementItem> getIncomeStatement(Connection conn, String startDate, String endDate) throws SQLException {
         StringBuilder sql = new StringBuilder(
                 "SELECT a.type, a.code, a.name, " +
@@ -196,6 +212,9 @@ public class ReportDao {
                 "    JOIN vouchers v ON v.id = e.voucher_id " +
                 "    WHERE v.status = 'POSTED' "
         );
+        if (hasVoucherTypeColumn(conn)) {
+            sql.append(" AND (v.voucher_type IS NULL OR v.voucher_type NOT IN ('YEAR_END_CLOSE', 'YEAR_END_REVERSE')) ");
+        }
         List<String> params = new ArrayList<>();
         if (startDate != null && !startDate.trim().isEmpty()) {
             sql.append(" AND v.voucher_date >= ? ");
@@ -210,8 +229,9 @@ public class ReportDao {
                    "GROUP BY a.id ORDER BY a.code");
 
         List<FinancialStatementItem> list = new ArrayList<>();
-        long totalRevenue = 0;
-        long totalExpense = 0;
+        long operatingRevenue = 0, costOfSales = 0, operatingExpense = 0;
+        long nonOperatingIncome = 0, nonOperatingExpense = 0, incomeTax = 0;
+        long totalRevenue = 0, totalExpense = 0;
 
         try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
             for (int i = 0; i < params.size(); i++) {
@@ -224,23 +244,66 @@ public class ReportDao {
                     String name = rs.getString("name");
                     long debit = rs.getLong("total_debit");
                     long credit = rs.getLong("total_credit");
-                    long amount;
                     if ("REVENUE".equalsIgnoreCase(type)) {
-                        amount = credit - debit;
+                        long amount = credit - debit;
                         totalRevenue += amount;
-                        list.add(new FinancialStatementItem("營業收入", code, name, amount));
+                        if (isNonOperatingCode(code)) {
+                            nonOperatingIncome += amount;
+                            list.add(new FinancialStatementItem("營業外收入", code, name, amount));
+                        } else {
+                            operatingRevenue += amount;
+                            list.add(new FinancialStatementItem("營業收入", code, name, amount));
+                        }
                     } else {
-                        amount = debit - credit;
+                        long amount = debit - credit;
                         totalExpense += amount;
-                        list.add(new FinancialStatementItem("營業成本與費用", code, name, amount));
+                        if (isCostOfSalesCode(code)) {
+                            costOfSales += amount;
+                            list.add(new FinancialStatementItem("營業成本", code, name, amount));
+                        } else if (isIncomeTaxCode(code)) {
+                            incomeTax += amount;
+                            list.add(new FinancialStatementItem("所得稅費用", code, name, amount));
+                        } else if (isNonOperatingCode(code)) {
+                            nonOperatingExpense += amount;
+                            list.add(new FinancialStatementItem("營業外支出", code, name, amount));
+                        } else {
+                            operatingExpense += amount;
+                            list.add(new FinancialStatementItem("營業費用", code, name, amount));
+                        }
                     }
                 }
             }
         }
+        long grossProfit = operatingRevenue - costOfSales;
+        long operatingProfit = grossProfit - operatingExpense;
+        long pretaxProfit = operatingProfit + nonOperatingIncome - nonOperatingExpense;
+        long netIncome = pretaxProfit - incomeTax;
+
+        list.add(new FinancialStatementItem("合計", "OP_REV", "營業收入淨額", operatingRevenue));
+        list.add(new FinancialStatementItem("合計", "COGS", "營業成本", costOfSales));
+        list.add(new FinancialStatementItem("合計", "GROSS_PROFIT", "營業毛利（損）", grossProfit));
+        list.add(new FinancialStatementItem("合計", "OPEX", "營業費用", operatingExpense));
+        list.add(new FinancialStatementItem("合計", "OP_PROFIT", "營業利益（損）", operatingProfit));
+        list.add(new FinancialStatementItem("合計", "NONOP_INC", "營業外收入", nonOperatingIncome));
+        list.add(new FinancialStatementItem("合計", "NONOP_EXP", "營業外支出", nonOperatingExpense));
+        list.add(new FinancialStatementItem("合計", "PRETAX_PROFIT", "稅前淨利（損）", pretaxProfit));
+        list.add(new FinancialStatementItem("合計", "TAX", "所得稅費用", incomeTax));
         list.add(new FinancialStatementItem("合計", "TOTAL_REV", "營業收入合計", totalRevenue));
         list.add(new FinancialStatementItem("合計", "TOTAL_EXP", "營業費用合計", totalExpense));
-        list.add(new FinancialStatementItem("結算", "NET_INCOME", "本期淨利（損）", totalRevenue - totalExpense));
+        list.add(new FinancialStatementItem("結算", "NET_INCOME", "本期淨利（損）", netIncome));
         return list;
+    }
+
+    private static boolean isNonOperatingCode(String code) {
+        return code != null && code.startsWith("7");
+    }
+
+    private static boolean isCostOfSalesCode(String code) {
+        return code != null && code.startsWith("51");
+    }
+
+    private static boolean isIncomeTaxCode(String code) {
+        return code != null && code.startsWith("59");
     }
 
     public List<FinancialStatementItem> getBalanceSheet(String asOfDate) throws SQLException {
@@ -249,6 +312,33 @@ public class ReportDao {
         }
     }
 
+    /**
+     * 資產負債表（含流動／非流動分類）。
+     *
+     * <h2>3301／3302 單一事實來源（Single Source of Truth）—— 本次修正（P0）</h2>
+     * <p>舊版邏輯：跳過 3302 實際餘額、3301 取實際餘額再「加計」前期損益
+     * （priorNetIncome），3302 取「當年度收入費用重算」。此重算與年結傳票
+     * 沒有明確的狀態分界，只在「每年皆經 YearEndClosingService 結帳、且沒有
+     * 任何一筆收支逃過結帳分錄」時才恰好正確；一旦有收支逃過結帳（例如未來
+     * 以獨立 voucher_type 標記的調整分錄、直接借貸 3302 的更正），同一筆
+     * 損益會同時出現在「3301 實際餘額（結帳轉入）」與「重算的 3302／前期
+     * 滾入」之中，造成重複計數；且年結後損益表因結帳分錄沖銷而歸零，
+     * 損益表淨利與資負表 3302 的勾稽在年結後形同虛設（0 = 0）。</p>
+     * <p>新版邏輯（以 {@code year_end_closings} 最新狀態為準，逐年判定）：</p>
+     * <ul>
+     *   <li>某年度已結帳（最新結帳紀錄狀態為 POSTED）：該年度損益已由結帳傳票
+     *       轉入 3301／3302——<b>直接採用已過帳傳票的實際餘額</b>，不再重算。
+     *       3302 實際餘額在完整結帳後為 0，3301 實際餘額已含該年度淨利。</li>
+     *   <li>某年度未結帳（無紀錄、DRAFT、或已反結 REVERSED）：該年度損益仍在
+     *       收入／費用科目——3302 取該年度收入費用淨額（排除年結／反結傳票），
+     *       3301 取實際餘額「加計」該年度以前「未結帳年度」的損益淨額。</li>
+     *   <li>反結後（REVERSED）視為未結帳：反結傳票已把結帳轉入沖回，實際 3301
+     *       不再含該年度淨利，收入／費用淨額重新成為事實來源，兩者自動銜接。</li>
+     * </ul>
+     * <p>分類：優先讀 {@code accounts.classification}（MIGRATION-v4 新增欄位）；
+     * 欄位不存在或為空時，依代號區間推斷（11xx／12xx 流動資產、14xx／15xx
+     * 非流動資產、21xx 流動負債、22xx 非流動負債），權益與損益類不分類。</p>
+     */
     public List<FinancialStatementItem> getBalanceSheet(Connection conn, String asOfDate) throws SQLException {
         // 截止日期必填：空值一律視為系統當日，避免納入未來已過帳傳票
         String effectiveAsOf;
@@ -264,101 +354,296 @@ public class ReportDao {
         int currentYear = LocalDate.parse(effectiveAsOf).getYear();
         String yearStart = String.format("%04d-01-01", currentYear);
 
-        StringBuilder sql = new StringBuilder(
-                "SELECT a.type, a.code, a.name, " +
-                "       COALESCE(SUM(ve.debit_minor), 0) AS total_debit, " +
-                "       COALESCE(SUM(ve.credit_minor), 0) AS total_credit, " +
-                "       COALESCE(SUM(CASE WHEN ve.voucher_date < ? THEN (ve.credit_minor - ve.debit_minor) ELSE 0 END), 0) AS prior_net, " +
-                "       COALESCE(SUM(CASE WHEN ve.voucher_date >= ? THEN (ve.credit_minor - ve.debit_minor) ELSE 0 END), 0) AS curr_net " +
-                "FROM accounts a " +
-                "LEFT JOIN ( " +
-                "    SELECT e.account_id, e.debit_minor, e.credit_minor, v.voucher_date " +
-                "    FROM voucher_entries e " +
-                "    JOIN vouchers v ON v.id = e.voucher_id " +
-                "    WHERE v.status = 'POSTED' "
-        );
-        List<String> params = new ArrayList<>();
-        params.add(yearStart);
-        params.add(yearStart);
+        boolean hasClassification = hasColumn(conn, "accounts", "classification");
+        java.util.Set<Integer> closedYears = postedClosedYears(conn);
 
-        // 永遠加上截止日條件
-        sql.append(" AND v.voucher_date <= ? ");
-        params.add(effectiveAsOf);
-        sql.append(") ve ON a.id = ve.account_id " +
-                   "WHERE a.type IN ('ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE') " +
-                   "GROUP BY a.id ORDER BY a.code");
+        // 全科目實際餘額（已過帳、<= 截止日）
+        StringBuilder sql = new StringBuilder(
+                "SELECT a.type, a.code, a.name, "
+                + (hasClassification ? "a.classification, " : "NULL AS classification, ")
+                + "COALESCE(SUM(ve.debit_minor), 0) AS total_debit, "
+                + "COALESCE(SUM(ve.credit_minor), 0) AS total_credit "
+                + "FROM accounts a "
+                + "LEFT JOIN ( "
+                + "    SELECT e.account_id, e.debit_minor, e.credit_minor "
+                + "    FROM voucher_entries e "
+                + "    JOIN vouchers v ON v.id = e.voucher_id "
+                + "    WHERE v.status = 'POSTED' AND v.voucher_date <= ? "
+                + ") ve ON a.id = ve.account_id "
+                + "WHERE a.type IN ('ASSET', 'LIABILITY', 'EQUITY') "
+                + "GROUP BY a.id ORDER BY a.code");
 
         List<FinancialStatementItem> list = new ArrayList<>();
-        long totalAssets = 0;
-        long totalLiabilities = 0;
+        long totalAssets = 0, totalCurrentAssets = 0, totalNonCurrentAssets = 0;
+        long totalLiabilities = 0, totalCurrentLiabilities = 0, totalNonCurrentLiabilities = 0;
         long totalEquity = 0;
-        long priorNetIncome = 0;
-        long currentNetIncome = 0;
-        long baseRetainedEarnings = 0;
+        long actual3301 = 0, actual3302 = 0;
 
         try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
-            for (int i = 0; i < params.size(); i++) {
-                ps.setString(i + 1, params.get(i));
-            }
+            ps.setString(1, effectiveAsOf);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String type = rs.getString("type");
                     String code = rs.getString("code");
                     String name = rs.getString("name");
+                    String classification = rs.getString("classification");
                     long debit = rs.getLong("total_debit");
                     long credit = rs.getLong("total_credit");
-                    long priorNet = rs.getLong("prior_net");
-                    long currNet = rs.getLong("curr_net");
-
-                    if ("3302".equals(code)) {
-                        // 3302 本期損益後續統整計算，避免重複
-                        continue;
-                    }
 
                     if ("3301".equals(code)) {
-                        // 記錄保留盈餘科目原有記帳餘額
-                        baseRetainedEarnings = credit - debit;
+                        actual3301 = credit - debit;
+                        continue;
+                    }
+                    if ("3302".equals(code)) {
+                        actual3302 = credit - debit;
                         continue;
                     }
 
                     if ("ASSET".equalsIgnoreCase(type)) {
+                        // 備抵科目（借方餘額為負之貸方正常科目，如累計折舊）以借-貸計入，
+                        // 負值自動抵減資產總額。
                         long net = debit - credit;
                         totalAssets += net;
-                        list.add(new FinancialStatementItem("資產", code, name, net));
+                        String bucket = classifyAccount(code, classification);
+                        if ("NON_CURRENT".equals(bucket)) {
+                            totalNonCurrentAssets += net;
+                            list.add(new FinancialStatementItem("非流動資產", code, name, net));
+                        } else {
+                            totalCurrentAssets += net;
+                            list.add(new FinancialStatementItem("流動資產", code, name, net));
+                        }
                     } else if ("LIABILITY".equalsIgnoreCase(type)) {
                         long net = credit - debit;
                         totalLiabilities += net;
-                        list.add(new FinancialStatementItem("負債", code, name, net));
+                        String bucket = classifyAccount(code, classification);
+                        if ("NON_CURRENT".equals(bucket)) {
+                            totalNonCurrentLiabilities += net;
+                            list.add(new FinancialStatementItem("非流動負債", code, name, net));
+                        } else {
+                            totalCurrentLiabilities += net;
+                            list.add(new FinancialStatementItem("流動負債", code, name, net));
+                        }
                     } else if ("EQUITY".equalsIgnoreCase(type)) {
                         long net = credit - debit;
                         totalEquity += net;
                         list.add(new FinancialStatementItem("權益", code, name, net));
-                    } else if ("REVENUE".equalsIgnoreCase(type)) {
-                        // 收入 = 貸 - 借；SQL prior_net/curr_net = (credit - debit)
-                        priorNetIncome += priorNet;
-                        currentNetIncome += currNet;
-                    } else if ("EXPENSE".equalsIgnoreCase(type)) {
-                        // 費用科目的 (credit - debit) 為費用淨額之相反數；
-                        // 直接累加 (credit - debit) 等價於「淨利 -= (借 - 貸)」，避免二次反轉。
-                        priorNetIncome += priorNet;
-                        currentNetIncome += currNet;
                     }
                 }
             }
         }
 
-        // 年度損益結轉處理：前期未分配利潤自動滾入 3301 保留盈餘；當期淨利列入 3302 本期損益
-        long totalRetained = baseRetainedEarnings + priorNetIncome;
-        list.add(new FinancialStatementItem("權益", "3301", "保留盈餘（含前期累計結轉）", totalRetained));
-        totalEquity += totalRetained;
+        // ---- 3301 / 3302：依「逐年是否已結帳」決定事實來源 ----
+        // (1) 截止日以前、未結帳年度的損益淨額（以一般／調整傳票計，不含年結／反結傳票）：
+        //     全部前期非結帳損益 減掉 已結帳前期年度的損益（該部分已在 3301 實際餘額內）。
+        long priorNonClosingNetIncome = periodNetIncomeExcludingClosing(conn, null, yearStartExclusiveEnd(yearStart));
+        long closedPriorNetIncome = 0;
+        for (int y : closedYears) {
+            if (y < currentYear) {
+                closedPriorNetIncome += yearNetIncome(conn, y);
+            }
+        }
+        long priorUnclosedNetIncome = priorNonClosingNetIncome - closedPriorNetIncome;
 
-        list.add(new FinancialStatementItem("權益", "3302", "本期損益", currentNetIncome));
-        totalEquity += currentNetIncome;
+        // (2) 本年度：已結帳取 3302 實際餘額；未結帳取當年度損益淨額（排除年結／反結傳票），
+        //     且以截止日為上界（年中報表不得納入截止日之後的損益）。
+        boolean currentYearClosed = closedYears.contains(currentYear);
+        long reported3302 = currentYearClosed ? actual3302
+                : periodNetIncomeExcludingClosing(conn, yearStart, effectiveAsOf);
+        long reported3301 = actual3301 + priorUnclosedNetIncome;
 
+        list.add(new FinancialStatementItem("權益", "3301", "保留盈餘", reported3301));
+        totalEquity += reported3301;
+        list.add(new FinancialStatementItem("權益", "3302",
+                currentYearClosed ? "本期損益（已結帳：實際餘額）" : "本期損益（未結帳：當年度損益）",
+                reported3302));
+        totalEquity += reported3302;
+
+        list.add(new FinancialStatementItem("合計", "TOTAL_CUR_ASSET", "流動資產合計", totalCurrentAssets));
+        list.add(new FinancialStatementItem("合計", "TOTAL_NONCUR_ASSET", "非流動資產合計", totalNonCurrentAssets));
         list.add(new FinancialStatementItem("合計", "TOTAL_ASSET", "資產總額", totalAssets));
+        list.add(new FinancialStatementItem("合計", "TOTAL_CUR_LIAB", "流動負債合計", totalCurrentLiabilities));
+        list.add(new FinancialStatementItem("合計", "TOTAL_NONCUR_LIAB", "非流動負債合計", totalNonCurrentLiabilities));
         list.add(new FinancialStatementItem("合計", "TOTAL_LIAB", "負債總額", totalLiabilities));
         list.add(new FinancialStatementItem("合計", "TOTAL_EQUITY", "權益總額", totalEquity));
         list.add(new FinancialStatementItem("合計", "TOTAL_LIAB_EQUITY", "負債及權益總額", totalLiabilities + totalEquity));
         return list;
+    }
+
+    /** yearStart（YYYY-01-01）的「前一日」字串，作為前期區間的 endDate（<= 該日）。 */
+    private static String yearStartExclusiveEnd(String yearStart) {
+        return LocalDate.parse(yearStart).minusDays(1).toString();
+    }
+
+    // =========================================================================
+    // 共用查詢（同 package 的 ReportDaoExtra 亦使用）
+    // =========================================================================
+
+    /** 資料表是否具有指定欄位（以 PRAGMA table_info 判定；舊庫可能尚未遷移）。 */
+    static boolean hasColumn(Connection conn, String table, String column) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")")) {
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (column.equalsIgnoreCase(rs.getString("name"))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** vouchers 是否具有 voucher_type 欄位（無則表示尚未有任何年結傳票）。 */
+    static boolean hasVoucherTypeColumn(Connection conn) throws SQLException {
+        return hasColumn(conn, "vouchers", "voucher_type");
+    }
+
+    /** 年結／反結傳票的排除條件（voucher 別名為 v；無 voucher_type 欄位時為空字串）。 */
+    static String nonClosingVoucherFilter(Connection conn, String voucherAlias) throws SQLException {
+        if (!hasVoucherTypeColumn(conn)) {
+            return "";
+        }
+        return " AND (" + voucherAlias + ".voucher_type IS NULL OR " + voucherAlias
+                + ".voucher_type NOT IN ('YEAR_END_CLOSE', 'YEAR_END_REVERSE')) ";
+    }
+
+    /**
+     * 已結帳年度集合：year_end_closings 中各年度最新一筆紀錄狀態為 POSTED 者。
+     * 表不存在（尚未執行過年結）時回傳空集合，不拋錯。
+     */
+    static java.util.Set<Integer> postedClosedYears(Connection conn) throws SQLException {
+        java.util.Set<Integer> closed = new java.util.HashSet<>();
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(
+                     "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='year_end_closings'")) {
+            if (!rs.next() || rs.getInt(1) == 0) {
+                return closed;
+            }
+        }
+        String sql =
+                "SELECT y.fiscal_year FROM year_end_closings y WHERE y.status = 'POSTED' "
+                + "AND y.closing_sequence = (SELECT MAX(y2.closing_sequence) "
+                + "FROM year_end_closings y2 WHERE y2.fiscal_year = y.fiscal_year)";
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                closed.add(rs.getInt(1));
+            }
+        }
+        return closed;
+    }
+
+    /**
+     * 某一年度的損益淨額（分）：收入貸方淨額減費用借方淨額，
+     * 僅計一般／調整傳票（排除年結／反結傳票，否則年結後淨額歸零）。
+     */
+    static long yearNetIncome(Connection conn, int year) throws SQLException {
+        String start = String.format("%04d-01-01", year);
+        String end = String.format("%04d-12-31", year);
+        return periodNetIncomeExcludingClosing(conn, start, end);
+    }
+
+    /**
+     * 指定期間的損益淨額（分），排除年結／反結傳票。
+     * start／end 可為 null（不限下界／上界）；日期以 voucher_date 比較。
+     */
+    static long periodNetIncomeExcludingClosing(Connection conn, String start, String end) throws SQLException {
+        StringBuilder sql = new StringBuilder(
+                "SELECT a.type, COALESCE(SUM(e.debit_minor),0) d, COALESCE(SUM(e.credit_minor),0) c "
+                + "FROM voucher_entries e JOIN vouchers v ON v.id=e.voucher_id "
+                + "JOIN accounts a ON a.id=e.account_id "
+                + "WHERE v.status='POSTED' AND a.type IN ('REVENUE','EXPENSE')");
+        sql.append(nonClosingVoucherFilter(conn, "v"));
+        List<String> params = new ArrayList<>();
+        if (start != null && !start.isBlank()) { sql.append(" AND v.voucher_date >= ?"); params.add(start.trim()); }
+        if (end != null && !end.isBlank()) { sql.append(" AND v.voucher_date <= ?"); params.add(end.trim()); }
+        sql.append(" GROUP BY a.type");
+        long rev = 0, exp = 0;
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            for (int i = 0; i < params.size(); i++) ps.setString(i + 1, params.get(i));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if ("REVENUE".equalsIgnoreCase(rs.getString(1))) rev += rs.getLong(3) - rs.getLong(2);
+                    else exp += rs.getLong(2) - rs.getLong(3);
+                }
+            }
+        }
+        return rev - exp;
+    }
+
+    /**
+     * 年結傳票轉入保留盈餘的金額（分）：該年度 YEAR_END_CLOSE 傳票在 3301 科目的
+     * 貸方淨額（通常等於該年度淨利；虧損時為負值）。供權益變動表與勾稽服務使用。
+     * 無 voucher_type 欄位或無結帳紀錄時回傳 0。
+     */
+    public long closingTransferToRetained(int year) throws SQLException {
+        try (Connection conn = DbManager.get()) {
+            return closingTransferToRetained(conn, year);
+        }
+    }
+
+    static long closingTransferToRetained(Connection conn, int year) throws SQLException {
+        if (!hasVoucherTypeColumn(conn)) {
+            return 0L;
+        }
+        String sql =
+                "SELECT COALESCE(SUM(e.credit_minor - e.debit_minor), 0) "
+                + "FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id "
+                + "JOIN accounts a ON a.id = e.account_id "
+                + "WHERE v.status = 'POSTED' AND v.voucher_type = 'YEAR_END_CLOSE' "
+                + "AND v.closing_year = ? AND a.code = '3301'";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, year);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        } catch (SQLException e) {
+            // 舊庫可能無 closing_year 欄位：退回日期區間判定
+            return closingTransferInRange(conn,
+                    String.format("%04d-01-01", year), String.format("%04d-12-31", year));
+        }
+    }
+
+    /** 指定日期區間內，年結傳票轉入 3301 的貸方淨額（分）。 */
+    static long closingTransferInRange(Connection conn, String start, String end) throws SQLException {
+        if (!hasVoucherTypeColumn(conn)) {
+            return 0L;
+        }
+        StringBuilder sql = new StringBuilder(
+                "SELECT COALESCE(SUM(e.credit_minor - e.debit_minor), 0) "
+                + "FROM voucher_entries e JOIN vouchers v ON v.id = e.voucher_id "
+                + "JOIN accounts a ON a.id = e.account_id "
+                + "WHERE v.status = 'POSTED' AND v.voucher_type = 'YEAR_END_CLOSE' AND a.code = '3301'");
+        List<String> params = new ArrayList<>();
+        if (start != null && !start.isBlank()) { sql.append(" AND v.voucher_date >= ?"); params.add(start.trim()); }
+        if (end != null && !end.isBlank()) { sql.append(" AND v.voucher_date <= ?"); params.add(end.trim()); }
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            for (int i = 0; i < params.size(); i++) ps.setString(i + 1, params.get(i));
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        }
+    }
+
+    /**
+     * 科目流動／非流動分類。優先採用 accounts.classification 欄位值
+     *（CURRENT／NON_CURRENT）；欄位缺失或為空時依代號區間推斷；
+     * 權益／損益類回傳 "OTHER"（不分類）。
+     */
+    public static String classifyAccount(String code, String storedClassification) {
+        if (storedClassification != null && !storedClassification.isBlank()) {
+            String v = storedClassification.trim().toUpperCase();
+            if ("CURRENT".equals(v) || "NON_CURRENT".equals(v)) {
+                return v;
+            }
+        }
+        if (code == null) {
+            return "OTHER";
+        }
+        if (code.startsWith("11") || code.startsWith("12")) return "CURRENT";
+        if (code.startsWith("14") || code.startsWith("15")
+                || code.startsWith("16") || code.startsWith("17") || code.startsWith("18")) return "NON_CURRENT";
+        if (code.startsWith("21")) return "CURRENT";
+        if (code.startsWith("22") || code.startsWith("23") || code.startsWith("25")) return "NON_CURRENT";
+        return "OTHER";
     }
 }
