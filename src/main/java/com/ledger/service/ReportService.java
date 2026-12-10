@@ -120,8 +120,14 @@ public class ReportService {
     private String escapeCsv(Object val) {
         if (val == null) return "\"\"";
         String s = String.valueOf(val);
-        if (s.startsWith("=") || s.startsWith("+") || s.startsWith("-") || s.startsWith("@")) {
-            s = "\t" + s;
+        // 與 xlsx 的 safeXlsxText 相同規則：去除前導空白後若以 =、+、-、@ 開頭
+        // 即視為公式注入風險（部分試算表應用程式會忽略前導空白），加 tab 前綴中和。
+        String lead = s.stripLeading();
+        if (!lead.isEmpty()) {
+            char first = lead.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@') {
+                s = "\t" + s;
+            }
         }
         return "\"" + s.replace("\"", "\"\"") + "\"";
     }

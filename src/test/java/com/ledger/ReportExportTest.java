@@ -425,4 +425,181 @@ public class ReportExportTest {
             assertNotNull(wb.getSheet("試算表"));
         }
     }
+
+    /** 簡易 CSV 欄位解析（處理雙引號包覆與 "" 跳脫；金額欄為未包覆的純數字）。 */
+    private static List<String> parseCsvRecord(String line) {
+        List<String> fields = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (inQuotes) {
+                if (c == '"') {
+                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
+                        cur.append('"');
+                        i++;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    cur.append(c);
+                }
+            } else if (c == '"') {
+                inQuotes = true;
+            } else if (c == ',') {
+                fields.add(cur.toString());
+                cur.setLength(0);
+            } else {
+                cur.append(c);
+            }
+        }
+        fields.add(cur.toString());
+        return fields;
+    }
+
+    @Test
+    @DisplayName("X09: 僅匯出已過帳傳票——DRAFT 草稿金額不得出現在 CSV 與 xlsx 試算表／總分類帳")
+    void testX09_DraftVouchersExcludedFromExports() throws Exception {
+        postSaleVoucher(); // POSTED：1101 借 1000.00／4101 貸 1000.00
+        voucherService.createDraft("2026-11-10", "未過帳草稿不得匯出", "Amy", List.of(
+                entry("1101", "5000.00", "0"),
+                entry("4101", "0", "5000.00")));
+
+        // 試算表 CSV：1101 借方須仍為 1000.00，不得出現草稿的 5000.00／合計 6000.00
+        Path tbCsv = tempDir.resolve("tb_draft.csv");
+        reportService.exportTrialBalanceCsv(START, END, tbCsv);
+        String tbContent = Files.readString(tbCsv);
+        assertTrue(tbContent.contains("1000.00"), "已過帳金額應在 CSV 內");
+        assertFalse(tbContent.contains("5000.00"), "草稿金額 5000.00 不得出現在 CSV 試算表");
+        assertFalse(tbContent.contains("6000.00"), "草稿不得與已過帳金額合併");
+
+        // 試算表 xlsx：1101 借方 100000 分
+        Path tbXlsx = tempDir.resolve("tb_draft.xlsx");
+        reportService.exportTrialBalanceXlsx(START, END, tbXlsx);
+        try (Workbook wb = openXlsx(tbXlsx)) {
+            Sheet sheet = wb.getSheet("試算表");
+            Row cash = findRowByFirstCell(sheet, 1, "1101");
+            assertMoneyCell(cash.getCell(4), 100000L);
+            assertMoneyCell(cash.getCell(6), 100000L);
+        }
+
+        // 總分類帳 CSV／xlsx：不得出現草稿摘要與草稿金額
+        long accountId = accountDao.findByCode("1101").orElseThrow().id();
+        Path glCsv = tempDir.resolve("gl_draft.csv");
+        reportService.exportGeneralLedgerCsv(accountId, "現金", START, END, glCsv);
+        String glContent = Files.readString(glCsv);
+        assertFalse(glContent.contains("未過帳草稿不得匯出"), "草稿摘要不得出現在 CSV 總分類帳");
+        assertFalse(glContent.contains("5000.00"), "草稿金額不得出現在 CSV 總分類帳");
+
+        Path glXlsx = tempDir.resolve("gl_draft.xlsx");
+        reportService.exportGeneralLedgerXlsx(accountId, "現金", START, END, glXlsx);
+        try (Workbook wb = openXlsx(glXlsx)) {
+            Sheet sheet = wb.getSheet("總分類帳");
+            int expectedRows = reportService.getGeneralLedger(accountId, START, END).size() + 2;
+            assertEquals(expectedRows, sheet.getPhysicalNumberOfRows(),
+                    "總分類帳列數應等於已過帳明細（含期初餘額列）＋標題列＋欄位列，草稿不得新增列數");
+            for (int i = 2; i <= sheet.getLastRowNum(); i++) {
+                assertNotEquals("未過帳草稿不得匯出", sheet.getRow(i).getCell(2).getStringCellValue());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("X10: CSV 與 xlsx 內容一致——六份報表欄位相同，金額數值相同（試算表＋總分類帳逐欄比對）")
+    void testX10_CsvAndXlsxAgree() throws Exception {
+        postSaleVoucher();
+        List<TrialBalanceItem> expectedTb = reportService.getTrialBalance(START, END);
+
+        Path tbCsv = tempDir.resolve("tb_agree.csv");
+        reportService.exportTrialBalanceCsv(START, END, tbCsv);
+        Path tbXlsx = tempDir.resolve("tb_agree.xlsx");
+        reportService.exportTrialBalanceXlsx(START, END, tbXlsx);
+
+        List<String> csvLines = Files.readAllLines(tbCsv);
+        assertFalse(csvLines.isEmpty());
+        assertEquals(List.of("科目代號", "科目名稱", "科目類別", "借貸性別", "借方金額", "貸方金額", "淨餘額"),
+                parseCsvRecord(csvLines.get(0).replace("\uFEFF", "")));
+        assertEquals(expectedTb.size(), csvLines.size() - 1, "CSV 資料列數應等於試算表筆數");
+        try (Workbook wb = openXlsx(tbXlsx)) {
+            Sheet sheet = wb.getSheet("試算表");
+            assertEquals(List.of("科目代號", "科目名稱", "科目類別", "借貸性別", "借方金額", "貸方金額", "淨餘額"),
+                    headerTexts(sheet, 0));
+            for (int i = 0; i < expectedTb.size(); i++) {
+                TrialBalanceItem item = expectedTb.get(i);
+                List<String> csvRow = parseCsvRecord(csvLines.get(i + 1));
+                Row xlsxRow = sheet.getRow(i + 1);
+                assertEquals(item.accountCode(), csvRow.get(0));
+                assertEquals(item.accountCode(), xlsxRow.getCell(0).getStringCellValue());
+                assertEquals(item.accountName(), csvRow.get(1));
+                assertEquals(item.accountName(), xlsxRow.getCell(1).getStringCellValue());
+                assertEquals(MoneyUtil.toMajor(item.totalDebitMinor()).toPlainString(), csvRow.get(4));
+                assertMoneyCell(xlsxRow.getCell(4), item.totalDebitMinor());
+                assertEquals(MoneyUtil.toMajor(item.totalCreditMinor()).toPlainString(), csvRow.get(5));
+                assertMoneyCell(xlsxRow.getCell(5), item.totalCreditMinor());
+                assertEquals(MoneyUtil.toMajor(item.netMinor()).toPlainString(), csvRow.get(6));
+                assertMoneyCell(xlsxRow.getCell(6), item.netMinor());
+            }
+        }
+
+        // 總分類帳：CSV 逐欄與 xlsx 逐格比對（含標題列）
+        long accountId = accountDao.findByCode("1101").orElseThrow().id();
+        List<GeneralLedgerItem> expectedGl = reportService.getGeneralLedger(accountId, START, END);
+        Path glCsv = tempDir.resolve("gl_agree.csv");
+        reportService.exportGeneralLedgerCsv(accountId, "現金", START, END, glCsv);
+        Path glXlsx = tempDir.resolve("gl_agree.xlsx");
+        reportService.exportGeneralLedgerXlsx(accountId, "現金", START, END, glXlsx);
+        List<String> glLines = Files.readAllLines(glCsv);
+        assertEquals("總分類帳 - \"現金\"", glLines.get(0).replace("\uFEFF", ""));
+        assertEquals(List.of("傳票日期", "傳票編號", "摘要", "分錄序號", "備註", "借方金額", "貸方金額", "累積餘額"),
+                parseCsvRecord(glLines.get(1)));
+        try (Workbook wb = openXlsx(glXlsx)) {
+            Sheet sheet = wb.getSheet("總分類帳");
+            assertEquals("總分類帳 - 現金", sheet.getRow(0).getCell(0).getStringCellValue());
+            for (int i = 0; i < expectedGl.size(); i++) {
+                GeneralLedgerItem item = expectedGl.get(i);
+                List<String> csvRow = parseCsvRecord(glLines.get(i + 2));
+                Row xlsxRow = sheet.getRow(i + 2);
+                assertEquals(item.voucherDate(), csvRow.get(0));
+                assertEquals(item.voucherDate(), xlsxRow.getCell(0).getStringCellValue());
+                assertEquals(item.voucherNo(), csvRow.get(1));
+                assertEquals(item.summary(), csvRow.get(2));
+                assertEquals(item.summary(), xlsxRow.getCell(2).getStringCellValue());
+                assertEquals(String.valueOf(item.lineNo()), csvRow.get(3));
+                assertEquals(item.memo(), csvRow.get(4));
+                assertEquals(item.memo(), xlsxRow.getCell(4).getStringCellValue());
+                assertEquals(MoneyUtil.toMajor(item.debitMinor()).toPlainString(), csvRow.get(5));
+                assertMoneyCell(xlsxRow.getCell(5), item.debitMinor());
+                assertEquals(MoneyUtil.toMajor(item.creditMinor()).toPlainString(), csvRow.get(6));
+                assertMoneyCell(xlsxRow.getCell(6), item.creditMinor());
+                assertEquals(MoneyUtil.toMajor(item.balanceMinor()).toPlainString(), csvRow.get(7));
+                assertMoneyCell(xlsxRow.getCell(7), item.balanceMinor());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("X11: CSV 公式注入防護——前導空白後接 =／+／-／@ 的備註亦須加 tab 前綴（與 xlsx 規則一致），正常文字不變")
+    void testX11_CsvFormulaInjectionWithLeadingWhitespace() throws Exception {
+        postVoucher("2026-11-05", "正常摘要", List.of(
+                entry("1101", "  =9*9", "500.00", "0"),
+                entry("4101", "正常備註", "0", "500.00")));
+        postVoucher("2026-11-06", "正常摘要二", List.of(
+                entry("1101", "=cmd|' /C calc'!A0", "300.00", "0"),
+                entry("4101", "正常備註", "0", "300.00")));
+        postVoucher("2026-11-07", "正常摘要三", List.of(
+                entry("1101", "正常備註", "100.00", "0"),
+                entry("4101", "正常備註", "0", "100.00")));
+
+        long accountId = accountDao.findByCode("1101").orElseThrow().id();
+        Path csv = tempDir.resolve("gl_csv_injection.csv");
+        reportService.exportGeneralLedgerCsv(accountId, "現金", START, END, csv);
+        String content = Files.readString(csv);
+
+        // 前導空白＋= 的備註：tab 加在原始值最前面（與 xlsx 的單引號前綴對應的中和方式）
+        assertTrue(content.contains("\"\t  =9*9\""), "前導空白後接 = 的備註須加 tab 前綴，實際內容：" + content);
+        assertFalse(content.contains("\"  =9*9\""), "不得出現未中和的前導空白公式備註");
+        assertTrue(content.contains("\"\t=cmd|' /C calc'!A0\""), "= 開頭的備註須加 tab 前綴");
+        // 正常備註不得被加上 tab
+        assertTrue(content.contains("\"正常備註\""), "正常備註應原樣輸出，不加前綴");
+    }
 }

@@ -530,4 +530,80 @@ public class FixedAssetTest {
         assertEquals(30_000L, frozen.accumulatedDepreciationMinor());
         assertEquals(90_000L, frozen.bookValueMinor());
     }
+
+    // =========================================================================
+    // F17–F19：漏提／多提月份的 true-up（2026-12-10 追蹤補強）
+    // =========================================================================
+
+    @Test
+    @DisplayName("F17: 處分時有漏提月份——累計折舊僅沖銷已過帳數，差額以折舊費用補提，處分後累計折舊歸零")
+    void testF17_DisposalWithMissedMonthsTrueUp() throws SQLException {
+        acquireStandardAsset("FA-090"); // 成本 120,000、年限 12，每月 10,000
+        postMonthlyDepreciation("FA-090", "2026-02-01"); // 僅提列 1 個月 10,000
+        // 2026-04-01 理論累計 30,000，漏提 20,000；價金 100,000，理論帳面價值 90,000，利益 10,000
+        Voucher draft = fixedAssetService.disposeAsset("FA-090", "2026-04-01", 100_000L, "Amy");
+
+        assertEquals("DRAFT", draft.status());
+        assertTrue(draft.isBalanced());
+        assertEquals(100_000L, entryOf(draft, CASH_ACCOUNT).debitMinor());
+        assertEquals(10_000L, entryOf(draft, ACC_DEP_ACCOUNT).debitMinor(),
+                "累計折舊僅沖銷已過帳數 10,000，不得以理論數 30,000 沖銷（否則科目出現借方餘額）");
+        assertEquals(20_000L, entryOf(draft, DEP_EXP_ACCOUNT).debitMinor(),
+                "漏提的 20,000 應以折舊費用補提，而非埋入處分損益");
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
+        assertEquals(10_000L, entryOf(draft, GAIN_ACCOUNT).creditMinor(),
+                "處分利益仍按理論帳面價值衡量（100,000＋30,000－120,000）");
+        assertNoEntry(draft, LOSS_ACCOUNT);
+        assertTrue(draft.summary().contains("補提漏提折舊"));
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "處分過帳後累計折舊科目應歸零");
+        assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "處分過帳後資產科目應歸零");
+        assertEquals(30_000L, postedNetMinor(DEP_EXP_ACCOUNT),
+                "折舊費用合計應等於理論累計折舊 30,000（已提 10,000＋補提 20,000）");
+    }
+
+    @Test
+    @DisplayName("F18: 報廢時有漏提月份——漏提差額以折舊費用補提，剩餘帳面價值認列損失，報廢後累計折舊歸零")
+    void testF18_RetirementWithMissedMonthsTrueUp() throws SQLException {
+        acquireStandardAsset("FA-091");
+        postMonthlyDepreciation("FA-091", "2026-02-01"); // 僅提列 1 個月 10,000
+
+        Voucher draft = fixedAssetService.retireAsset("FA-091", "2026-04-01", "Amy");
+
+        assertTrue(draft.isBalanced());
+        assertEquals(10_000L, entryOf(draft, ACC_DEP_ACCOUNT).debitMinor());
+        assertEquals(20_000L, entryOf(draft, DEP_EXP_ACCOUNT).debitMinor(),
+                "漏提的 20,000 應以折舊費用補提");
+        assertEquals(90_000L, entryOf(draft, LOSS_ACCOUNT).debitMinor(),
+                "報廢損失為理論帳面價值 90,000（非 110,000）");
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
+        assertNoEntry(draft, CASH_ACCOUNT);
+        assertNoEntry(draft, GAIN_ACCOUNT);
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "報廢過帳後累計折舊科目應歸零");
+        assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "報廢過帳後資產科目應歸零");
+        assertEquals(30_000L, postedNetMinor(DEP_EXP_ACCOUNT), "折舊費用合計應等於理論累計折舊 30,000");
+    }
+
+    @Test
+    @DisplayName("F19: 耐用年限變更時有漏提月份——追補額以已過帳累計數為準，過帳後累計數等於新年限應有數")
+    void testF19_UsefulLifeChangeWithMissedMonths() {
+        acquireStandardAsset("FA-092");
+        postMonthlyDepreciation("FA-092", "2026-02-01"); // 僅提列 1 個月 10,000
+
+        // 新年限 6 個月，2026-04-01 應有累計 20,000×3＝60,000；
+        // 以已過帳 10,000 為已提列數，追補 50,000（舊算法以理論 30,000 計，僅追補 30,000）
+        Voucher catchUp = fixedAssetService.changeUsefulLife("FA-092", 6, "2026-04-01", "Amy");
+
+        assertNotNull(catchUp, "應建立追補折舊草稿");
+        assertTrue(catchUp.isBalanced());
+        assertEquals(50_000L, entryOf(catchUp, DEP_EXP_ACCOUNT).debitMinor());
+        assertEquals(50_000L, entryOf(catchUp, ACC_DEP_ACCOUNT).creditMinor());
+
+        voucherService.post(catchUp.id(), "Bob");
+        assertEquals(60_000L, adjustmentService.accumulatedDepreciationPosted("FA-092", ACC_DEP_ACCOUNT),
+                "過帳後累計折舊應等於新年限應有數 60,000");
+    }
 }

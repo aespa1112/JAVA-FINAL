@@ -35,10 +35,14 @@ import java.util.Optional;
 * <li>這是「應計基礎的理論累計數」，假設每月折舊皆已按月提列；它不直接等於
 * 已過帳折舊傳票的合計（後者見
 * {@link AdjustmentService#accumulatedDepreciationPosted}，以傳票摘要含
-* 資產編號者為準）。兩者在每月折舊皆按時建立並過帳時一致；若有月份漏提，
-* 處分／報廢分錄仍按理論累計數沖銷累計折舊科目，差額反映於處分損益——
-* 會計上等同於處分時一次補認列漏提之折舊。測試以「先按月提列並過帳」
-* 使帳載累計數與理論數一致。</li>
+* 資產編號者為準）。兩者在每月折舊皆按時建立並過帳時一致；若有月份漏提
+* 或多提，處分／報廢分錄會在同一張傳票內先做差額 true-up：漏提時借記
+* 折舊費用（理論累計數 − 已過帳累計數）、累計折舊僅借記已過帳數；
+* 多提時貸記折舊費用迴轉超提數、累計折舊借記已過帳全數。如此處分後
+* 累計折舊科目餘額歸零，處分損益仍按理論帳面價值衡量，且漏提的折舊
+* 以折舊費用入帳（現金流量表 5208 加回項得以正確加回），而非埋入
+* 處分損益。耐用年限變更的追補／迴轉亦以「已過帳累計數」為已提列數，
+* 使過帳後累計數等於新年限應有數。</li>
 * <li>已處分／報廢資產的帳面價值以處分／報廢日凍結：{@code bookValueAt} 對
 * 晚於處分／報廢日的指定日期，改以處分／報廢日計算。</li>
 * </ul>
@@ -201,9 +205,11 @@ return created;
 * 處分固定資產：於同一交易內建立處分傳票草稿並將資產標記為 DISPOSED。
 *
 * <p>分錄（金額皆為分；為零的項目不列行）：借 現金／應收（價金）、
-* 借 累計折舊（理論累計數）、借 處分損失 5301（價金＋累計折舊仍不足成本時）、
-* 貸 資產科目（成本）、貸 處分利益 4201（價金＋累計折舊超過成本時）。
-* 帳面價值＝成本－累計折舊，累計折舊＝月折舊額×自啟用日至處分日的整月數、
+* 借 累計折舊（已過帳累計數）、借／貸 折舊費用（僅於已過帳累計數與理論
+* 累計數有差額時：漏提補提、多提迴轉，見類別說明）、借 處分損失 5301
+* （價金＋理論累計折舊仍不足成本時）、貸 資產科目（成本）、貸 處分利益
+* 4201（價金＋理論累計折舊超過成本時）。
+* 帳面價值＝成本－理論累計折舊，理論累計折舊＝月折舊額×自啟用日至處分日的整月數、
 * 以成本為上限（見類別說明）。</p>
 *
 * @param proceedsMinor 處分價金（分），須 &gt;= 0
@@ -266,6 +272,8 @@ throw new BusinessException((retired? "報廢日期": "處分日期")
 }
 BookValue bv = computeBookValue(asset, date);
 long accumulated = bv.accumulatedDepreciationMinor();
+long posted = adjustmentService.accumulatedDepreciationPosted(
+code, asset.accumulatedDepreciationAccountCode());
 long cost = asset.costMinor();
 long diff = proceedsMinor + accumulated - cost; // >0 利益，<0 損失
 long gain = Math.max(0L, diff);
@@ -281,7 +289,13 @@ String summary = "資產編號：" + code
 + MoneyUtil.format(accumulated) + " 元），價金 "
 + MoneyUtil.format(proceedsMinor) + " 元"
 + (gain > 0? "，處分利益 " + MoneyUtil.format(gain) + " 元"
-: loss > 0? "，處分損失 " + MoneyUtil.format(loss) + " 元": "");
+: loss > 0? "，處分損失 " + MoneyUtil.format(loss) + " 元": "")
++ (accumulated > posted? "，補提漏提折舊 "
++ MoneyUtil.format(accumulated - posted) + " 元（已過帳提列 "
++ MoneyUtil.format(posted) + " 元）"
+: posted > accumulated? "，迴轉多提折舊 "
++ MoneyUtil.format(posted - accumulated) + " 元（已過帳提列 "
++ MoneyUtil.format(posted) + " 元）": "");
 List<VoucherEntry> entries = new ArrayList<>();
 int line = 1;
 if (proceedsMinor > 0) {
@@ -291,9 +305,22 @@ Account proceedsAccount = requireAccount(conn,
 entries.add(new VoucherEntry(line++, proceedsAccount.id(),
 action + "：借 " + proceedsAccount.code(), proceedsMinor, 0));
 }
-if (accumulated > 0) {
+if (posted > 0) {
 entries.add(new VoucherEntry(line++, accDep.id(),
-action + "：借 " + accDep.code(), accumulated, 0));
+action + "：借 " + accDep.code(), posted, 0));
+}
+if (accumulated != posted) {
+Account depExpense = requireAccount(conn,
+asset.depreciationExpenseAccountCode(), "折舊費用科目");
+if (accumulated > posted) {
+entries.add(new VoucherEntry(line++, depExpense.id(),
+action + "：借 " + depExpense.code() + "（補提漏提折舊）",
+accumulated - posted, 0));
+} else {
+entries.add(new VoucherEntry(line++, depExpense.id(),
+action + "：貸 " + depExpense.code() + "（迴轉多提折舊）",
+0, posted - accumulated));
+}
 }
 if (loss > 0) {
 Account lossAccount = requireAccount(conn, DEFAULT_LOSS_CODE, "處分損失科目");
@@ -356,8 +383,10 @@ throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
 *
 * <p>重算邏輯（皆以 {@code asOfDate} 當日的整月經過月數為準）：</p>
 * <ul>
-* <li>舊月折舊額 {@code oldMonthly = HALF_UP(成本 ÷ 舊年限)}；
-* 已提列 {@code taken = min(oldMonthly × 經過月數, 成本)}。</li>
+* <li>已提列 {@code taken} 為「已過帳累計折舊」
+* （{@link AdjustmentService#accumulatedDepreciationPosted}），而非
+* 理論數：若有月份漏提或多提，追補／迴轉額會一併補足／沖回，使過帳後
+* 累計數等於新年限應有數；每月皆按時提列時兩者相同。</li>
 * <li>新月折舊額 {@code newMonthly = HALF_UP(成本 ÷ 新年限)}；
 * 依新年限應有累計 {@code shouldHave = min(newMonthly × 經過月數, 成本)}。</li>
 * <li>追補額 {@code catchUp = shouldHave − taken}：為正時建立追補分錄
@@ -387,11 +416,10 @@ throw new BusinessException("資產 " + code + " 目前狀態為 " + asset.statu
 + "，僅 ACTIVE 資產可變更耐用年限");
 }
 int elapsed = elapsedMonths(LocalDate.parse(asset.startDate()), LocalDate.parse(date));
-long oldMonthly = AdjustmentService.monthlyStraightLineMinor(
-asset.costMinor(), asset.usefulLifeMonths());
 long newMonthly = AdjustmentService.monthlyStraightLineMinor(
 asset.costMinor(), newLifeMonths);
-long taken = cappedProduct(oldMonthly, elapsed, asset.costMinor());
+long taken = adjustmentService.accumulatedDepreciationPosted(
+code, asset.accumulatedDepreciationAccountCode());
 long shouldHave = cappedProduct(newMonthly, elapsed, asset.costMinor());
 long catchUp = shouldHave - taken;
 

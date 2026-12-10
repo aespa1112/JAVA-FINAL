@@ -1,4 +1,4 @@
-# 會計資料處理作業手冊（JAVA-FINAL，schema v4）
+# 會計資料處理作業手冊（JAVA-FINAL，schema v5）
 
 > 本文件描述本系統作業程序。系統為教學／內部記帳系統，**不得宣稱已通過正式法規合規認證**。
 > 對外申報、報稅仍須經財政部官方平台與專業人員覆核。
@@ -18,7 +18,7 @@
 - 制單與審核不得為同一人（職責分離）；沖銷發起人不得自行審核。
 - 停用帳號立即使 Session 失效。
 
-## 2. 會計科目代碼對照（摘要，v4 共 59 筆）
+## 2. 會計科目代碼對照（摘要，v5 共 59 筆）
 | 代碼前綴 | 類型 | 備註 |
 |---------|------|------|
 | 1xxx | 資產 ASSET | 含 1142 進項稅額、1123 備抵呆帳、1511／1512 累計折舊、1701 電腦軟體、1711 累計攤銷；流動／非流動分類見 `classification` 欄位 |
@@ -50,8 +50,14 @@
 - **決算調整（`AdjustmentService`）**：直線法折舊（以 1511 累計折舊為貸方，
   月提＝成本／耐用月數 HALF_UP，不得超過成本）、攤銷（5211／1711）、
   應計費用／收入、預付攤銷、預收實現、存貨盤點、備抵呆帳提列。
-  調整分錄皆為平衡傳票（MAKER 制單、CHECKER 過帳），不直接改資料庫。
-  固定資產登記於 `fixed_assets` 表（資產代號、成本、耐用月數、累計折舊科目）。
+  調整分錄皆為平衡傳票（MAKER 制單、CHECKER 過帳），不直接改資料庫，
+  摘要以「【調整】」前綴標示。
+  固定資產登記於 `fixed_assets` 表（資產代號、成本、耐用月數、累計折舊科目、
+  折舊費用科目）。取得建立借資產／貸現金（或應付）草稿；每月折舊借 5208／
+  貸 1511，累計提列以成本為上限；處分／報廢按理論帳面價值衡量損益
+  （利益入 4201、損失入 5301），若有月份漏提或多提，差額於同一張分錄
+  以折舊費用補提或迴轉，處分後累計折舊歸零；耐用年限變更依新年限追補
+  或迴轉折舊，追補額以已過帳累計數為準。
 - 月結：CHECKER 鎖定 `fiscal_periods`；有未過帳草稿時拒絕結帳。
 - 年結前：十二個月均須 CLOSED、無 DRAFT、無未完成沖銷草稿、年度結帳紀錄唯一。
 - 年結產生 `voucher_type=YEAR_END_CLOSE` 傳票，並寫入 `year_end_closings` 狀態機；
@@ -66,7 +72,9 @@
 - 資產負債表：流動／非流動分類（`accounts.classification`）、權益含 3301／3302。
 - 權益變動表：期初權益、本期淨利、股利、其他綜合損益（佔位）、期末權益。
 - 現金流量表（間接法）：加回折舊、攤銷、呆帳等非現金項目（以實際已過帳金額計）。
-- 報表只計已過帳傳票；CSV 匯出防公式注入。
+- 報表只計已過帳傳票；CSV 與 xlsx 匯出欄位與金額一致，僅匯出已過帳傳票。
+  公式注入防護：xlsx 文字儲存格永不為公式，=／+／-／@ 開頭者（含前導空白）
+  加單引號前綴；CSV 則加 tab 前綴。
 
 ## 6. 備份復原與資料保存程序
 1. 使用系統「一鍵備份」或 `BackupService.backup`（僅 CHECKER）。
@@ -96,11 +104,15 @@
 - 附件與傳票 ID 關聯保存；已過帳傳票附件不可直接刪除，須經 CHECKER 核准銷毀，
   且不得早於其傳票保存年限屆滿前銷毀；刪除須留審計軌跡。
 
-## 9. 升級（schema v4）
-- 新建帳套由 `schema.sql` 直接建立 v4 結構（59 筆科目、classification、fixed_assets、
+## 9. 升級（schema v4 → v5）
+- 新建帳套由 `schema.sql` 直接建立 v5 結構（59 筆科目、classification、fixed_assets、
   audit_log 雜湊欄位）。
 - 舊帳套（v3）由 `DbManager.migrateToV4` 在交易內升級：補 audit_log 雜湊欄位、
   attachment／destruction_log 欄位、classification＋fixed_assets、31 筆新增科目
   （INSERT OR IGNORE，冪等）。升級失敗整筆回滾，版本號不前進。
+- 舊帳套（v4）由 `DbManager.migrateToV5` 在交易內升級：`fixed_assets` 補處分／
+  報廢欄位（disposal_date／disposal_proceeds_minor／retired_date／
+  disposal_voucher_id），status CHECK 擴充含 RETIRED。升級失敗整筆回滾，版本號不前進。
 - 遷移檔備查：`MIGRATION-v4-tax-chart.sql`、`MIGRATION-v4-audit-retention.sql`、
-  `MIGRATION-v4-adjust-eas.sql`（三者合併為單一 v4，版本號只升一次）。
+  `MIGRATION-v4-adjust-eas.sql`（三者合併為單一 v4，版本號只升一次）、
+  `MIGRATION-v5-fixed-assets.sql`（v4 → v5）。

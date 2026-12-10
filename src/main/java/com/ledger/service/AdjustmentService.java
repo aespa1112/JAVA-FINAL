@@ -26,7 +26,7 @@ import java.util.List;
 * 會計師（CHECKER）{@link VoucherService#post} 過帳；本類別不做任何直接 DB
 * 寫入傳票主檔／明細（fixed_assets 資產主檔除外，該表為主檔資料、非傳票，
 * 其寫入方式與 {@code AccountDao.create} 相同）。</li>
-* <li>調整分錄的身分標記為摘要前綴 {@link #ADJUSTMENT_SUMMARY_PREFIX}（「」），
+* <li>調整分錄的身分標記為摘要前綴 {@link #ADJUSTMENT_SUMMARY_PREFIX}（「【調整】」），
 * 可用 {@link #isAdjustmentVoucher(Voucher)} 判別。刻意不寫入
 * {@code vouchers.voucher_type}：schema.sql 並無該欄位（由
 * {@code YearEndClosingService.ensureTable} 於執行期補欄），且
@@ -34,7 +34,10 @@ import java.util.List;
 * {@code YearEndClosingService.balancesByType} 只結轉
 * {@code voucher_type IS NULL / 'NORMAL' / ''} 的傳票——調整分錄保持
 * NULL，才能在年結時被正常結轉；若未來以直接 SQL 改寫類型，反而會使
-* 調整金額逃過年結，造成損益表／資產負債表不一致。</li>
+* 調整金額逃過年結，造成損益表／資產負債表不一致。
+* 注意：此摘要前綴僅為人工識別與 {@code isAdjustmentVoucher} 判別之用，
+* 現金流量表的折舊／攤銷／呆帳加回是依費用科目代號（5208／5211／5209／5210）
+* 取已過帳實際發生額，年結識別則依 {@code voucher_type}，皆不依賴本前綴。</li>
 * <li>科目一律以「代號」指定、執行期以 {@link AccountDao#findByCode} 解析。
 * 累計折舊、備抵呆帳、攤銷費用等科目由工作流程 A 補入標準科目表；
 * 若代號不存在，本服務拋出指明代號的 {@link BusinessException}，
@@ -46,7 +49,7 @@ import java.util.List;
 public class AdjustmentService {
 
 /** 調整分錄摘要前綴，同時是現金流量表「加回項」與年結識別的依據。 */
-public static final String ADJUSTMENT_SUMMARY_PREFIX = "";
+public static final String ADJUSTMENT_SUMMARY_PREFIX = "【調整】";
 
 /** 折舊費用（種子科目表已有）。 */
 public static final String DEFAULT_DEPRECIATION_EXPENSE_CODE = "5208";
