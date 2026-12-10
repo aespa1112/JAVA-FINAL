@@ -27,12 +27,12 @@ public class PolicyTest {
     // ================= TaxPolicy =================
 
     @Test
-    @DisplayName("POL-01: 營業稅率 5%、拆分分母 105、分子 5、小數 2 位、HALF_UP")
+    @DisplayName("POL-01: 營業稅率 5%、拆分分母 105、分子 5、稅額以元計（小數 0 位）、HALF_UP")
     void testTax01_Constants() {
         assertEquals(new BigDecimal("0.05"), TaxPolicy.VAT_RATE);
         assertEquals(new BigDecimal("105"), TaxPolicy.GROSS_DIVISOR);
         assertEquals(new BigDecimal("5"), TaxPolicy.VAT_NUMERATOR);
-        assertEquals(2, TaxPolicy.SCALE);
+        assertEquals(0, TaxPolicy.SCALE);
         assertEquals(RoundingMode.HALF_UP, TaxPolicy.ROUNDING);
         // DEFAULT 實例的值必須與靜態常數一致（防漂移）。
         assertEquals(TaxPolicy.VAT_RATE, TaxPolicy.DEFAULT.vatRate());
@@ -46,20 +46,41 @@ public class PolicyTest {
     @DisplayName("POL-02: 含稅 105,000 → 淨額 100,000＋稅額 5,000")
     void testTax02_Split105000() {
         TaxPolicy.Split split = TaxPolicy.DEFAULT.split(new BigDecimal("105000"));
-        assertEquals(new BigDecimal("105000.00"), split.grossAmount());
-        assertEquals(new BigDecimal("100000.00"), split.netAmount());
-        assertEquals(new BigDecimal("5000.00"), split.vatAmount());
+        assertEquals(new BigDecimal("105000"), split.grossAmount());
+        assertEquals(new BigDecimal("100000"), split.netAmount());
+        assertEquals(new BigDecimal("5000"), split.vatAmount());
         assertEquals(split.grossAmount(), split.netAmount().add(split.vatAmount()),
                 "淨額＋稅額必須等於含稅總額，分毫不差");
     }
 
     @Test
-    @DisplayName("POL-03: 含稅 1,000 → 稅額 47.62、淨額 952.38（HALF_UP 至分）")
+    @DisplayName("POL-03: 含稅 1,000 → 稅額 48、淨額 952（HALF_UP 至元）")
     void testTax03_SplitRounding() {
         TaxPolicy.Split split = TaxPolicy.DEFAULT.split(new BigDecimal("1000"));
-        assertEquals(new BigDecimal("47.62"), split.vatAmount(), "1,000×5/105=47.619…應進位為 47.62");
-        assertEquals(new BigDecimal("952.38"), split.netAmount());
+        assertEquals(new BigDecimal("48"), split.vatAmount(), "1,000×5/105=47.619…應進位為 48（元）");
+        assertEquals(new BigDecimal("952"), split.netAmount());
         assertEquals(split.grossAmount(), split.netAmount().add(split.vatAmount()));
+    }
+
+    @Test
+    @DisplayName("POL-03b: 稅別拆分——零稅率／免稅／不可扣抵稅額皆為 0、淨額即總額；銷貨之不可扣抵由服務層拒絕")
+    void testTax03b_SplitByCategory() {
+        TaxPolicy.Split zero = TaxPolicy.DEFAULT.split(new BigDecimal("105000"),
+                TaxPolicy.TaxCategory.ZERO_RATE);
+        assertEquals(new BigDecimal("0"), zero.vatAmount());
+        assertEquals(new BigDecimal("105000"), zero.netAmount());
+        TaxPolicy.Split exempt = TaxPolicy.DEFAULT.split(new BigDecimal("105000"),
+                TaxPolicy.TaxCategory.EXEMPT);
+        assertEquals(new BigDecimal("0"), exempt.vatAmount());
+        assertEquals(new BigDecimal("105000"), exempt.netAmount());
+        // 不可扣抵：拆分層面亦無可扣抵稅額（稅額併入成本由 TaxService 傳票層處理，
+        // 銷貨使用不可扣抵由 TaxService 拒絕，見 TAX-14），故不拋錯。
+        TaxPolicy.Split nonDeductible = TaxPolicy.DEFAULT.split(new BigDecimal("105000"),
+                TaxPolicy.TaxCategory.NON_DEDUCTIBLE);
+        assertEquals(new BigDecimal("0"), nonDeductible.vatAmount());
+        assertEquals(new BigDecimal("105000"), nonDeductible.netAmount());
+        assertThrows(IllegalArgumentException.class, () -> TaxPolicy.DEFAULT.split(
+                new BigDecimal("105000"), null));
     }
 
     @Test
@@ -93,20 +114,42 @@ public class PolicyTest {
     }
 
     @Test
-    @DisplayName("POL-07: 屆滿日＝年度終了日＋保存年數（憑證 2025→2030-12-31；帳簿 2020→2030-12-31）")
+    @DisplayName("POL-07: 屆滿日＝決算程序終了日（預設次年 6 月 30 日）＋保存年數（憑證 2025→2031-06-30；帳簿 2020→2031-06-30）")
     void testRetention03_ExpiryDate() {
-        assertEquals(LocalDate.of(2030, 12, 31), RetentionPolicy.DEFAULT.expiryDate("VOUCHER", 2025));
-        assertEquals(LocalDate.of(2030, 12, 31), RetentionPolicy.DEFAULT.expiryDate("BOOK", 2020));
-        assertEquals(LocalDate.of(2035, 12, 31), RetentionPolicy.DEFAULT.expiryDate("REPORT", 2025));
+        assertEquals(LocalDate.of(2031, 6, 30), RetentionPolicy.DEFAULT.expiryDate("VOUCHER", 2025));
+        assertEquals(LocalDate.of(2031, 6, 30), RetentionPolicy.DEFAULT.expiryDate("BOOK", 2020));
+        assertEquals(LocalDate.of(2036, 6, 30), RetentionPolicy.DEFAULT.expiryDate("REPORT", 2025));
     }
 
     @Test
-    @DisplayName("POL-08: 屆滿須嚴格晚於屆滿日：2030-12-31 不合格，2031-01-01 合格")
+    @DisplayName("POL-07b: 決算程序終了日預設為次年 6 月 30 日（股東會承認期限）；指定日期時屆滿日以該日為起算基準")
+    void testRetention03b_ClosingCompletionDateDefault() {
+        assertEquals(LocalDate.of(2026, 6, 30), RetentionPolicy.closingCompletionDateDefault(2025));
+        assertEquals(LocalDate.of(2021, 6, 30), RetentionPolicy.closingCompletionDateDefault(2020));
+        // 指定決算終了日 2026-04-15：憑證 2025 屆滿日為 2031-04-15
+        assertEquals(LocalDate.of(2031, 4, 15), RetentionPolicy.DEFAULT.expiryDate(
+                "VOUCHER", 2025, LocalDate.of(2026, 4, 15)));
+        assertEquals(LocalDate.of(2031, 4, 15), RetentionPolicy.DEFAULT.expiryDate(
+                "BOOK", 2020, LocalDate.of(2021, 4, 15)));
+        // Policy 為純計算器，不驗證終了日是否晚於年度終了日；
+        // 該驗證在 RetentionPolicyService.setClosingCompletionDate（見 C09c），
+        // 此處僅確認傳入的終了日直接作為起算基準。
+        assertEquals(LocalDate.of(2030, 12, 31), RetentionPolicy.DEFAULT.expiryDate(
+                "VOUCHER", 2025, LocalDate.of(2025, 12, 31)));
+    }
+
+    @Test
+    @DisplayName("POL-08: 屆滿須嚴格晚於屆滿日：2031-06-30 不合格，2031-07-01 合格")
     void testRetention04_EligibilityBoundary() {
-        assertFalse(RetentionPolicy.DEFAULT.isEligible("VOUCHER", 2025, LocalDate.of(2030, 12, 31)));
-        assertTrue(RetentionPolicy.DEFAULT.isEligible("VOUCHER", 2025, LocalDate.of(2031, 1, 1)));
-        assertFalse(RetentionPolicy.DEFAULT.isEligible("BOOK", 2020, LocalDate.of(2030, 12, 31)));
-        assertTrue(RetentionPolicy.DEFAULT.isEligible("BOOK", 2020, LocalDate.of(2031, 1, 1)));
+        assertFalse(RetentionPolicy.DEFAULT.isEligible("VOUCHER", 2025, LocalDate.of(2031, 6, 30)));
+        assertTrue(RetentionPolicy.DEFAULT.isEligible("VOUCHER", 2025, LocalDate.of(2031, 7, 1)));
+        assertFalse(RetentionPolicy.DEFAULT.isEligible("BOOK", 2020, LocalDate.of(2031, 6, 30)));
+        assertTrue(RetentionPolicy.DEFAULT.isEligible("BOOK", 2020, LocalDate.of(2031, 7, 1)));
+        // 指定決算終了日 2026-04-15 時，屆滿日 2031-04-15
+        assertFalse(RetentionPolicy.DEFAULT.isEligible("VOUCHER", 2025,
+                LocalDate.of(2026, 4, 15), LocalDate.of(2031, 4, 15)));
+        assertTrue(RetentionPolicy.DEFAULT.isEligible("VOUCHER", 2025,
+                LocalDate.of(2026, 4, 15), LocalDate.of(2031, 4, 16)));
     }
 
     @Test

@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 5;
+    public static final int CURRENT_SCHEMA_VERSION = 6;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -231,6 +231,9 @@ public final class DbManager {
                 }
                 if (version < 5) {
                     migrateToV5(conn);
+                }
+                if (version < 6) {
+                    migrateToV6(conn);
                 }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
@@ -597,6 +600,102 @@ public final class DbManager {
         }
     }
 
+    /**
+     * v5 → v6 遷移（五項優化；與 MIGRATION-v6-optimization.sql 等價、冪等）。
+     *
+     * <p>內容：營業外損益科目 7201／7202（INSERT OR IGNORE）、fixed_assets
+     * 重建為 v6 定義（新增 salvage_value_minor 殘值欄位，預設 0；既有資產
+     * 殘值 0，與舊版全額攤提完全一致）、retention_closing 決算終了日表、
+     * 期間一致性觸發器（經 upgradeTriggers 由 schema.sql 重建全部觸發器）。</p>
+     *
+     * <p>由 {@link #migrateSchema} 在 v6 升級交易內呼叫；亦可單獨呼叫（此時本方法
+     * 自行管理交易）。若呼叫端已在交易內（autoCommit=false），本方法不提交、
+     * 不回滾，交由呼叫端統一提交。</p>
+     */
+    public static void migrateToV6(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            // 1. 營業外損益科目 7201／7202（可重複執行）
+            try (Statement st = conn.createStatement()) {
+                st.execute("INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled, classification) VALUES "
+                        + "('7201', '處分不動產、廠房及設備利益', 'REVENUE', 'CREDIT', 1, 1, NULL), "
+                        + "('7202', '處分不動產、廠房及設備損失', 'EXPENSE', 'DEBIT', 1, 1, NULL)");
+            }
+            // 2. fixed_assets：補殘值欄位；若 CHECK 約束尚未到位則重建為 v6 定義
+            if (tableExists(conn, "fixed_assets")) {
+                if (!columnExists(conn, "fixed_assets", "salvage_value_minor")) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("ALTER TABLE fixed_assets ADD COLUMN salvage_value_minor INTEGER NOT NULL DEFAULT 0");
+                    }
+                }
+                String tableSql = null;
+                try (Statement st = conn.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT sql FROM sqlite_master WHERE type='table' AND name='fixed_assets'")) {
+                    if (rs.next()) {
+                        tableSql = rs.getString(1);
+                    }
+                }
+                if (tableSql != null && !tableSql.contains("salvage_value_minor < cost_minor")) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("DROP TABLE IF EXISTS fixed_assets_v5");
+                        st.execute("ALTER TABLE fixed_assets RENAME TO fixed_assets_v5");
+                        st.execute("CREATE TABLE fixed_assets ("
+                                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                + "asset_code TEXT NOT NULL UNIQUE, "
+                                + "name TEXT NOT NULL, "
+                                + "asset_account_code TEXT NOT NULL, "
+                                + "cost_minor INTEGER NOT NULL CHECK (cost_minor > 0), "
+                                + "useful_life_months INTEGER NOT NULL CHECK (useful_life_months > 0), "
+                                + "salvage_value_minor INTEGER NOT NULL DEFAULT 0 "
+                                + "CHECK (salvage_value_minor >= 0 AND salvage_value_minor < cost_minor), "
+                                + "accumulated_depreciation_account_code TEXT NOT NULL, "
+                                + "depreciation_expense_account_code TEXT NOT NULL, "
+                                + "start_date TEXT NOT NULL, "
+                                + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED','RETIRED')), "
+                                + "disposal_date TEXT, "
+                                + "disposal_proceeds_minor INTEGER, "
+                                + "retired_date TEXT, "
+                                + "disposal_voucher_id INTEGER REFERENCES vouchers(id))");
+                        st.execute("INSERT INTO fixed_assets ("
+                                + "id, asset_code, name, asset_account_code, cost_minor, useful_life_months, "
+                                + "salvage_value_minor, accumulated_depreciation_account_code, "
+                                + "depreciation_expense_account_code, start_date, status, disposal_date, "
+                                + "disposal_proceeds_minor, retired_date, disposal_voucher_id) SELECT "
+                                + "id, asset_code, name, asset_account_code, cost_minor, useful_life_months, "
+                                + "salvage_value_minor, accumulated_depreciation_account_code, "
+                                + "depreciation_expense_account_code, start_date, status, disposal_date, "
+                                + "disposal_proceeds_minor, retired_date, disposal_voucher_id FROM fixed_assets_v5");
+                        st.execute("DROP TABLE fixed_assets_v5");
+                    }
+                }
+            }
+            // 3. retention_closing：每會計年度之決算程序終了日（商業會計法第 38 條起算日）
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE IF NOT EXISTS retention_closing ("
+                        + "fiscal_year INTEGER PRIMARY KEY, "
+                        + "closing_completed_date TEXT NOT NULL)");
+            }
+            // 4. 期間一致性觸發器：由 schema.sql 重建全部觸發器（含 v6 新增三個）
+            upgradeTriggers(conn);
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v6 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
     private static boolean tableExists(Connection conn, String table) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?")) {
@@ -630,6 +729,9 @@ public final class DbManager {
                 "trg_entry_no_update_on_posted",
                 "trg_entry_no_delete_on_posted",
                 "trg_period_locked",
+                "trg_period_locked_update",
+                "trg_voucher_date_period_insert",
+                "trg_voucher_date_period_update",
                 "trg_audit_immutable",
                 "trg_audit_immutable_update",
                 "trg_audit_immutable_delete",

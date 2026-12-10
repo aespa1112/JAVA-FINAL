@@ -9,6 +9,7 @@ import com.ledger.dao.VoucherDao;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.Voucher;
 import com.ledger.model.VoucherEntry;
+import com.ledger.policy.RetentionPolicy;
 import com.ledger.service.AttachmentService;
 import com.ledger.service.ClosingService;
 import com.ledger.service.RetentionPolicyService;
@@ -284,23 +285,48 @@ public class RetentionAuditTest {
     // ---------- 3. 會計年度終了日起算 ----------
 
     @Test
-    @DisplayName("C09: 起算日為年度終了日（12/31），非紀錄日")
+    @DisplayName("C09: 起算日為決算程序終了日（預設次年 6 月 30 日），非紀錄日亦非 12/31")
     void testC09_FiscalYearEndAsStartDate() {
         // 2025-01-10 的憑證：舊演算法（紀錄日＋5 年）會在 2030-06-01 誤判合格；
-        // 正確演算法以 2025-12-31 起算，2030-06-01 仍不合格。
+        // 正確演算法以決算終了日 2026-06-30 起算，2030-06-01 仍不合格。
         assertFalse(retentionService.isEligibleForDestruction(
                 "VOUCHER", LocalDate.of(2025, 1, 10), LocalDate.of(2030, 6, 1)));
         // 2025 年 12 月憑證：2030 年 1 月不合格（任務指定案例）。
         assertFalse(retentionService.isEligibleForDestruction(
                 "VOUCHER", LocalDate.of(2025, 12, 15), LocalDate.of(2030, 1, 15)));
-        // 屆滿日當天（2030-12-31）仍不合格，翌日（2031-01-01）才合格。
-        assertFalse(retentionService.isEligibleForDestruction("VOUCHER", 2025, LocalDate.of(2030, 12, 31)));
-        assertTrue(retentionService.isEligibleForDestruction("VOUCHER", 2025, LocalDate.of(2031, 1, 1)));
+        // 屆滿日當天（2031-06-30）仍不合格，翌日（2031-07-01）才合格。
+        assertFalse(retentionService.isEligibleForDestruction("VOUCHER", 2025, LocalDate.of(2031, 6, 30)));
+        assertTrue(retentionService.isEligibleForDestruction("VOUCHER", 2025, LocalDate.of(2031, 7, 1)));
         assertEquals(LocalDate.of(2025, 12, 31), RetentionPolicyService.fiscalYearEnd(2025));
-        assertEquals(LocalDate.of(2030, 12, 31), retentionService.retentionExpiryDate("VOUCHER", 2025));
-        // 帳簿 10 年：2020 年度須到 2031-01-01 才合格。
-        assertFalse(retentionService.isEligibleForDestruction("BOOK", 2020, LocalDate.of(2030, 12, 31)));
-        assertTrue(retentionService.isEligibleForDestruction("BOOK", 2020, LocalDate.of(2031, 1, 1)));
+        assertEquals(LocalDate.of(2026, 6, 30),
+                RetentionPolicy.closingCompletionDateDefault(2025));
+        assertEquals(LocalDate.of(2031, 6, 30), retentionService.retentionExpiryDate("VOUCHER", 2025));
+        // 帳簿 10 年：2020 年度須到 2031-07-01 才合格。
+        assertFalse(retentionService.isEligibleForDestruction("BOOK", 2020, LocalDate.of(2031, 6, 30)));
+        assertTrue(retentionService.isEligibleForDestruction("BOOK", 2020, LocalDate.of(2031, 7, 1)));
+    }
+
+    @Test
+    @DisplayName("C09b: 指定決算終了日後，保存屆滿日以該日為起算基準")
+    void testC09b_CustomClosingCompletionDate() throws SQLException {
+        retentionService.setClosingCompletionDate(2025, LocalDate.of(2026, 4, 15), "Bob");
+        assertEquals(LocalDate.of(2026, 4, 15), retentionService.getClosingCompletionDate(2025));
+        assertEquals(LocalDate.of(2031, 4, 15), retentionService.retentionExpiryDate("VOUCHER", 2025));
+        assertFalse(retentionService.isEligibleForDestruction("VOUCHER", 2025, LocalDate.of(2031, 4, 15)));
+        assertTrue(retentionService.isEligibleForDestruction("VOUCHER", 2025, LocalDate.of(2031, 4, 16)));
+        // 同一年度的報表亦以該決算終了日起算（2026-04-15＋10 年＝2036-04-15）
+        assertEquals(LocalDate.of(2036, 4, 15), retentionService.retentionExpiryDate("REPORT", 2025));
+        // 未設定年度仍以預設次年 6 月 30 日起算
+        assertEquals(LocalDate.of(2035, 6, 30), retentionService.retentionExpiryDate("REPORT", 2024));
+    }
+
+    @Test
+    @DisplayName("C09c: 決算終了日不得早於或等於該年 12 月 31 日")
+    void testC09c_InvalidClosingCompletionDateRejected() {
+        assertThrows(BusinessException.class, () ->
+                retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 31), "Bob"));
+        assertThrows(BusinessException.class, () ->
+                retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 6, 30), "Bob"));
     }
 
     // ---------- 4. 審計雜湊鏈 ----------
@@ -554,10 +580,10 @@ public class RetentionAuditTest {
     }
 
     @Test
-    @DisplayName("C20: v5 遷移後 schema_version 為 5，且新欄位存在")
+    @DisplayName("C20: v6 遷移後 schema_version 為 6，且新欄位存在")
     void testC20_SchemaVersion4() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(5, DbManager.getSchemaVersion(conn));
+            assertEquals(6, DbManager.getSchemaVersion(conn));
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("PRAGMA table_info(audit_log)")) {
                 boolean hasPrev = false, hasHash = false;

@@ -25,13 +25,15 @@ import java.util.Optional;
 * <h2>累計折舊與帳面價值的計算方式（本服務的核心約定）</h2>
 * <p>本服務採「直線法、按整月計提」：</p>
 * <ul>
-* <li>每月折舊額 {@code monthly = HALF_UP(成本 ÷ 耐用年限月數)}，
+* <li>可折舊總額 {@code base = 成本 − 估計殘值}（v6；殘值預設 0 時等同舊版成本）。
+* 每月折舊額 {@code monthly = HALF_UP(base ÷ 耐用年限月數)}，
 * 與 {@link AdjustmentService#monthlyStraightLineMinor} 完全相同（不另寫公式）。</li>
 * <li>經過月數 {@code elapsedMonths} 為自 {@code start_date} 起至指定日期止的
 * 「整月數」（{@code ChronoUnit.MONTHS.between}，未滿一個月不計；指定日期
 * 早於啟用日時為 0）。</li>
-* <li>累計折舊 {@code accumulated = min(monthly × elapsedMonths, 成本)}，
-* 以成本為上限；帳面價值 {@code bookValue = 成本 − 累計折舊}。</li>
+* <li>累計折舊 {@code accumulated = min(monthly × elapsedMonths, base)}，
+* 以可折舊總額為上限；帳面價值 {@code bookValue = 成本 − 累計折舊}，
+* 最低為殘值（殘值部分永不折舊）。</li>
 * <li>這是「應計基礎的理論累計數」，假設每月折舊皆已按月提列；它不直接等於
 * 已過帳折舊傳票的合計（後者見
 * {@link AdjustmentService#accumulatedDepreciationPosted}，以傳票摘要含
@@ -47,11 +49,15 @@ import java.util.Optional;
 * 晚於處分／報廢日的指定日期，改以處分／報廢日計算。</li>
 * </ul>
 *
-* <h2>處分損益科目</h2>
-* <p>科目表無 4199／5299 式專屬處分損益科目，故沿用種子科目表現有之
-* 「其他損益」科目（與 {@link AdjustmentService} 存貨盤盈／盤虧相同選擇）：
-* 處分利益貸記 {@code 4201 其他營業收入}，處分／報廢損失借記
-* {@code 5301 雜項支出}。若日後科目表增設專屬科目，只需改寫下方常數。</p>
+* <h2>處分損益科目（v6）</h2>
+* <p>依《商業會計處理準則》第 32、36 條，處分不動產、廠房及設備之損益屬於
+* 「營業外收益及費損」，不得混入營業收入／營業費用，否則扭曲營業利益：
+* 處分利益貸記 {@code 7201 處分不動產、廠房及設備利益}（REVENUE），
+* 處分／報廢損失借記 {@code 7202 處分不動產、廠房及設備損失}（EXPENSE）。
+* 代號依經濟部「商業會計項目表」（104 年 12 月）：720 處分不動產、廠房及
+* 設備損益 → 7201 利益、7202 損失。損益表已將 7xxx 歸類為營業外收支
+* （{@code ReportDao.isNonOperatingCode}），故營業利益不再含處分損益；
+* 存貨盤盈／盤虧仍沿用 4201／5301（屬營業項目，與處分損益無關）。</p>
 *
 * <h2>職責分離</h2>
 * <p>本服務建立的所有傳票皆為 DRAFT；過帳一律由另一位 CHECKER 經
@@ -61,16 +67,17 @@ public class FixedAssetService {
 
 /** 預設價金科目：1101 庫存現金（取得價款／支付價款皆同）。 */
 public static final String DEFAULT_CASH_CODE = "1101";
-/** 處分利益科目：4201 其他營業收入。 */
-public static final String DEFAULT_GAIN_CODE = "4201";
-/** 處分／報廢損失科目：5301 雜項支出。 */
-public static final String DEFAULT_LOSS_CODE = "5301";
+/** 處分利益科目：7201 處分不動產、廠房及設備利益（營業外收益）。 */
+public static final String DEFAULT_GAIN_CODE = "7201";
+/** 處分／報廢損失科目：7202 處分不動產、廠房及設備損失（營業外費損）。 */
+public static final String DEFAULT_LOSS_CODE = "7202";
 
 /** 某資產於某日的帳面價值試算（純計算，不建立傳票）。 */
 public record BookValue(
 String assetCode,
 String asOfDate,
 long costMinor,
+long salvageValueMinor,
 long accumulatedDepreciationMinor,
 long bookValueMinor,
 long monthlyMinor,
@@ -110,6 +117,21 @@ public Voucher acquireAsset(String assetCode, String name, String assetAccountCo
 long costMinor, int usefulLifeMonths,
 String accumulatedDepreciationCode, String depreciationExpenseCode,
 String acquisitionDate, String paymentAccountCode, String maker) {
+return acquireAsset(assetCode, name, assetAccountCode, costMinor, 0L, usefulLifeMonths,
+accumulatedDepreciationCode, depreciationExpenseCode, acquisitionDate,
+paymentAccountCode, maker);
+}
+
+/**
+* 取得固定資產（含估計殘值，v6）：於同一交易內建立取得傳票草稿
+* （借 資產科目、貸 現金或應付科目）並登記資產主檔。
+*
+* @param salvageMinor 估計殘值（分），須 &gt;= 0 且 &lt; 成本
+*/
+public Voucher acquireAsset(String assetCode, String name, String assetAccountCode,
+long costMinor, long salvageMinor, int usefulLifeMonths,
+String accumulatedDepreciationCode, String depreciationExpenseCode,
+String acquisitionDate, String paymentAccountCode, String maker) {
 String date = requireDate(acquisitionDate, "取得日期");
 String paymentCode = (paymentAccountCode == null || paymentAccountCode.isBlank())
 ? DEFAULT_CASH_CODE: paymentAccountCode.trim();
@@ -117,15 +139,17 @@ try (Connection conn = DbManager.get()) {
 boolean originAutoCommit = conn.getAutoCommit();
 conn.setAutoCommit(false);
 try {
-// 先登記主檔（重複編號、科目不存在等驗證失敗時，尚未建立任何傳票）
+// 先登記主檔（重複編號、科目不存在、殘值不合法等驗證失敗時，尚未建立任何傳票）
 adjustmentService.registerAsset(assetCode, name, assetAccountCode,
-costMinor, usefulLifeMonths,
+costMinor, salvageMinor, usefulLifeMonths,
 accumulatedDepreciationCode, depreciationExpenseCode, date);
 Account asset = requireAccount(conn, assetAccountCode, "資產科目");
 Account payment = requireAccount(conn, paymentCode, "支付科目");
 String summary = "資產編號：" + assetCode.trim()
 + "（" + (name == null? assetCode.trim(): name.trim()) + "），成本 "
-+ MoneyUtil.format(costMinor) + " 元，耐用年限 " + usefulLifeMonths + " 個月";
++ MoneyUtil.format(costMinor) + " 元"
++ (salvageMinor > 0? "（殘值 " + MoneyUtil.format(salvageMinor) + " 元）": "")
++ "，耐用年限 " + usefulLifeMonths + " 個月";
 List<VoucherEntry> entries = List.of(
 new VoucherEntry(1, asset.id(), "取得：借 " + asset.code(), costMinor, 0),
 new VoucherEntry(2, payment.id(), "取得：貸 " + payment.code(), 0, costMinor)
@@ -157,6 +181,16 @@ accumulatedDepreciationCode, depreciationExpenseCode,
 acquisitionDate, DEFAULT_CASH_CODE, maker);
 }
 
+/** 以現金支付、含估計殘值的取得（v6）。 */
+public Voucher acquireAsset(String assetCode, String name, String assetAccountCode,
+long costMinor, long salvageMinor, int usefulLifeMonths,
+String accumulatedDepreciationCode, String depreciationExpenseCode,
+String acquisitionDate, String maker) {
+return acquireAsset(assetCode, name, assetAccountCode, costMinor, salvageMinor,
+usefulLifeMonths, accumulatedDepreciationCode, depreciationExpenseCode,
+acquisitionDate, DEFAULT_CASH_CODE, maker);
+}
+
 // =========================================================================
 // 2. 每月折舊
 // =========================================================================
@@ -169,9 +203,9 @@ return adjustmentService.createDepreciationForAssetDraft(voucherDate, maker, ass
 /**
 * 對全部 ACTIVE 資產各提列當月折舊草稿一張。
 *
-* <p>跳過（不建立分錄、不拋錯）：已提足折舊者（帳面價值為零或已過帳累計數已達成本）、
-* 月折舊額為零者（成本極小、年限極長致 HALF_UP 為 0 分）。其餘資產各以自身
-* 交易建立一張草稿；某資產建立失敗不影響已建立的其他草稿。</p>
+* <p>跳過（不建立分錄、不拋錯）：已提足折舊者（帳面價值已等於殘值或已過帳累計數
+* 已達可折舊總額）、月折舊額為零者（可折舊總額極小、年限極長致 HALF_UP 為 0 分）。
+* 其餘資產各以自身交易建立一張草稿；某資產建立失敗不影響已建立的其他草稿。</p>
 *
 * @return 已建立的折舊草稿（依資產編號排序）
 */
@@ -179,16 +213,17 @@ public List<Voucher> depreciateAllActiveAssets(String voucherDate, String maker)
 List<Voucher> created = new ArrayList<>();
 for (FixedAsset asset: listAssets("ACTIVE")) {
 long monthly = AdjustmentService.monthlyStraightLineMinor(
-asset.costMinor(), asset.usefulLifeMonths());
+depreciableBaseMinor(asset), asset.usefulLifeMonths());
 if (monthly <= 0) {
 continue;
 }
-if (computeBookValue(asset, requireDate(voucherDate, "折舊日期")).bookValueMinor() <= 0) {
+if (computeBookValue(asset, requireDate(voucherDate, "折舊日期")).bookValueMinor()
+<= asset.salvageValueMinor()) {
 continue;
 }
 long posted = adjustmentService.accumulatedDepreciationPosted(
 asset.assetCode(), asset.accumulatedDepreciationAccountCode());
-if (asset.costMinor() - posted <= 0) {
+if (depreciableBaseMinor(asset) - posted <= 0) {
 continue;
 }
 created.add(adjustmentService.createDepreciationForAssetDraft(
@@ -206,11 +241,11 @@ return created;
 *
 * <p>分錄（金額皆為分；為零的項目不列行）：借 現金／應收（價金）、
 * 借 累計折舊（已過帳累計數）、借／貸 折舊費用（僅於已過帳累計數與理論
-* 累計數有差額時：漏提補提、多提迴轉，見類別說明）、借 處分損失 5301
+* 累計數有差額時：漏提補提、多提迴轉，見類別說明）、借 處分損失 7202
 * （價金＋理論累計折舊仍不足成本時）、貸 資產科目（成本）、貸 處分利益
-* 4201（價金＋理論累計折舊超過成本時）。
+* 7201（價金＋理論累計折舊超過成本時）。
 * 帳面價值＝成本－理論累計折舊，理論累計折舊＝月折舊額×自啟用日至處分日的整月數、
-* 以成本為上限（見類別說明）。</p>
+* 以可折舊總額（成本 − 殘值）為上限（見類別說明）。</p>
 *
 * @param proceedsMinor 處分價金（分），須 &gt;= 0
 * @return 已建立的處分傳票草稿（DRAFT）
@@ -231,7 +266,7 @@ return removeAsset(assetCode, disposalDate, proceedsMinor, proceedsAccountCode, 
 
 /**
 * 報廢固定資產（無價金）：與處分相同，價金為 0，剩餘帳面價值全數認列損失
-* （借 5301 雜項支出），狀態改為 RETIRED，並記錄 retired_date。
+* （借 7202 處分不動產、廠房及設備損失），狀態改為 RETIRED，並記錄 retired_date。
 *
 * @return 已建立的報廢傳票草稿（DRAFT）
 */
@@ -387,15 +422,15 @@ throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
 * （{@link AdjustmentService#accumulatedDepreciationPosted}），而非
 * 理論數：若有月份漏提或多提，追補／迴轉額會一併補足／沖回，使過帳後
 * 累計數等於新年限應有數；每月皆按時提列時兩者相同。</li>
-* <li>新月折舊額 {@code newMonthly = HALF_UP(成本 ÷ 新年限)}；
-* 依新年限應有累計 {@code shouldHave = min(newMonthly × 經過月數, 成本)}。</li>
+* <li>新月折舊額 {@code newMonthly = HALF_UP(可折舊總額 ÷ 新年限)}；
+* 依新年限應有累計 {@code shouldHave = min(newMonthly × 經過月數, 可折舊總額)}。</li>
 * <li>追補額 {@code catchUp = shouldHave − taken}：為正時建立追補分錄
 * （借 折舊費用、貸 累計折舊），為負時建立迴轉分錄
 * （借 累計折舊、貸 折舊費用），為零時不建立分錄、僅更新年限。</li>
 * <li>追補後剩餘帳面價值 {@code 成本 − shouldHave} 恰為
-* {@code newMonthly × (新年限 − 經過月數)}（HALF_UP 尾差至多每月 1 分），
-* 故未來每月折舊額（成本 ÷ 新年限）即等於「剩餘帳面價值 ÷ 剩餘月數」，
-* 無須另存剩餘價值欄位；上限為成本的保護亦使追補額永不超過剩餘帳面價值。</li>
+* {@code 殘值 ＋ newMonthly × (新年限 − 經過月數)}（HALF_UP 尾差至多每月 1 分），
+* 故未來每月折舊額（可折舊總額 ÷ 新年限）即等於「（剩餘帳面價值 − 殘值）÷ 剩餘月數」，
+* 無須另存剩餘價值欄位；上限為可折舊總額的保護亦使追補額永不超過剩餘可折舊額。</li>
 * </ul>
 *
 * @return 追補／迴轉分錄草稿；無須追補（catchUp 為 0）時回傳 {@code null}
@@ -417,10 +452,10 @@ throw new BusinessException("資產 " + code + " 目前狀態為 " + asset.statu
 }
 int elapsed = elapsedMonths(LocalDate.parse(asset.startDate()), LocalDate.parse(date));
 long newMonthly = AdjustmentService.monthlyStraightLineMinor(
-asset.costMinor(), newLifeMonths);
+depreciableBaseMinor(asset), newLifeMonths);
 long taken = adjustmentService.accumulatedDepreciationPosted(
 code, asset.accumulatedDepreciationAccountCode());
-long shouldHave = cappedProduct(newMonthly, elapsed, asset.costMinor());
+long shouldHave = cappedProduct(newMonthly, elapsed, depreciableBaseMinor(asset));
 long catchUp = shouldHave - taken;
 
 Voucher created = null;
@@ -557,10 +592,10 @@ asOf = retired;
 }
 int elapsed = elapsedMonths(LocalDate.parse(asset.startDate()), asOf);
 long monthly = AdjustmentService.monthlyStraightLineMinor(
-asset.costMinor(), asset.usefulLifeMonths());
-long accumulated = cappedProduct(monthly, elapsed, asset.costMinor());
+depreciableBaseMinor(asset), asset.usefulLifeMonths());
+long accumulated = cappedProduct(monthly, elapsed, depreciableBaseMinor(asset));
 return new BookValue(asset.assetCode(), asOf.toString(), asset.costMinor(),
-accumulated, asset.costMinor() - accumulated, monthly, elapsed);
+asset.salvageValueMinor(), accumulated, asset.costMinor() - accumulated, monthly, elapsed);
 }
 
 /** {@code min(monthly × months, cap)}，以溢位保護處理極端值（溢位時直接取上限）。 */
@@ -574,8 +609,13 @@ return cap;
 return Math.min(monthly * months, cap);
 }
 
+/** 可折舊總額＝成本 − 估計殘值（v6；殘值為 0 時等同成本）。 */
+public static long depreciableBaseMinor(FixedAsset asset) {
+return asset.costMinor() - asset.salvageValueMinor();
+}
+
 private static final String ASSET_COLUMNS = "id, asset_code, name, asset_account_code, "
-+ "cost_minor, useful_life_months, accumulated_depreciation_account_code, "
++ "cost_minor, salvage_value_minor, useful_life_months, accumulated_depreciation_account_code, "
 + "depreciation_expense_account_code, start_date, status, "
 + "disposal_date, disposal_proceeds_minor, retired_date, disposal_voucher_id";
 
@@ -594,6 +634,7 @@ rs.getString("asset_code"),
 rs.getString("name"),
 rs.getString("asset_account_code"),
 rs.getLong("cost_minor"),
+rs.getLong("salvage_value_minor"),
 rs.getInt("useful_life_months"),
 rs.getString("accumulated_depreciation_account_code"),
 rs.getString("depreciation_expense_account_code"),
