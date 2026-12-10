@@ -56,7 +56,7 @@ public class AccountService {
     }
 
     public Account createAccount(String code, String name, String type, String normalSide, Long parentId, String operator) {
-        String normOp = OperatorRole.normalize(operator);
+        String normOp = SessionContext.resolveOperator(operator);
         // 職責分離白名單：會計科目主檔維護為會計作業，僅 MAKER / CHECKER 可執行；
         // ADMIN（僅人員管理）與 AUDITOR（唯讀）一律拒絕（舊版僅擋 AUDITOR）。
         SessionContext.requireOperatorRole(normOp, OperatorRole.MAKER, OperatorRole.CHECKER);

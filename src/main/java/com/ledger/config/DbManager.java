@@ -6,6 +6,7 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
@@ -17,11 +18,44 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * 資料庫管理中心（port 自 r10–r13 鏈，依 main 現況調整）。
+ *
+ * <ul>
+ *   <li>租戶路徑：{@link TenantPathResolver}（UUID v3 衍生、遍歷／符號連結防護）取代
+ *       舊的 naive {@code "data/" + sanitized + ".db"}；既有 {@code data/<name>.db}
+ *       租戶庫仍可經 legacy bridge 開啟（見 {@link #getForTenant}）。</li>
+ *   <li>租戶授權：{@link TenantSecurityService} fail-closed 閘門（{@code data/system/tenant_auth.db}）。</li>
+ *   <li>連線生命週期：<b>逐次租用（lease）制</b>（port 自 r13）——每次
+ *       {@code DbManager.get()}／{@code getForTenant()} 皆回傳一條專屬租用連線，
+ *       {@code close()} 即真正釋放（關閉底層連線並自租用登記移除）。
+ *       交易內部的巢狀寫入不得再以 {@code DbManager.get()} 取得第二條連線
+ *       （SQLite 單一寫入者會 BUSY，且原子性遭破壞）；交易範圍內的所有工作
+ *       必須共用外層傳入的同一條 {@code Connection}（conn overload／conn 傳遞，
+ *       見下方約定）。診斷 API {@link #getActiveLeaseCount()} 回傳目前開啟中的
+ *       租用連線數。</li>
+ *   <li>遷移：schema v8；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ * </ul>
+ *
+ * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
+ * 共用連線語意，因為 {@code FixedAssetService.acquireAsset} 開啟交易後呼叫
+ * {@code AdjustmentService.registerAsset}、而後者以自己的 {@code DbManager.get()}
+ * 寫入固定資產主檔。該依賴已於本次移除：{@code registerAsset}、
+ * {@code accumulatedDepreciationPosted}、{@code createDepreciationAmountDraft}
+ * 皆新增 Connection overload，交易流程改為 conn 傳遞（稽核見
+ * docs/ACCOUNTING_OPERATIONS.md「連線租用（lease）制」一節）。
+ * 自此 {@code DbManager.get()} 在交易內被再次呼叫時，回傳的是另一條獨立連線，
+ * 其寫入不會加入外層交易、且可能因 SQLite 單一寫入鎖而 BUSY——服務層不得如此使用。
+ * 唯讀／非交易流程每次呼叫取得獨立租用連線，用畢即以 try-with-resources 釋放；
+ * {@link #closeCurrent()}／{@link #closeTenant(String)}／{@link #closeAllTenants()}
+ * 會強制關閉該範圍內所有未釋放的租用連線（測試 setUp 與切換帳套時的安全網）。
+ */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 6;
+    public static final int CURRENT_SCHEMA_VERSION = 8;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -32,33 +66,64 @@ public final class DbManager {
     };
 
     private static String currentDbPath = "data/client_A.db";
-    private static Connection currentConnection;
-    private static final Map<String, Connection> tenantConnections = new ConcurrentHashMap<>();
     private static final ThreadLocal<String> currentTenant = new ThreadLocal<>();
+
+    /**
+     * 租用登記：底層實體連線 -&gt; 租用資訊（正規化 dbPath、租戶 id；
+     * 預設庫／getForDb 的租戶 id 為 null）。每次 get()／getForTenant()／
+     * getForDb() 皆新建一條實體連線並登記；Proxy close() 時移除登記並關閉
+     * 底層連線；closeCurrent()／closeTenant()／closeAllTenants() 強制關閉
+     * 範圍內所有仍登記的租用連線。
+     */
+    private static final Map<Connection, LeaseInfo> activeLeases = new ConcurrentHashMap<>();
+
+    private record LeaseInfo(String dbPath, String tenantId) {
+    }
 
     private DbManager() {
     }
 
+    /**
+     * 取得一條專屬租用連線（逐次租用制）：每次呼叫皆新建一條獨立的底層
+     * SQLite 連線；呼叫端以 try-with-resources 關閉 Proxy 即真正釋放租用。
+     * 兩次 get() 絕不共用底層連線——交易內不得以 get() 取得第二條連線，
+     * 交易範圍內的工作必須共用外層傳入的同一條 Connection。
+     */
     public static synchronized Connection get() throws SQLException {
         String tenant = currentTenant.get();
         if (tenant != null && !tenant.isBlank()) {
             return getForTenant(tenant);
         }
-        if (currentConnection == null || currentConnection.isClosed()) {
-            openConnection(currentDbPath);
+        String sessionTenant = SessionContext.getTenantId();
+        if (sessionTenant != null && !sessionTenant.isBlank()) {
+            return getForTenant(sessionTenant);
         }
+        return openLease(currentDbPath, null);
+    }
+
+    /**
+     * 開啟一條租用連線：新建底層連線、登記租用、回傳 Proxy。
+     * Proxy 的 close() 真正關閉底層連線並移除登記（可重複呼叫）；
+     * isClosed() 反映底層連線狀態；其餘方法直接委派到底層連線。
+     */
+    private static Connection openLease(String dbPath, String tenantId) throws SQLException {
+        Connection raw = createRawConnection(dbPath);
+        String norm = normalizeDbPath(dbPath);
+        activeLeases.put(raw, new LeaseInfo(norm, tenantId));
+        final Connection target = raw;
         return (Connection) Proxy.newProxyInstance(
                 Connection.class.getClassLoader(),
                 new Class<?>[]{Connection.class},
                 (proxy, method, args) -> {
                     if ("close".equals(method.getName())) {
-                        return null; // 保持單一連線開啟，忽略外層 try-with-resources 的關閉請求
+                        releaseLease(target);
+                        return null;
                     }
                     if ("isClosed".equals(method.getName())) {
-                        return currentConnection == null || currentConnection.isClosed();
+                        return target.isClosed();
                     }
                     try {
-                        return method.invoke(currentConnection, args);
+                        return method.invoke(target, args);
                     } catch (java.lang.reflect.InvocationTargetException e) {
                         throw e.getCause();
                     }
@@ -66,124 +131,323 @@ public final class DbManager {
         );
     }
 
+    /** 釋放一條租用連線（自登記移除並關閉底層連線；未登記或已關閉者為 no-op）。 */
+    private static void releaseLease(Connection raw) {
+        if (raw == null) {
+            return;
+        }
+        activeLeases.remove(raw);
+        try {
+            if (!raw.isClosed()) {
+                raw.close();
+            }
+        } catch (SQLException ignored) {
+        }
+    }
+
+    /** 關閉所有符合條件的租用連線（由 closeCurrent／closeTenant／closeAllTenants 使用）。 */
+    private static void closeLeases(java.util.function.Predicate<LeaseInfo> filter) {
+        List<Connection> toClose = new ArrayList<>();
+        for (Map.Entry<Connection, LeaseInfo> e : activeLeases.entrySet()) {
+            if (filter.test(e.getValue())) {
+                toClose.add(e.getKey());
+            }
+        }
+        for (Connection raw : toClose) {
+            releaseLease(raw);
+        }
+    }
+
+    private static String normalizeDbPath(String dbPath) {
+        return dbPath == null ? "" : dbPath.trim().replace('\\', '/');
+    }
+
     public static void setCurrentTenant(String tenantId) {
-        currentTenant.set(tenantId);
+        if (tenantId == null || tenantId.isBlank()) {
+            currentTenant.remove();
+            return;
+        }
+        // 租戶選擇即為開啟該租戶庫：與 getForTenant 相同，須同時通過
+        // 租戶 ACL 與目前使用者的 user_tenants 授權（fail-closed）。
+        TenantSecurityService.requireAuthorizedForCurrentUser(tenantId);
+        String canonical = TenantPathResolver.normalizeTenantId(tenantId);
+        currentTenant.set(canonical);
+        SessionContext.setTenantId(canonical);
     }
 
     public static String getCurrentTenant() {
-        return currentTenant.get();
+        String t = currentTenant.get();
+        if (t != null) return t;
+        return SessionContext.getTenantId();
     }
 
     public static void clearCurrentTenant() {
         currentTenant.remove();
+        SessionContext.setTenantId(null);
     }
 
+    /**
+     * 依租戶授權＋安全路徑開啟租戶資料庫。
+     * 既有 legacy 租戶庫（{@code data/<sanitized>.db}，r13 之前建立者）若檔案已存在，
+     * 仍以該路徑開啟（migration bridge）；否則使用 {@link TenantPathResolver}
+     * 衍生的 {@code data/tenants/<uuid>.db} 新路徑。
+     */
     public static synchronized Connection getForTenant(String tenantId) throws SQLException {
         if (tenantId == null || tenantId.isBlank()) {
-            return get();
+            throw new SecurityException("tenantId must not be blank");
         }
-        String dbPath = resolveTenantDbPath(tenantId);
-        return getForDb(dbPath);
+        // 租戶 ACL＋目前使用者的 user_tenants 授權，兩者缺一即拒絕（fail-closed）。
+        TenantSecurityService.requireAuthorizedForCurrentUser(tenantId);
+        String canonical = TenantPathResolver.normalizeTenantId(tenantId);
+        String dbPath = resolveTenantDbPath(canonical);
+        Path legacy = Paths.get(resolveLegacyTenantDbPath(canonical));
+        if (Files.exists(legacy) && !Files.exists(Paths.get(dbPath))) {
+            return openLease(legacy.toString().replace('\\', '/'), canonical);
+        }
+        return openLease(dbPath, canonical);
     }
 
     public static synchronized Connection getForDb(String dbPath) throws SQLException {
-        Connection conn = tenantConnections.get(dbPath);
-        if (conn == null || conn.isClosed()) {
-            conn = createRawConnection(dbPath);
-            tenantConnections.put(dbPath, conn);
+        TenantPathResolver.assertSafePath(dbPath);
+        String norm = dbPath.trim().replace('\\', '/');
+        if (norm.startsWith(TenantPathResolver.TENANT_ROOT + "/")) {
+            throw new SecurityException(
+                    "Tenant databases must be opened via getForTenant(tenantId), not by path");
         }
-        final Connection targetConn = conn;
-        return (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(),
-                new Class<?>[]{Connection.class},
-                (proxy, method, args) -> {
-                    if ("close".equals(method.getName())) {
-                        return null; // 保持租戶連線持續有效，忽略 try-with-resources 關閉
-                    }
-                    if ("isClosed".equals(method.getName())) {
-                        return targetConn == null || targetConn.isClosed();
-                    }
-                    try {
-                        return method.invoke(targetConn, args);
-                    } catch (java.lang.reflect.InvocationTargetException e) {
-                        throw e.getCause();
-                    }
-                }
-        );
+        return openLease(dbPath, null);
     }
 
+    /** 租戶資料庫正規路徑（r13：{@code data/tenants/<uuid-v3>.db}）。 */
     public static String resolveTenantDbPath(String tenantId) {
+        return TenantPathResolver.resolveDbPath(tenantId);
+    }
+
+    /** r13 之前的 legacy 租戶路徑（{@code data/<sanitized>.db}），僅供既有庫 bridge 使用。 */
+    public static String resolveLegacyTenantDbPath(String tenantId) {
         String clean = tenantId.trim().replaceAll("[^a-zA-Z0-9_.-]", "_");
         return "data/" + clean + ".db";
     }
 
-    public static synchronized void closeTenant(String tenantId) {
-        String dbPath = resolveTenantDbPath(tenantId);
-        Connection conn = tenantConnections.remove(dbPath);
-        if (conn != null) {
+    /**
+     * 診斷 API（r13 逐次租用語意）：回傳目前開啟中的租用連線數
+     * （預設庫＋各租戶庫的未釋放租用合計）。
+     */
+    public static int getActiveLeaseCount() {
+        int total = 0;
+        for (Connection raw : activeLeases.keySet()) {
             try {
-                if (!conn.isClosed()) conn.close();
-            } catch (SQLException ignored) {}
+                if (raw != null && !raw.isClosed()) {
+                    total++;
+                }
+            } catch (SQLException ignored) {
+            }
         }
+        return total;
+    }
+
+    /** 指定租戶目前開啟中的租用連線數（正規路徑與 legacy 路徑皆納入計算）。 */
+    public static int getActiveLeaseCountForTenant(String tenantId) {
+        if (tenantId == null || tenantId.isBlank()) {
+            return 0;
+        }
+        java.util.Set<String> paths = new java.util.HashSet<>();
+        try {
+            paths.add(normalizeDbPath(resolveTenantDbPath(tenantId)));
+        } catch (Exception ignored) {
+        }
+        paths.add(normalizeDbPath(resolveLegacyTenantDbPath(tenantId)));
+        int count = 0;
+        for (LeaseInfo info : activeLeases.values()) {
+            if (paths.contains(info.dbPath())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public static synchronized void closeTenant(String tenantId) {
+        if (tenantId == null || tenantId.isBlank()) {
+            clearCurrentTenant();
+            return;
+        }
+        String canonical;
+        try {
+            canonical = TenantPathResolver.normalizeTenantId(tenantId);
+        } catch (IllegalArgumentException e) {
+            clearCurrentTenant();
+            return;
+        }
+        if (canonical.equals(currentTenant.get())) {
+            currentTenant.remove();
+        }
+        java.util.Set<String> paths = new java.util.HashSet<>();
+        paths.add(normalizeDbPath(resolveTenantDbPath(canonical)));
+        paths.add(normalizeDbPath(resolveLegacyTenantDbPath(canonical)));
+        closeLeases(info -> paths.contains(info.dbPath()));
     }
 
     public static synchronized void closeAllTenants() {
-        for (Connection conn : tenantConnections.values()) {
-            if (conn != null) {
-                try {
-                    if (!conn.isClosed()) conn.close();
-                } catch (SQLException ignored) {}
-            }
-        }
-        tenantConnections.clear();
+        closeLeases(info -> info.tenantId() != null);
         closeCurrent();
     }
 
     public static synchronized void switchDatabase(String dbPath) throws SQLException {
+        // 先驗證路徑（在關閉現有連線之前）：租戶庫須走 getForTenant；遍歷／絕對路徑拒絕。
+        TenantPathResolver.assertSafePath(dbPath);
+        String norm = dbPath.trim().replace('\\', '/');
+        if (norm.startsWith(TenantPathResolver.TENANT_ROOT + "/")) {
+            throw new SecurityException("Use setCurrentTenant / getForTenant for tenant databases");
+        }
+        if (SessionContext.isProduction() && ":memory:".equalsIgnoreCase(norm)) {
+            throw new SecurityException("正式環境禁止使用 :memory: 測試資料庫");
+        }
         closeCurrent();
+        String previous = currentDbPath;
         currentDbPath = dbPath;
-        openConnection(dbPath);
+        try {
+            // 探測開庫（驗證路徑、執行遷移；租用制下不保留共用連線，
+            // 探測連線立即關閉，後續 get() 再按需租用）。
+            Connection probe = createRawConnection(dbPath);
+            try {
+                if (!probe.isClosed()) {
+                    probe.close();
+                }
+            } catch (SQLException ignored) {
+            }
+        } catch (SQLException | RuntimeException e) {
+            currentDbPath = previous;
+            throw e;
+        }
     }
 
     public static synchronized String getCurrentDbPath() {
         return currentDbPath;
     }
 
+    /** 關閉目前預設庫的所有未釋放租用連線（切換帳套與測試 setUp 的安全網）。 */
     public static synchronized void closeCurrent() {
-        if (currentConnection != null) {
-            try {
-                if (!currentConnection.isClosed()) {
-                    currentConnection.close();
-                }
-            } catch (SQLException ignored) {
-            }
-            currentConnection = null;
-        }
+        String current = normalizeDbPath(currentDbPath);
+        closeLeases(info -> info.dbPath().equals(current));
     }
 
-    private static void openConnection(String dbPath) throws SQLException {
-        currentConnection = createRawConnection(dbPath);
-    }
-
-    public static Connection createRawConnection(String dbPath) throws SQLException {
+    /**
+     * 開啟一條原始 JDBC 連線並執行 pragmas＋遷移。
+     * Port 自 r13：改為 package-private（外部不得繞過授權／路徑檢查直接開庫）；
+     * 檔案庫在開庫前後以 {@link TenantPathResolver} 驗證實體路徑（防 TOCTOU 替換），
+     * 並以正確的 dbPath 綁定 client_id（r11 修正：不再以全域 currentDbPath 推導）。
+     * 非受管路徑（不在 {@code data/} 下的外部檔案，例如使用者挑選的備份檔）仍可開啟，
+     * 但僅以其父目錄為邊界做符號連結檢查，不適用租戶根目錄限制。
+     */
+    static Connection createRawConnection(String dbPath) throws SQLException {
         boolean isMemory = ":memory:".equalsIgnoreCase(dbPath);
+        Path allowedRoot = null;
+        Path preReal = null;
+        String url = "jdbc:sqlite:" + dbPath;
+        Connection conn;
+
         if (!isMemory) {
-            Path path = Paths.get(dbPath);
-            Path parent = path.getParent();
-            if (parent != null && !Files.exists(parent)) {
-                try {
-                    Files.createDirectories(parent);
-                } catch (Exception e) {
-                    throw new SQLException("無法建立資料庫目錄: " + parent, e);
+            String norm = dbPath.trim().replace('\\', '/');
+            boolean managed = norm.startsWith(TenantPathResolver.TENANT_ROOT + "/")
+                    || norm.startsWith("data/");
+            allowedRoot = norm.startsWith(TenantPathResolver.TENANT_ROOT + "/")
+                    ? Paths.get(TenantPathResolver.TENANT_ROOT)
+                    : Paths.get("data");
+            synchronized (TenantPathResolver.PATH_GUARD_LOCK) {
+                if (managed) {
+                    preReal = TenantPathResolver.prepareAndVerifyDatabaseFile(dbPath, allowedRoot);
+                } else {
+                    preReal = prepareAndVerifyUnmanagedDatabaseFile(dbPath);
+                    allowedRoot = preReal.getParent();
                 }
+                conn = DriverManager.getConnection(url);
+                try {
+                    TenantPathResolver.verifyOpenedSqliteConnection(conn, preReal, allowedRoot);
+                    applyPragmas(conn);
+                    TenantPathResolver.verifyOpenedSqliteConnection(conn, preReal, allowedRoot);
+                } catch (Throwable t) {
+                    closeUnderlyingQuietly(conn);
+                    if (t instanceof SQLException se) throw se;
+                    if (t instanceof RuntimeException re) throw re;
+                    if (t instanceof Error err) throw err;
+                    throw new SQLException(t);
+                }
+            }
+        } else {
+            conn = DriverManager.getConnection(url);
+            try {
+                applyPragmas(conn);
+            } catch (Throwable t) {
+                closeUnderlyingQuietly(conn);
+                if (t instanceof SQLException se) throw se;
+                if (t instanceof RuntimeException re) throw re;
+                if (t instanceof Error err) throw err;
+                throw new SQLException(t);
             }
         }
 
-        String url = "jdbc:sqlite:" + dbPath;
-        Connection conn = DriverManager.getConnection(url);
-        applyPragmas(conn);
-        migrateSchema(conn);
-        return conn;
+        try {
+            migrateSchema(conn, dbPath);
+            if (!isMemory) {
+                TenantPathResolver.verifyOpenedSqliteConnection(conn, preReal, allowedRoot);
+            }
+            return conn;
+        } catch (SQLException e) {
+            closeUnderlyingQuietly(conn);
+            throw e;
+        } catch (Exception | Error e) {
+            closeUnderlyingQuietly(conn);
+            if (e instanceof SecurityException se) throw se;
+            if (e instanceof RuntimeException re) throw re;
+            if (e instanceof Error err) throw err;
+            throw new SQLException(e);
+        }
+    }
+
+    /** 非受管路徑的開庫前驗證：建父目錄、原子建檔、符號連結檢查（不套用 data/ 根限制）。 */
+    private static Path prepareAndVerifyUnmanagedDatabaseFile(String dbPath) throws SQLException {
+        Path absTarget = Paths.get(dbPath).toAbsolutePath().normalize();
+        Path parent = absTarget.getParent();
+        if (parent == null) {
+            throw new SQLException("無效的資料庫路徑: " + dbPath);
+        }
+        try {
+            if (!Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(parent);
+            }
+            TenantPathResolver.assertNoSymlinkOrJunction(absTarget, parent);
+            if (!Files.exists(absTarget, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Files.newByteChannel(absTarget,
+                            java.nio.file.StandardOpenOption.CREATE_NEW,
+                            java.nio.file.StandardOpenOption.WRITE,
+                            LinkOption.NOFOLLOW_LINKS).close();
+                } catch (java.nio.file.FileAlreadyExistsException ignored) {
+                }
+            }
+            TenantPathResolver.assertNoSymlinkOrJunction(absTarget, parent);
+            return absTarget.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        } catch (SecurityException se) {
+            throw se;
+        } catch (java.io.IOException ioe) {
+            throw new SQLException("無法準備／驗證資料庫路徑: " + ioe.getMessage(), ioe);
+        }
+    }
+
+    private static void closeUnderlyingQuietly(Connection conn) {
+        if (conn == null) return;
+        try {
+            if (!conn.isClosed()) {
+                try {
+                    if (!conn.getAutoCommit()) {
+                        conn.rollback();
+                        conn.setAutoCommit(true);
+                    }
+                } catch (SQLException ignored) {
+                }
+                conn.close();
+            }
+        } catch (SQLException ignored) {
+        }
     }
 
     public static void applyPragmas(Connection conn) throws SQLException {
@@ -195,6 +459,15 @@ public final class DbManager {
     }
 
     public static void migrateSchema(Connection conn) throws SQLException {
+        migrateSchema(conn, currentDbPath);
+    }
+
+    /**
+     * 遷移至 {@link #CURRENT_SCHEMA_VERSION}。dbPath 用於正確綁定 client_id
+     *（租戶庫不得以全域 currentDbPath 推導，r11 修正）。
+     * 損毀的版本中繼資料（負值／高於程式支援版本）直接拒絕開啟，不靜默修復。
+     */
+    public static void migrateSchema(Connection conn, String dbPath) throws SQLException {
         boolean tablesExist = false;
         try (Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='accounts'")) {
@@ -206,12 +479,24 @@ public final class DbManager {
         if (!tablesExist) {
             // 全新資料庫，執行全套建表腳本
             initFullSchema(conn);
+            // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
+            // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）
+            migrateToV7(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
-            getOrInitClientId(conn, currentDbPath);
+            getOrInitClientId(conn, dbPath);
+            verifyAndRepairSchemaIntegrity(conn);
             return;
         }
 
         int version = getSchemaVersion(conn);
+
+        if (version < 0) {
+            throw new SQLException("不合法的 schema_version: " + version);
+        }
+        if (version > CURRENT_SCHEMA_VERSION) {
+            throw new SQLException("資料庫 schema_version (" + version +
+                    ") 高於本程式支援版本 (" + CURRENT_SCHEMA_VERSION + ")，拒絕開啟");
+        }
 
         if (version < CURRENT_SCHEMA_VERSION) {
             // 升級舊資料庫：包覆於交易中以保證結構遷移原子性（版本號寫入 system_meta 隨交易回滾）
@@ -224,7 +509,7 @@ public final class DbManager {
                 if (version < 3) {
                     ensureSystemTables(conn);
                     upgradeTriggers(conn);
-                    getOrInitClientId(conn, currentDbPath);
+                    getOrInitClientId(conn, dbPath);
                 }
                 if (version < 4) {
                     migrateToV4(conn);
@@ -235,8 +520,15 @@ public final class DbManager {
                 if (version < 6) {
                     migrateToV6(conn);
                 }
+                if (version < 7) {
+                    migrateToV7(conn);
+                }
+                if (version < 8) {
+                    migrateToV8(conn);
+                }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
+                verifyAndRepairSchemaIntegrity(conn);
                 conn.commit();
             } catch (Exception e) {
                 conn.rollback();
@@ -244,6 +536,27 @@ public final class DbManager {
             } finally {
                 conn.setAutoCommit(originAutoCommit);
             }
+        }
+    }
+
+    /**
+     * Port 自 r13：遷移後完整性檢查／修復驗證（檢查用，不做破壞性修復）。
+     * 核心表缺失或版本號與預期不符時拋錯，呼叫端交易隨之回滾。
+     */
+    public static void verifyAndRepairSchemaIntegrity(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(
+                     "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accounts','vouchers','voucher_entries','system_meta')")) {
+            int found = 0;
+            while (rs.next()) found++;
+            if (found < 4) {
+                throw new SQLException("Schema integrity check failed: missing core tables");
+            }
+        }
+        int v = getSchemaVersion(conn);
+        if (v != CURRENT_SCHEMA_VERSION) {
+            throw new SQLException("Schema version mismatch after migration: expected "
+                    + CURRENT_SCHEMA_VERSION + " got " + v);
         }
     }
 
@@ -689,6 +1002,140 @@ public final class DbManager {
                 conn.rollback();
             }
             throw new SQLException("遷移至 v6 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * 遷移至 v7（port r8–r13：銷毀批次／更正歷程／附件 HMAC 欄位）。
+     * <ul>
+     *   <li>新增 {@code annual_closing_completion_history}：年度決算終了日更正歷程（P7）。</li>
+     *   <li>{@code destruction_log} 補 {@code batch_id}/{@code record_date}/
+     *       {@code closing_completion_date}/{@code status} 欄位，並對
+     *       {@code (data_type, target_ref)} 建 UNIQUE 索引（重複銷毀核准防護，P7；
+     *       既有重複資料存在時索引建立改為 best-effort，不阻斷升級）。</li>
+     *   <li>{@code voucher_attachments} 補 HMAC／作廢欄位（P5）。</li>
+     * </ul>
+     * 由 {@link #migrateSchema} 在 v7 升級交易內呼叫；亦可單獨呼叫（自行管理交易）。
+     */
+    public static void migrateToV7(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            // 1. 年度決算終了日更正歷程
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE IF NOT EXISTS annual_closing_completion_history ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "fiscal_year INTEGER NOT NULL, "
+                        + "old_completion_date TEXT NOT NULL, "
+                        + "new_completion_date TEXT NOT NULL, "
+                        + "reason TEXT NOT NULL, "
+                        + "corrected_by TEXT NOT NULL, "
+                        + "corrected_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))");
+            }
+            // 2. destruction_log 批次／狀態欄位（既有表若不存在則略過）
+            if (tableExists(conn, "destruction_log")) {
+                if (!columnExists(conn, "destruction_log", "batch_id")) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("ALTER TABLE destruction_log ADD COLUMN batch_id TEXT NOT NULL DEFAULT 'LEGACY-BATCH'");
+                    }
+                }
+                if (!columnExists(conn, "destruction_log", "record_date")) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("ALTER TABLE destruction_log ADD COLUMN record_date TEXT");
+                    }
+                }
+                if (!columnExists(conn, "destruction_log", "closing_completion_date")) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("ALTER TABLE destruction_log ADD COLUMN closing_completion_date TEXT");
+                    }
+                }
+                if (!columnExists(conn, "destruction_log", "status")) {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("ALTER TABLE destruction_log ADD COLUMN status TEXT NOT NULL DEFAULT 'APPROVED_PENDING_EXECUTION'");
+                    }
+                }
+                // UNIQUE(data_type, target_ref)：重複核准防護；既有重複資料時 best-effort
+                try (Statement st = conn.createStatement()) {
+                    st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_unique_target "
+                            + "ON destruction_log (data_type, target_ref)");
+                } catch (SQLException ignored) {
+                    // 既有重複資料：索引無法建立，程式層 pre-check 仍可防護，升級不中斷
+                }
+            }
+            // 3. voucher_attachments HMAC／作廢欄位（既有表若不存在則略過）
+            if (tableExists(conn, "voucher_attachments")) {
+                String[] cols = {
+                        "doc_no TEXT",
+                        "doc_date TEXT",
+                        "digital_signature TEXT",
+                        "key_version TEXT NOT NULL DEFAULT 'v1'",
+                        "status TEXT NOT NULL DEFAULT 'ACTIVE'",
+                        "void_reason TEXT",
+                        "voided_by TEXT",
+                        "voided_at TEXT"
+                };
+                for (String col : cols) {
+                    String colName = col.split(" ")[0];
+                    if (!columnExists(conn, "voucher_attachments", colName)) {
+                        try (Statement st = conn.createStatement()) {
+                            st.execute("ALTER TABLE voucher_attachments ADD COLUMN " + col);
+                        }
+                    }
+                }
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v7 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * 遷移至 v8（leftover-r13-items，port 自 r13）：補入 r13 種子科目
+     * 1103 零用金、1104 約當現金、2123 應付設備款、2201 長期借款
+     * （代號／名稱／類別／正常方向／末級／啟用皆照 r13 原值；
+     * classification 依 main 慣例：1103／1104／2123 為 CURRENT，
+     * 2201 長期借款為 NON_CURRENT，與 v4 代號區間回填規則一致）。
+     * INSERT OR IGNORE，冪等；若舊庫曾自行建立同代號科目，不覆寫。
+     * 由 {@link #migrateSchema} 在 v8 升級交易內呼叫；亦可單獨呼叫（自行管理交易）。
+     */
+    public static void migrateToV8(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            try (Statement st = conn.createStatement()) {
+                st.execute("INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled, classification) VALUES "
+                        + "('1103', '零用金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'), "
+                        + "('1104', '約當現金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'), "
+                        + "('2123', '應付設備款', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'), "
+                        + "('2201', '長期借款', 'LIABILITY', 'CREDIT', 1, 1, 'NON_CURRENT')");
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v8 失敗，已安全回滾: " + e.getMessage(), e);
         } finally {
             if (manageTransaction) {
                 conn.setAutoCommit(originAutoCommit);

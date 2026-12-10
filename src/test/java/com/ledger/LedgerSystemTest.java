@@ -2,6 +2,7 @@ package com.ledger;
 
 import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
+import com.ledger.config.TenantSecurityService;
 import com.ledger.dao.AccountDao;
 import com.ledger.dao.AuditDao;
 import com.ledger.dao.FiscalPeriodDao;
@@ -519,7 +520,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(6, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 6");
+                assertEquals(8, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 8");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='trg_entry_no_update_on_posted'")) {
                 assertTrue(rs.next());
@@ -553,7 +554,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(6, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 6");
+                assertEquals(8, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 8");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {
                 assertTrue(rs.next());
@@ -2339,6 +2340,9 @@ public class LedgerSystemTest {
         try { Files.deleteIfExists(dbA); } catch (Exception ignored) {}
         try { Files.deleteIfExists(dbB); } catch (Exception ignored) {}
 
+        // 兩層授權：開啟租戶庫另須目前使用者（測試身分 Amy）的 user_tenants 授權。
+        TenantSecurityService.grantUser("amy", tenantA, "Admin");
+        TenantSecurityService.grantUser("amy", tenantB, "Admin");
         try {
             // 獲取 Tenant A 專屬連線並設定專屬 client_id
             Connection connA = DbManager.getForTenant(tenantA);

@@ -5,7 +5,12 @@
 2026-12-10 的 `compliance-taiwan-2026-12-10` 分支（當時 schema v4）已把審查發現的
 P0／P1 缺口盡可能在程式內實作，其後固定資產處分／報廢遷移將 schema 升至 v5，
 再經五項優化（處分損益入營業外科目、殘值、保存起算日、稅額以元計與稅別、
-期間一致性觸發器與比較期報表）將 schema 升至 v6；
+期間一致性觸發器與比較期報表）將 schema 升至 v6；其後 `integrate-r8-r13-2026-12-10`
+分支（尚未合併 main）將 r8–r13 租戶／安全／報表強化以移植（port）方式併入，
+schema 升至 v7（見下方「已實作清單」與 MIGRATION-v7-port-r8-r13.sql）；
+其後 `leftover-r13-items-2026-12-10` 分支（同樣尚未合併 main，建於整合分支之上）
+補上 r8–r13 整合的三項遺留工作——完整連線租用語意、使用者層級租戶授權、
+種子科目 1103／1104／2123／2201——schema 升至 v8（見 MIGRATION-v8-seed-accounts.sql）；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。
@@ -15,7 +20,7 @@ P0／P1 缺口盡可能在程式內實作，其後固定資產處分／報廢遷
 - 參考規範：《商業會計法》、《商業會計處理準則》、《企業會計準則公報（EAS）》
 - **不適用**：公開發行公司應採用之金管會認可 IFRSs
 
-### 本分支已實作（schema v6，見下方「已實作清單」）
+### 本分支已實作（schema v8，見下方「已實作清單」）
 - 營業稅 5%（營業稅法第 10 條）：銷貨／進貨含稅拆分、進項／銷項稅額科目、
   應納稅額計算；銷貨收入絕對不以含稅總額入帳。稅額以**元**為單位進位
   （HALF_UP 至元，例：含稅 1,000 → 稅額 48、淨額 952），入帳時再轉為分；
@@ -36,15 +41,22 @@ P0／P1 缺口盡可能在程式內實作，其後固定資產處分／報廢遷
   自年度決算程序辦理終了之日起算；未設定終了日時預設為次年 6 月 30 日
   （股東會承認期限），可由 CHECKER 以 `retention_closing` 登記實際終了日；
   未屆滿、未了結、無 CHECKER
-  核准或無理由者一律拒絕銷毀。
+  核准或無理由者一律拒絕銷毀。年度決算終了日可由 CHECKER 更正，
+  更正須附理由且僅能往後，歷次更正寫入 `annual_closing_completion_history`；
+  銷毀核准以批次（batchId）管理，同一資料＋標的不重複核准
+ （`destruction_log` 唯一索引與程式內預檢），狀態為 `APPROVED_PENDING_EXECUTION`。
 - 審計日誌 SHA-256 雜湊鏈（`AuditDao.verifyAuditChain()`）：可**偵測**竄改，
   但不等於檔案防竄改——持有本機檔案的管理員仍可刪除整個檔案或重算整條鏈。
 - EAS 報表分層：損益表分層（毛利、營業利益、稅前、所得稅費用、淨利）、
-  資產負債表流動／非流動分類、權益變動表、現金流量表加回折舊／攤銷／呆帳。
+  資產負債表流動／非流動分類、權益變動表、完整間接法現金流量表
+ （營運／投資／籌資三分段、營運資金變動、非現金交易單獨揭露、
+  推算期末現金與帳列現金勾稽；另有子分類帳 `ReportDao.getSubLedger` 與
+  資產負債表現金 vs 現金流量表現金勾稽）。
   年結後 3301／3302 以已過帳結帳分錄的實際餘額為單一事實來源（有測試覆蓋）。
-- 會計科目 28 → 61 筆階層化科目表（含統制科目、累計折舊／攤銷、備抵呆帳、
+- 會計科目 28 → 65 筆階層化科目表（含統制科目、累計折舊／攤銷、備抵呆帳、
   進銷項稅額、應付營業稅／所得稅、所得稅費用、6xxx 製造成本、
-  7201／7202 處分不動產、廠房及設備損益）。
+  7201／7202 處分不動產、廠房及設備損益；v8 補入 r13 種子科目
+  1103 零用金、1104 約當現金、2123 應付設備款、2201 長期借款）。
 - 職責分離白名單：僅 MAKER 制單、僅 CHECKER 過帳／結帳／備份還原、
   ADMIN 僅人員管理、AUDITOR 全系統唯讀。
 - 期初餘額改為 MAKER 建草稿＋不同 CHECKER 過帳雙人流程（`SYSTEM` 直接過帳已廢除）。
@@ -52,6 +64,43 @@ P0／P1 缺口盡可能在程式內實作，其後固定資產處分／報廢遷
   VOID 為終態、不可復原。
 - 附件：上傳存 SHA-256 雜湊、讀取時驗證、限 10 MB、白名單
   pdf／jpg／jpeg／png／txt／csv／xlsx；附件不得早於其傳票保存年限屆滿前銷毀。
+  另以 HMAC-SHA256 簽章（`digital_signature`＋`key_version`）防偽冒，
+  簽章金鑰存於帳套外的外部 keystore（預設 `~/.ledger_security/`，可由
+  `ledger.hmac.keystore.path` 指定，禁止置於 `data/` 或 `attachments/` 下），
+  金鑰可由 CHECKER／ADMIN 輪替（`rotateHmacKey`，舊版金鑰保留供驗證舊附件）；
+  SHA-256 雜湊驗證仍保留，舊附件相容。
+- 多租戶（schema v8）：租戶資料庫路徑由 `TenantPathResolver` 以 UUID v3
+  衍生（`data/tenants/<uuid>.db`），阻擋路徑穿越、符號連結／Junction 跳脫
+  與租戶間路徑冒用；`TenantSecurityService` 以 `data/system/tenant_auth.db`
+  的 `tenant_acl` fail-closed 授權，`DbManager.getForTenant` 未授權者拒絕，
+  既有 `data/<租戶>.db` 舊庫仍可經 legacy bridge 開啟；`:memory:` 僅供測試。
+  兩層授權（v8）：開啟租戶庫除租戶 ACL 外，另須目前使用者持有
+  `user_tenants` 個人授權（兩者缺一即拒絕，fail-closed）；個人授權僅
+  ADMIN 可核發／撤銷（`grantUser`／`revokeUser`，職責分離：ADMIN 僅限
+  人員／租戶管理，ADMIN 本人開啟租戶庫亦須持有個人授權，不另設例外）。
+  未登入且無測試身分者一律拒絕開啟租戶庫。
+- Session 與撤銷（schema v7）：`SessionContext` 為 ThreadLocal，
+  登入由 `AuthService` 建立 Session；管理員停用帳號時立即跨執行緒撤銷
+  該帳號全部 Session（世代＋1），被撤銷的執行緒後續操作一律拒絕，
+  不得退回測試身分；重新啟用後方可再次登入。
+- 稅務計算（schema v7，純計算、不產生申報檔）：`TaiwanTaxComplianceService`
+  提供營利事業所得稅試算（含虧損扣抵與調節表）、扣繳試算、統一發票驗證；
+  營業稅 5% 拆分仍由既有 `TaxService`／`TaxPolicy` 負責，不重複實作。
+- 資料庫遷移強化（schema v7）：遷移後執行 `verifyAndRepairSchemaIntegrity`
+ （核心表與版本號檢查）；舊庫由 `migrateToV7` 在交易內升級
+ （`annual_closing_completion_history`、銷毀日誌新欄位＋唯一索引、
+  附件 HMAC 欄位），升級失敗整筆回滾，版本號不前進。
+- 連線語意（v8，逐次租用 lease 制）：`DbManager.get()`／`getForTenant()` 每次
+  皆回傳一條專屬租用連線，`close()` 即真正釋放（關閉底層連線並自租用登記
+  移除）；診斷計數 `getActiveLeaseCount()`／`getActiveLeaseCountForTenant()`
+  回傳目前開啟中的租用數。交易內部不得再以 `DbManager.get()` 取得第二條
+  連線（SQLite 單一寫入者會 BUSY，且寫入不加入外層交易）；交易範圍內的工作
+  一律共用外層傳入的同一條 `Connection`——`FixedAssetService`（取得／處分／
+  耐用年限變更）與 `AdjustmentService`（`registerAsset`、
+  `accumulatedDepreciationPosted`、`createDepreciationAmountDraft`）已改為
+  conn 傳遞；其餘交易流程（`VoucherService`、年結門面、結帳、期初、科目、
+  保存）原本即為 conn 傳遞，無須改動。`closeCurrent()`／`closeTenant()`／
+  `closeAllTenants()` 會強制關閉範圍內所有未釋放的租用連線。
 - 幣別：系統唯一幣別為 TWD，金額以分為單位儲存，捨入採 HALF_UP
   （文件化商業慣例，非法定強制規則）。
 - 報表匯出：六份報表（試算表、資產負債表、損益表、權益變動表、現金流量表、
@@ -83,14 +132,15 @@ P0／P1 缺口盡可能在程式內實作，其後固定資產處分／報廢遷
 
 ### 明確不包含（須經外部平台／專業人員處理）
 - 稅務申報：401 申報書填報、營業稅繳納分錄、營所稅申報、扣繳申報。
-  本系統僅拆分稅額與計算應納稅額，不產生申報檔。
+  本系統僅拆分稅額、計算應納稅額與營所稅／扣繳試算，不產生申報檔。
 - 電子發票：須經財政部電子發票整合服務平台，本系統未介接、未假裝介接。
 - 完整 EAS 報表格式與附註揭露、XBRL 申報格式。
 - 正式電子簽章（政府 CA）、SSO、MFA。
 
 ### 身分與內控（教學限制）
 - 示範帳號僅供課堂使用；正式環境請變更密碼並限制網路存取。
-- 操作身分應綁定登入 Session（已修正不可切換操作員選單）。
+- 操作身分應綁定登入 Session（已修正不可切換操作員選單）；停用帳號立即
+  跨執行緒撤銷其全部 Session，被撤銷者後續操作一律拒絕。
 - 審計日誌為應用層 + SQLite Trigger + SHA-256 雜湊鏈防護，
   **非**對本機管理者絕對不可竄改；真正的防竄改需異地備份／WORM／外部時間戳記。
 

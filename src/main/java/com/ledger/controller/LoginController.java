@@ -31,7 +31,6 @@ public class LoginController {
         errorLabel.setText("");
         try {
             String canonical = authService.login(usernameField.getText(), passwordField.getText());
-            String display = authService.getDisplayName(canonical);
 
             if (authService.mustChangePassword(canonical)) {
                 if (!promptChangePassword(canonical)) {
@@ -41,7 +40,7 @@ public class LoginController {
                 }
             }
 
-            SessionContext.setUser(canonical, display);
+            // Session 已由 AuthService.login 經 establishSession 建立，此處不再自行 setUser。
             Stage stage = (Stage) usernameField.getScene().getWindow();
 
             if (authService.isAdmin(canonical)) {

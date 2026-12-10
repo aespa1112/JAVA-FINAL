@@ -139,8 +139,10 @@ try (Connection conn = DbManager.get()) {
 boolean originAutoCommit = conn.getAutoCommit();
 conn.setAutoCommit(false);
 try {
-// 先登記主檔（重複編號、科目不存在、殘值不合法等驗證失敗時，尚未建立任何傳票）
-adjustmentService.registerAsset(assetCode, name, assetAccountCode,
+// 先登記主檔（重複編號、科目不存在、殘值不合法等驗證失敗時，尚未建立任何傳票）。
+// 逐次租用制：以同一條交易連線登記，主檔寫入與傳票建立共用同一交易、
+// 同一租用連線，任一步失敗即整體回滾（不得再以 DbManager.get() 另取連線）。
+adjustmentService.registerAsset(conn, assetCode, name, assetAccountCode,
 costMinor, salvageMinor, usefulLifeMonths,
 accumulatedDepreciationCode, depreciationExpenseCode, date);
 Account asset = requireAccount(conn, assetAccountCode, "資產科目");
@@ -307,8 +309,9 @@ throw new BusinessException((retired? "報廢日期": "處分日期")
 }
 BookValue bv = computeBookValue(asset, date);
 long accumulated = bv.accumulatedDepreciationMinor();
+// 逐次租用制：以同一條交易連線查詢已過帳累計數（不得再 get()，否則讀到交易外快照）。
 long posted = adjustmentService.accumulatedDepreciationPosted(
-code, asset.accumulatedDepreciationAccountCode());
+conn, code, asset.accumulatedDepreciationAccountCode());
 long cost = asset.costMinor();
 long diff = proceedsMinor + accumulated - cost; // >0 利益，<0 損失
 long gain = Math.max(0L, diff);
@@ -453,8 +456,9 @@ throw new BusinessException("資產 " + code + " 目前狀態為 " + asset.statu
 int elapsed = elapsedMonths(LocalDate.parse(asset.startDate()), LocalDate.parse(date));
 long newMonthly = AdjustmentService.monthlyStraightLineMinor(
 depreciableBaseMinor(asset), newLifeMonths);
+// 逐次租用制：以同一條交易連線查詢已過帳累計數（不得再 get()）。
 long taken = adjustmentService.accumulatedDepreciationPosted(
-code, asset.accumulatedDepreciationAccountCode());
+conn, code, asset.accumulatedDepreciationAccountCode());
 long shouldHave = cappedProduct(newMonthly, elapsed, depreciableBaseMinor(asset));
 long catchUp = shouldHave - taken;
 

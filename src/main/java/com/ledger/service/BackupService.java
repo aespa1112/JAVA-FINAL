@@ -60,7 +60,7 @@ public class BackupService {
             throw new IOException("資料庫檔案不存在: " + dbFile);
         }
 
-        String normOp = OperatorRole.normalize(operator);
+        String normOp = SessionContext.resolveOperator(operator);
         // 職責分離白名單：備份僅 CHECKER 可執行；ADMIN、MAKER、AUDITOR 一律拒絕
         //（舊版僅擋 AUDITOR，ADMIN/MAKER 可備份，現收緊為白名單）。
         SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
@@ -98,7 +98,7 @@ public class BackupService {
     }
 
     public void restore(Path backupFile, Path targetDbFile, String operator) throws IOException {
-        String normOp = OperatorRole.normalize(operator);
+        String normOp = SessionContext.resolveOperator(operator);
         // 職責分離白名單：還原僅 CHECKER 可執行（原已是白名單寫法，改用中央 helper 以求一致）。
         // 拒絕訊息維持舊版措辭「僅會計師（Bob）有權操作」，既有測試與 UI 依賴此措辭。
         SessionContext.requireOperatorRole(normOp, "僅會計師（Bob）有權操作備份還原", OperatorRole.CHECKER);

@@ -1,4 +1,4 @@
-# 會計資料處理作業手冊（JAVA-FINAL，schema v6）
+# 會計資料處理作業手冊（JAVA-FINAL，schema v8）
 
 > 本文件描述本系統作業程序。系統為教學／內部記帳系統，**不得宣稱已通過正式法規合規認證**。
 > 對外申報、報稅仍須經財政部官方平台與專業人員覆核。
@@ -16,13 +16,26 @@
 | AUDITOR | 全系統唯讀，無任何寫入權限 |
 
 - 制單與審核不得為同一人（職責分離）；沖銷發起人不得自行審核。
-- 停用帳號立即使 Session 失效。
+- 停用帳號立即使 Session 失效（跨執行緒撤銷，世代＋1；被撤銷者後續操作
+  一律拒絕，不得退回測試身分）。
+- 多租戶：租戶資料庫位於 `data/tenants/<uuid>.db`（UUID v3 衍生），須經
+  `tenant_acl` 授權方可由 `DbManager.getForTenant` 開啟；未授權、路徑穿越、
+  符號連結／Junction 跳脫皆拒絕；既有 `data/<租戶>.db` 舊庫仍可開啟。
+  兩層授權（v8）：開啟租戶庫除租戶 ACL 外，另須目前使用者持有
+  `user_tenants` 個人授權（兩者缺一即拒絕，fail-closed）；個人授權僅
+  ADMIN 可核發／撤銷（`grantUser`／`revokeUser`），ADMIN 本人開啟租戶庫
+  亦須持有個人授權，不另設例外；未登入且無測試身分者一律拒絕。
+- 連線租用（lease）制（v8）：`DbManager.get()`／`getForTenant()` 每次皆回傳
+  一條專屬租用連線，`close()` 即真正釋放；交易內部不得再以 `get()` 取得
+  第二條連線，交易範圍內的工作一律共用外層傳入的同一條 `Connection`
+  （固定資產取得／處分／耐用年限變更、調整分錄登記與已提列查詢皆已改為
+  conn 傳遞；其餘交易流程原本即為 conn 傳遞）。
 
-## 2. 會計科目代碼對照（摘要，v6 共 61 筆）
+## 2. 會計科目代碼對照（摘要，v8 共 65 筆）
 | 代碼前綴 | 類型 | 備註 |
 |---------|------|------|
-| 1xxx | 資產 ASSET | 含 1142 進項稅額、1123 備抵呆帳、1511／1512 累計折舊、1701 電腦軟體、1711 累計攤銷；流動／非流動分類見 `classification` 欄位 |
-| 2xxx | 負債 LIABILITY | 含 2126 銷項稅額、2127 應付營業稅、2128 應付所得稅、2130 預收款項 |
+| 1xxx | 資產 ASSET | 含 1103 零用金、1104 約當現金、1142 進項稅額、1123 備抵呆帳、1511／1512 累計折舊、1701 電腦軟體、1711 累計攤銷；流動／非流動分類見 `classification` 欄位 |
+| 2xxx | 負債 LIABILITY | 含 2123 應付設備款、2126 銷項稅額、2127 應付營業稅、2128 應付所得稅、2130 預收款項、2201 長期借款（NON_CURRENT） |
 | 3xxx | 權益 EQUITY（3301 保留盈餘、3302 本期損益） | 年結後取結帳分錄實際餘額 |
 | 4xxx | 收入 REVENUE | 銷貨收入一律以未稅淨額入帳（見第 3 節） |
 | 5xxx | 費用 EXPENSE | 含 5208 折舊費用、5209 所得稅費用、5210 呆帳費用、5211 攤銷費用 |
@@ -79,7 +92,9 @@
   稅前淨利、所得稅費用（5209）、稅後淨利。
 - 資產負債表：流動／非流動分類（`accounts.classification`）、權益含 3301／3302。
 - 權益變動表：期初權益、本期淨利、股利、其他綜合損益（佔位）、期末權益。
-- 現金流量表（間接法）：加回折舊、攤銷、呆帳等非現金項目（以實際已過帳金額計）。
+- 現金流量表（完整間接法）：營運／投資／籌資三分段，營運資金變動、折舊／
+  攤銷／呆帳加回、處分損益調整，非現金交易（如賒購設備）單獨揭露，
+  推算期末現金須與帳列現金一致（另勾稽資產負債表現金）。
 - 報表只計已過帳傳票；CSV 與 xlsx 匯出欄位與金額一致，僅匯出已過帳傳票。
   公式注入防護：xlsx 文字儲存格永不為公式，=／+／-／@ 開頭者（含前導空白）
   加單引號前綴；CSV 則加 tab 前綴。
@@ -96,11 +111,15 @@
    實際決算程序終了日（須晚於該年 12 月 31 日），屆滿日即以該日為起算基準；
    未屆滿、未了結事項（期間未結帳、傳票非 POSTED、沖銷未完成、查無紀錄）、
    無 CHECKER 核准或無理由者，`RetentionPolicyService` 一律拒絕銷毀核准，
-   並寫入 `destruction_log` 與審計日誌。外部未了結事項（如訴訟、稅務查核）
+   並寫入 `destruction_log` 與審計日誌。年度決算終了日可由 CHECKER 更正
+   （須附理由、僅能往後，歷次更正留存於 `annual_closing_completion_history`）；
+   銷毀核准以批次管理，同一資料＋標的不重複核准。
+   外部未了結事項（如訴訟、稅務查核）
    無系統內狀態可查，須由人工另行確認。
    會計年度為曆年制；商業會計法第 6 條允許之非曆年制會計年度，本系統不支援
    （期間模型以曆年月建置，為已知限制）。
-5. 帳套檔：`data/client_*.db`；系統帳號：`data/system_users.db`。
+5. 帳套檔：`data/client_*.db`；租戶庫：`data/tenants/<uuid>.db`；
+   租戶授權庫：`data/system/tenant_auth.db`；系統帳號：`data/system_users.db`。
    建議定期離線備份；備份檔本身無加密、無異地備份排程，正式環境請另行規劃。
 
 ## 7. 系統定期稽核程序
@@ -114,12 +133,16 @@
 ## 8. 原始憑證管理
 - 傳票可掛載附件（AttachmentService）：上傳時計算 SHA-256 存入資料庫，
   讀取時驗證雜湊，不符即拒絕；舊檔無雜湊者標示 `UNVERIFIED_LEGACY`、可讀但不宣稱已驗證。
+  另以 HMAC-SHA256 簽章防偽冒，簽章金鑰存於帳套外的外部 keystore
+  （預設 `~/.ledger_security/`，可由 `ledger.hmac.keystore.path` 指定），
+  可由 CHECKER／ADMIN 輪替（舊版金鑰保留供驗證舊附件）；附件可作廢（void），
+  作廢須附理由並留審計軌跡。
 - 大小上限 10 MB；副檔名白名單 pdf／jpg／jpeg／png／txt／csv／xlsx（`.gif`、`.exe` 等拒絕）。
 - 附件與傳票 ID 關聯保存；已過帳傳票附件不可直接刪除，須經 CHECKER 核准銷毀，
   且不得早於其傳票保存年限屆滿前銷毀；刪除須留審計軌跡。
 
-## 9. 升級（schema v4 → v5 → v6）
-- 新建帳套由 `schema.sql` 直接建立 v6 結構（61 筆科目、classification、fixed_assets、
+## 9. 升級（schema v4 → v5 → v6 → v7 → v8）
+- 新建帳套由 `schema.sql` 直接建立 v8 結構（65 筆科目、classification、fixed_assets、
   audit_log 雜湊欄位、retention_closing、期間一致性觸發器）。
 - 舊帳套（v3）由 `DbManager.migrateToV4` 在交易內升級：補 audit_log 雜湊欄位、
   attachment／destruction_log 欄位、classification＋fixed_assets、31 筆新增科目
@@ -132,7 +155,19 @@
   折舊行為不變）、補 7201／7202 營業外損益科目（INSERT OR IGNORE，冪等）、
   新建 `retention_closing` 表、新增三個期間一致性觸發器。
   升級失敗整筆回滾，版本號不前進。
+- 舊帳套（v6）由 `DbManager.migrateToV7` 在交易內升級（r8–r13 移植）：
+  新建 `annual_closing_completion_history` 表（決算終了日更正歷史）、
+  `destruction_log` 補批次／紀錄日／起算日／狀態欄位與重複核准唯一索引、
+  `voucher_attachments` 補 HMAC 簽章（`digital_signature`、`key_version` 等）欄位；
+  遷移後執行 `verifyAndRepairSchemaIntegrity`（核心表與版本號檢查）。
+  升級失敗整筆回滾，版本號不前進。
+- 舊帳套（v7）由 `DbManager.migrateToV8` 在交易內升級：補入 r13 種子科目
+  1103 零用金、1104 約當現金、2123 應付設備款（CURRENT）、2201 長期借款
+  （NON_CURRENT），INSERT OR IGNORE，冪等；若舊庫曾自行建立同代號科目，
+  不覆寫（請人工核對名稱／分類）。升級失敗整筆回滾，版本號不前進。
 - 遷移檔備查：`MIGRATION-v4-tax-chart.sql`、`MIGRATION-v4-audit-retention.sql`、
   `MIGRATION-v4-adjust-eas.sql`（三者合併為單一 v4，版本號只升一次）、
   `MIGRATION-v5-fixed-assets.sql`（v4 → v5）、
-  `MIGRATION-v6-optimization.sql`（v5 → v6）。
+  `MIGRATION-v6-optimization.sql`（v5 → v6）、
+  `MIGRATION-v7-port-r8-r13.sql`（v6 → v7）、
+  `MIGRATION-v8-seed-accounts.sql`（v7 → v8）。
