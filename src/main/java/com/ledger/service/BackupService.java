@@ -3,6 +3,7 @@ package com.ledger.service;
 import com.ledger.config.DbManager;
 import com.ledger.dao.AuditDao;
 import com.ledger.exception.BusinessException;
+import com.ledger.config.SessionContext;
 import com.ledger.model.OperatorRole;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -52,9 +53,9 @@ public class BackupService {
         }
 
         String normOp = OperatorRole.normalize(operator);
-        if (OperatorRole.resolve(normOp) == OperatorRole.AUDITOR) {
-            throw new BusinessException("權限不足：查帳員為唯讀身分，無權進行備份");
-        }
+        // 職責分離白名單：備份僅 CHECKER 可執行；ADMIN、MAKER、AUDITOR 一律拒絕
+        //（舊版僅擋 AUDITOR，ADMIN/MAKER 可備份，現收緊為白名單）。
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
 
         if (!Files.exists(backupDir)) {
             Files.createDirectories(backupDir);
@@ -90,9 +91,9 @@ public class BackupService {
 
     public void restore(Path backupFile, Path targetDbFile, String operator) throws IOException {
         String normOp = OperatorRole.normalize(operator);
-        if (OperatorRole.resolve(normOp) != OperatorRole.CHECKER) {
-            throw new BusinessException("權限不足：資料庫還原涉及重大資料覆蓋，僅會計師（Bob）有權操作！");
-        }
+        // 職責分離白名單：還原僅 CHECKER 可執行（原已是白名單寫法，改用中央 helper 以求一致）。
+        // 拒絕訊息維持舊版措辭「僅會計師（Bob）有權操作」，既有測試與 UI 依賴此措辭。
+        SessionContext.requireOperatorRole(normOp, "僅會計師（Bob）有權操作備份還原", OperatorRole.CHECKER);
 
         if (!Files.exists(backupFile)) {
             throw new IOException("備份檔案不存在: " + backupFile);

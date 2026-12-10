@@ -117,6 +117,38 @@ public final class SessionContext {
     }
 
     /**
+     * 職責分離（SoD）白名單檢查：指定操作人必須屬於 allowed 之一，否則拒絕。
+     * 白名單語意（fail-closed）：未列出的角色一律拒絕，包含 ADMIN 與 AUDITOR；
+     * ADMIN 僅限人員帳號管理（AuthService），AUDITOR 全系統唯讀。
+     * 先以 {@link #resolveOperator(String)} 解析操作人身分（正式環境以 Session 為準），
+     * 再比對角色白名單。回傳解析後的標準化操作人名稱對應角色。
+     */
+    public static OperatorRole requireOperatorRole(String operator, OperatorRole... allowed) {
+        return requireOperatorRole(operator, null, allowed);
+    }
+
+    /**
+     * 同上，但拒絕時使用呼叫端指定的錯誤訊息（用於既有測試／UI 依賴特定
+     * 措辭之處，例如備份還原的「僅會計師（Bob）有權操作」）。
+     * denialMessage 為 null 時使用預設訊息。
+     */
+    public static OperatorRole requireOperatorRole(String operator, String denialMessage, OperatorRole... allowed) {
+        String norm = resolveOperator(operator);
+        OperatorRole role = OperatorRole.resolve(norm);
+        if (allowed != null && allowed.length > 0) {
+            for (OperatorRole a : allowed) {
+                if (role == a) return role;
+            }
+            if (denialMessage != null && !denialMessage.isBlank()) {
+                throw new BusinessException(denialMessage);
+            }
+            throw new BusinessException("權限不足：目前角色 " + role + "（" + norm + "）不允許此操作，僅允許 "
+                    + java.util.Arrays.toString(allowed));
+        }
+        return role;
+    }
+
+    /**
      * 正式環境：一律以 Session 為準，拒絕未登入與身分偽造。
      * 測試模式（明確 TEST / 測試身分提供者）：允許傳入 operator。
      * 不可在 Session 為 null 時信任呼叫端名稱（正式環境）。

@@ -2,24 +2,78 @@ package com.ledger.service;
 
 import com.ledger.config.DbManager;
 import com.ledger.dao.AuditDao;
+import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.exception.BusinessException;
+import com.ledger.model.FiscalPeriod;
 import com.ledger.model.OperatorRole;
 import java.sql.*;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * 商業會計法第 38 條：憑證至少 5 年、帳簿及報表至少 10 年。
- * 本服務記錄保存政策與銷毀核准，禁止未核准銷毀。
+ * 保存年限與銷毀核准閘門。
+ *
+ * <p>法源（僅引用已驗證條文）：商業會計法第 38 條 — 會計憑證保存 5 年，
+ * 會計帳簿及財務報表保存 10 年；保存年限自「年度決算程序辦理終了之日」起算，
+ * 未了結事項除外（其保存年限自該事項了結之日起算）。</p>
+ *
+ * <p>本系統的落實方式（皆可測試）：</p>
+ * <ul>
+ *   <li><b>起算日＝會計年度終了日</b>：{@link #fiscalYearEnd(int)} 回傳該年度 12 月 31 日。
+ *       合格日為 {@code fiscalYearEnd(year) + 保存年數} 之「翌日」起（嚴格大於），
+ *       例如 2025 年度憑證（5 年）須到 2031-01-01 才合格，2030-12-31 仍不合格。
+ *       一律不用「紀錄建立日」起算。</li>
+ *   <li><b>未了結事項（unsettled）定義</b>（查無資料時一律視為未了結，fail-closed）：
+ *       <ul>
+ *         <li>VOUCHER：傳票狀態非 POSTED（草稿／作廢）；或其所屬會計期間未結帳（OPEN）；
+ *             或存在一張狀態為 DRAFT 的紅字沖銷傳票（沖銷未完成）；或查無該傳票。</li>
+ *         <li>BOOK／REPORT／AUDIT_LOG：該年度任一月份期間未結帳（OPEN），
+ *             或該年度尚無任何期間紀錄（年度未建立／未結帳）；或無法判定年度。</li>
+ *         <li>未知資料類型：一律視為未了結。</li>
+ *       </ul>
+ *       此定義未窮盡所有實務上的「未了結」（如訴訟、稅務查核、主管機關調查等
+ *       外部事項無系統內狀態可查）；外部未了結事項須由人工在銷毀核准時另行確認，
+ *       本服務不宣稱能自動偵測。</li>
+ *   <li><b>銷毀核准三要件</b>：年限屆滿、未了結＝否、核准人為 CHECKER（會計師／審核人）
+ *       且理由非空。任一要件不符即拒絕，不寫入 destruction_log；
+ *       拒絕時另寫一筆 {@code DESTROY_DENIED} 審計日誌（盡力而為，失敗不掩蓋原錯誤）。</li>
+ *   <li><b>銷毀本身</b>：本服務只做「核准紀錄」，不實際刪除任何業務資料。
+ *       實際刪除的程式路徑（見 {@link #isEligibleForDestruction} 說明）必須先呼叫
+ *       {@link #requireEligibleForDestruction} 通過後才可執行；已過帳憑證另受
+ *       資料庫 trigger（禁止刪除／修改）保護，只能以紅字沖銷更正。</li>
+ * </ul>
+ *
+ * <p>程式內刪除／銷毀路徑盤點（2026-12-10）：</p>
+ * <ul>
+ *   <li>{@code VoucherDao.deleteDraft} — 僅刪 DRAFT 草稿（未過帳、保存時鐘尚未起算，
+ *       非第 38 條所稱已成立之憑證），且由 VoucherService.deleteDraft 限定 MAKER
+ *       與 DRAFT 狀態，已過帳憑證另有 trigger 攔截。非保留紀錄之銷毀。</li>
+ *   <li>{@code AttachmentService.deleteAttachment} — DRAFT 傳票附件可直接刪；
+ *       已過帳傳票附件須走核准銷毀 overload（CHECKER＋理由＋本服務閘門）。</li>
+ *   <li>其餘 DELETE 皆為同一筆草稿更新時重建分錄（VoucherDao.updateDraft 內的
+ *       voucher_entries 重建），非紀錄銷毀。</li>
+ * </ul>
  */
 public class RetentionPolicyService {
 
     public record Policy(String dataType, int years, String description) {}
     public record DestructionRecord(long id, String dataType, String targetRef, String reason,
-                                    String approvedBy, String createdAt) {}
+                                    String approvedBy, String createdAt,
+                                    Integer fiscalYear, Integer retentionYears) {
+        /** 相容舊版 6 欄位建構。 */
+        public DestructionRecord(long id, String dataType, String targetRef, String reason,
+                                 String approvedBy, String createdAt) {
+            this(id, dataType, targetRef, reason, approvedBy, createdAt, null, null);
+        }
+    }
+
+    private static final Pattern LEADING_YEAR = Pattern.compile("^(\\d{4})\\b");
 
     private final AuditDao auditDao = new AuditDao();
+    private final FiscalPeriodDao periodDao = new FiscalPeriodDao();
 
     public void ensureTables(Connection conn) throws SQLException {
         try (Statement st = conn.createStatement()) {
@@ -36,12 +90,34 @@ public class RetentionPolicyService {
                 "target_ref TEXT NOT NULL, " +
                 "reason TEXT NOT NULL, " +
                 "approved_by TEXT NOT NULL, " +
-                "created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))"
+                "created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')), " +
+                "fiscal_year INTEGER, " +
+                "retention_years INTEGER)"
             );
+            ensureDestructionColumns(conn);
             st.execute("INSERT OR IGNORE INTO retention_policy VALUES ('VOUCHER', 5, '會計憑證（記帳憑證／原始憑證）')");
             st.execute("INSERT OR IGNORE INTO retention_policy VALUES ('BOOK', 10, '會計帳簿')");
             st.execute("INSERT OR IGNORE INTO retention_policy VALUES ('REPORT', 10, '財務報表')");
             st.execute("INSERT OR IGNORE INTO retention_policy VALUES ('AUDIT_LOG', 10, '審計日誌')");
+        }
+    }
+
+    /** 冪等補欄：舊版 destruction_log 若缺少新欄位，在此補上。 */
+    private static void ensureDestructionColumns(Connection conn) throws SQLException {
+        java.util.Set<String> cols = new java.util.HashSet<>();
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA table_info(destruction_log)")) {
+            while (rs.next()) {
+                cols.add(rs.getString("name").toLowerCase());
+            }
+        }
+        try (Statement st = conn.createStatement()) {
+            if (!cols.contains("fiscal_year")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN fiscal_year INTEGER");
+            }
+            if (!cols.contains("retention_years")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN retention_years INTEGER");
+            }
         }
     }
 
@@ -61,42 +137,338 @@ public class RetentionPolicyService {
         }
     }
 
-    public boolean isEligibleForDestruction(String dataType, LocalDate recordDate, LocalDate asOf) {
-        int years = 5;
-        try (Connection conn = DbManager.get()) {
-            ensureTables(conn);
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT retain_years FROM retention_policy WHERE data_type=?")) {
-                ps.setString(1, dataType);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) years = rs.getInt(1);
-                }
-            }
-        } catch (SQLException e) {
-            throw new BusinessException(e.getMessage(), e);
-        }
-        return !recordDate.plusYears(years).isAfter(asOf);
+    /** 會計年度終了日：該年 12 月 31 日（保存年限起算日，商業會計法第 38 條）。 */
+    public static LocalDate fiscalYearEnd(int fiscalYear) {
+        return LocalDate.of(fiscalYear, 12, 31);
     }
 
+    /** 該資料類型的法定保存年數；未知類型拋錯（fail-closed，不預設 5 年）。 */
+    public int retentionYears(String dataType) {
+        try (Connection conn = DbManager.get()) {
+            return retentionYears(conn, dataType);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢保存年限失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private int retentionYears(Connection conn, String dataType) throws SQLException {
+        ensureTables(conn);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT retain_years FROM retention_policy WHERE data_type=?")) {
+            ps.setString(1, dataType);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getInt(1);
+                }
+            }
+        }
+        throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
+    }
+
+    /**
+     * 是否屆滿保存年限（純時間判斷，不含未了結檢查）。
+     * 合格條件：{@code asOf} 嚴格晚於 {@code fiscalYearEnd(fiscalYear) + 保存年數}。
+     * 例如 2025 年度憑證（5 年）：2030-12-31 不合格，2031-01-01 合格。
+     */
+    public boolean isEligibleForDestruction(String dataType, int fiscalYear, LocalDate asOf) {
+        if (asOf == null) {
+            throw new BusinessException("asOf 不可為空");
+        }
+        int years = retentionYears(dataType);
+        LocalDate expiry = fiscalYearEnd(fiscalYear).plusYears(years);
+        return asOf.isAfter(expiry);
+    }
+
+    /**
+     * 相容舊簽章：以紀錄日期的「所屬會計年度」起算（年度終了日＋年數），
+     * 而非紀錄日期本身＋年數。例如 2025-01-10 的憑證在 2030-06-01 仍不合格
+     * （舊演算法會誤判為合格）。
+     */
+    public boolean isEligibleForDestruction(String dataType, LocalDate recordDate, LocalDate asOf) {
+        if (recordDate == null) {
+            throw new BusinessException("recordDate 不可為空");
+        }
+        return isEligibleForDestruction(dataType, recordDate.getYear(), asOf);
+    }
+
+    /** 屆滿日（fiscalYearEnd + 保存年數）；asOf 須嚴格晚於此日才合格。 */
+    public LocalDate retentionExpiryDate(String dataType, int fiscalYear) {
+        return fiscalYearEnd(fiscalYear).plusYears(retentionYears(dataType));
+    }
+
+    /**
+     * 未了結檢查（DB 判定，定義見類別說明）。查無資料／無法判定年度／未知類型
+     * 一律回傳 true（未了結，fail-closed）。
+     */
+    public boolean isUnsettled(String dataType, String targetRef) {
+        try (Connection conn = DbManager.get()) {
+            return isUnsettled(conn, dataType, targetRef);
+        } catch (SQLException e) {
+            throw new BusinessException("未了結檢查失敗: " + e.getMessage(), e);
+        }
+    }
+
+    public boolean isUnsettled(Connection conn, String dataType, String targetRef) throws SQLException {
+        if (dataType == null || targetRef == null || targetRef.isBlank()) {
+            return true;
+        }
+        switch (dataType) {
+            case "VOUCHER":
+                return isVoucherUnsettled(conn, targetRef.trim());
+            case "BOOK":
+            case "REPORT":
+            case "AUDIT_LOG":
+                Integer year = parseLeadingYear(targetRef.trim());
+                if (year == null) {
+                    return true;
+                }
+                return isYearUnsettled(conn, year);
+            default:
+                return true;
+        }
+    }
+
+    private boolean isVoucherUnsettled(Connection conn, String targetRef) throws SQLException {
+        // targetRef 為傳票 id（數字）或傳票編號（voucher_no）。
+        String status = null;
+        Long periodId = null;
+        Long voucherId = null;
+        String sql = targetRef.matches("\\d+")
+                ? "SELECT id, period_id, status FROM vouchers WHERE id = ?"
+                : "SELECT id, period_id, status FROM vouchers WHERE voucher_no = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            if (targetRef.matches("\\d+")) {
+                ps.setLong(1, Long.parseLong(targetRef));
+            } else {
+                ps.setString(1, targetRef);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return true; // 查無傳票，視為未了結
+                }
+                voucherId = rs.getLong("id");
+                periodId = rs.getLong("period_id");
+                status = rs.getString("status");
+            }
+        }
+        if (!"POSTED".equalsIgnoreCase(status)) {
+            return true; // 草稿／作廢：未過帳即未了結
+        }
+        if (periodId != null) {
+            FiscalPeriod period = periodDao.findById(conn, periodId).orElse(null);
+            if (period == null || !period.isClosed()) {
+                return true; // 所屬期間未結帳
+            }
+        } else {
+            return true;
+        }
+        // 存在狀態為 DRAFT 的紅字沖銷傳票：沖銷未完成，視為未了結。
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT COUNT(*) FROM vouchers WHERE reversed_id = ? AND status = 'DRAFT'")) {
+            ps.setLong(1, voucherId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next() && rs.getInt(1) > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isYearUnsettled(Connection conn, int year) throws SQLException {
+        List<FiscalPeriod> periods = periodDao.findAll(conn).stream()
+                .filter(p -> p.year() == year)
+                .toList();
+        if (periods.isEmpty()) {
+            return true; // 該年度尚無期間紀錄，視為未結帳
+        }
+        return periods.stream().anyMatch(p -> !p.isClosed());
+    }
+
+    private static Integer parseLeadingYear(String targetRef) {
+        Matcher m = LEADING_YEAR.matcher(targetRef);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 銷毀閘門（呼叫端在實際刪除前必須呼叫）。不符任一條件即拋 BusinessException：
+     * 未了結、未屆滿保存年限。
+     */
+    public void requireEligibleForDestruction(String dataType, int fiscalYear, LocalDate asOf, boolean unsettled) {
+        if (unsettled) {
+            throw new BusinessException("未了結事項不得銷毀（商業會計法第 38 條但書）："
+                    + dataType + "／會計年度 " + fiscalYear + " 尚有未了結事項");
+        }
+        if (!isEligibleForDestruction(dataType, fiscalYear, asOf)) {
+            throw new BusinessException("未達法定保存年限，不得銷毀（商業會計法第 38 條）："
+                    + dataType + "／會計年度 " + fiscalYear + " 之保存期限至 "
+                    + retentionExpiryDate(dataType, fiscalYear) + "，須於 "
+                    + retentionExpiryDate(dataType, fiscalYear).plusDays(1) + "（含）之後方可銷毀");
+        }
+    }
+
+    /** 便利 overload：以今日為 asOf、由 DB 判定未了結。 */
+    public void requireEligibleForDestruction(String dataType, String targetRef, int fiscalYear) {
+        requireEligibleForDestruction(dataType, fiscalYear, LocalDate.now(), isUnsettled(dataType, targetRef));
+    }
+
+    /**
+     * 銷毀核准（核心 overload，呼叫端明確給定會計年度、基準日與未了結旗標）。
+     * 三要件：CHECKER 核准、理由非空、通過 {@link #requireEligibleForDestruction}。
+     * 通過後在同一交易內寫入 destruction_log 與 audit_log（DESTROY_APPROVE）。
+     * 注意：本方法僅記錄核准，不實際刪除資料。
+     */
+    public void recordDestructionApproval(String dataType, String targetRef, String reason,
+                                          String operator, int fiscalYear, LocalDate asOf, boolean unsettled) {
+        String norm = OperatorRole.normalize(operator);
+        try {
+            requireCheckerAndReason(norm, reason);
+            requireEligibleForDestruction(dataType, fiscalYear, asOf, unsettled);
+        } catch (BusinessException e) {
+            logDenied(dataType, targetRef, norm, e.getMessage());
+            throw e;
+        }
+        int years = retentionYears(dataType);
+        String reasonText = reason.trim();
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                ensureTables(conn);
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO destruction_log(data_type, target_ref, reason, approved_by, fiscal_year, retention_years) "
+                        + "VALUES (?,?,?,?,?,?)")) {
+                    ps.setString(1, dataType);
+                    ps.setString(2, targetRef);
+                    ps.setString(3, reasonText);
+                    ps.setString(4, norm);
+                    ps.setInt(5, fiscalYear);
+                    ps.setInt(6, years);
+                    ps.executeUpdate();
+                }
+                auditDao.log(conn, "DESTROY_APPROVE", dataType, null, norm, null,
+                        targetRef + "; fiscalYear=" + fiscalYear + "; retainYears=" + years + "; " + reasonText);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("記錄銷毀核准失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("記錄銷毀核准失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 相容舊簽章：會計年度與未了結狀態由資料庫推導（VOUCHER 以傳票編號／id 查
+     * 傳票日期年度；BOOK／REPORT／AUDIT_LOG 以 targetRef 開頭四位數年度），
+     * 基準日為今日。無法推導年度時拒絕（fail-closed）。
+     */
     public void recordDestructionApproval(String dataType, String targetRef, String reason, String operator) {
         String norm = OperatorRole.normalize(operator);
+        try {
+            requireCheckerAndReason(norm, reason);
+        } catch (BusinessException e) {
+            logDenied(dataType, targetRef, norm, e.getMessage());
+            throw e;
+        }
+        int fiscalYear = resolveFiscalYear(dataType, targetRef);
+        boolean unsettled = isUnsettled(dataType, targetRef);
+        recordDestructionApproval(dataType, targetRef, reason, operator, fiscalYear, LocalDate.now(), unsettled);
+    }
+
+    private void requireCheckerAndReason(String normOperator, String reason) {
+        if (OperatorRole.resolve(normOperator) != OperatorRole.CHECKER) {
+            throw new BusinessException("銷毀核准僅限會計師（審核人，CHECKER）");
+        }
         if (reason == null || reason.isBlank()) {
             throw new BusinessException("銷毀必須填寫原因");
         }
+    }
+
+    private int resolveFiscalYear(String dataType, String targetRef) {
+        if (targetRef == null || targetRef.isBlank()) {
+            throw new BusinessException("無法判定會計年度：targetRef 不可為空");
+        }
+        String ref = targetRef.trim();
+        if ("VOUCHER".equals(dataType)) {
+            try (Connection conn = DbManager.get()) {
+                String sql = ref.matches("\\d+")
+                        ? "SELECT voucher_date FROM vouchers WHERE id = ?"
+                        : "SELECT voucher_date FROM vouchers WHERE voucher_no = ?";
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    if (ref.matches("\\d+")) {
+                        ps.setLong(1, Long.parseLong(ref));
+                    } else {
+                        ps.setString(1, ref);
+                    }
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next() && rs.getString(1) != null && rs.getString(1).length() >= 4) {
+                            return Integer.parseInt(rs.getString(1).substring(0, 4));
+                        }
+                    }
+                }
+            } catch (SQLException e) {
+                throw new BusinessException("判定會計年度失敗: " + e.getMessage(), e);
+            }
+            throw new BusinessException("無法判定會計年度：查無傳票 " + ref);
+        }
+        Integer year = parseLeadingYear(ref);
+        if (year == null) {
+            throw new BusinessException("無法判定會計年度：targetRef 須以四位數年度開頭（例如 2025），實際為 " + ref);
+        }
+        return year;
+    }
+
+    /** 拒絕時盡力寫一筆 DESTROY_DENIED 審計日誌；寫入失敗不掩蓋原本的拒絕原因。 */
+    private void logDenied(String dataType, String targetRef, String operator, String errorMsg) {
+        try (Connection conn = DbManager.get()) {
+            boolean auto = conn.getAutoCommit();
+            conn.setAutoCommit(true);
+            try {
+                auditDao.log(conn, "DESTROY_DENIED", dataType, null, operator, null,
+                        (targetRef == null ? "" : targetRef) + "; Reason: " + errorMsg);
+            } finally {
+                conn.setAutoCommit(auto);
+            }
+        } catch (Exception ignored) {
+            // 審計日誌寫入失敗不得掩蓋銷毀拒絕本身。
+        }
+    }
+
+    public List<DestructionRecord> listDestructionLog() {
         try (Connection conn = DbManager.get()) {
             ensureTables(conn);
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO destruction_log(data_type, target_ref, reason, approved_by) VALUES (?,?,?,?)")) {
-                ps.setString(1, dataType);
-                ps.setString(2, targetRef);
-                ps.setString(3, reason.trim());
-                ps.setString(4, norm);
-                ps.executeUpdate();
+            List<DestructionRecord> list = new ArrayList<>();
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT id, data_type, target_ref, reason, approved_by, created_at, fiscal_year, retention_years "
+                         + "FROM destruction_log ORDER BY id")) {
+                while (rs.next()) {
+                    int fy = rs.getInt("fiscal_year");
+                    Integer fiscalYear = rs.wasNull() ? null : fy;
+                    int ry = rs.getInt("retention_years");
+                    Integer retentionYears = rs.wasNull() ? null : ry;
+                    list.add(new DestructionRecord(
+                            rs.getLong("id"), rs.getString("data_type"), rs.getString("target_ref"),
+                            rs.getString("reason"), rs.getString("approved_by"), rs.getString("created_at"),
+                            fiscalYear, retentionYears));
+                }
             }
-            auditDao.log(conn, "DESTROY_APPROVE", dataType, null, norm, null,
-                    targetRef + "; " + reason.trim());
+            return list;
         } catch (SQLException e) {
-            throw new BusinessException("記錄銷毀核准失敗: " + e.getMessage(), e);
+            throw new BusinessException("查詢銷毀紀錄失敗: " + e.getMessage(), e);
         }
     }
 }

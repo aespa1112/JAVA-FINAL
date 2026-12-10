@@ -5,6 +5,7 @@ import com.ledger.dao.AccountDao;
 import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.model.Account;
 import com.ledger.service.ClosingService;
+import com.ledger.service.TaxService;
 import com.ledger.service.VoucherService;
 import java.math.BigDecimal;
 import java.sql.SQLException;
@@ -23,17 +24,14 @@ public class DataSeeder {
         AccountDao accDao = new AccountDao();
         FiscalPeriodDao periodDao = new FiscalPeriodDao();
         VoucherService voucherService = new VoucherService();
+        TaxService taxService = new TaxService();
         ClosingService closingService = new ClosingService();
 
         // 建立 10 月與 11 月傳票
         Account cash = accDao.findByCode("1101").orElseThrow();
         Account bank = accDao.findByCode("1102").orElseThrow();
         Account ar = accDao.findByCode("1122").orElseThrow();
-        Account inv = accDao.findByCode("1201").orElseThrow();
-        Account ap = accDao.findByCode("2122").orElseThrow();
         Account capital = accDao.findByCode("3101").orElseThrow();
-        Account sales = accDao.findByCode("4101").orElseThrow();
-        Account cogs = accDao.findByCode("5101").orElseThrow();
         Account salary = accDao.findByCode("5201").orElseThrow();
         Account rent = accDao.findByCode("5202").orElseThrow();
 
@@ -52,17 +50,17 @@ public class DataSeeder {
         voucherService.post(v2.id(), "Bob");
 
         // 3. 採購電腦設備與首批商品存貨 (10月)
-        var v3 = voucherService.createDraft("2026-10-10", "採購伺服器與高階商用存貨", "Amy", List.of(
-                new com.ledger.model.VoucherEntry(1, inv.id(), "首批商品進貨", new BigDecimal("250000.00"), BigDecimal.ZERO),
-                new com.ledger.model.VoucherEntry(2, ap.id(), "應付供應商貨款", BigDecimal.ZERO, new BigDecimal("250000.00"))
-        ));
+        // 含稅總額 250,000 須拆分：未稅存貨 238,095.24＋進項稅額 11,904.76，
+        // 不得以含稅總額全數入存貨（營業稅法第 10 條，稅率 5%）。
+        var v3 = taxService.createTaxedPurchaseVoucher("2026-10-10", "採購伺服器與高階商用存貨", "Amy",
+                new BigDecimal("250000.00"), "1201");
         voucherService.post(v3.id(), "Bob");
 
         // 4. 銷售出貨給客戶 (10月)
-        var v4 = voucherService.createDraft("2026-10-20", "銷貨第一期軟硬體專案給客戶", "Amy", List.of(
-                new com.ledger.model.VoucherEntry(1, ar.id(), "應收帳款", new BigDecimal("480000.00"), BigDecimal.ZERO),
-                new com.ledger.model.VoucherEntry(2, sales.id(), "銷貨收入", BigDecimal.ZERO, new BigDecimal("480000.00"))
-        ));
+        // 含稅總額 480,000 須拆分：未稅銷貨收入 457,142.86＋銷項稅額 22,857.14，
+        // 絕對不得以含稅總額入銷貨收入。
+        var v4 = taxService.createTaxedSaleVoucher("2026-10-20", "銷貨第一期軟硬體專案給客戶", "Amy",
+                new BigDecimal("480000.00"));
         voucherService.post(v4.id(), "Bob");
 
         // 5. 10 月發放員工薪資

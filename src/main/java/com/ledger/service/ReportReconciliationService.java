@@ -88,8 +88,20 @@ public class ReportReconciliationService {
         for (FinancialStatementItem i : bs) {
             if ("3302".equals(i.code())) bsNi = i.amountMinor();
         }
-        results.add(new CheckResult("損益淨利 vs 資負本期損益", ni == bsNi,
-                String.format("損益淨利=%d, 3302=%d", ni, bsNi), ni, bsNi));
+        // 年結後 3302 實際餘額為 0（淨利已轉入 3301），損益表淨利仍為當年度
+        // 實際淨利；故以「3302 ＋ 年結轉入保留盈餘」作為比較基準，年結前轉入為 0。
+        long closingTransfer = 0;
+        if (endDate != null && !endDate.isBlank()) {
+            try {
+                int year = java.time.LocalDate.parse(endDate.trim()).getYear();
+                closingTransfer = reportService.getClosingTransferToRetained(year);
+            } catch (Exception ignored) {
+                // 日期無法解析時退回舊比較基準
+            }
+        }
+        long bsNiPlusTransfer = bsNi + closingTransfer;
+        results.add(new CheckResult("損益淨利 vs 資負本期損益", ni == bsNiPlusTransfer,
+                String.format("損益淨利=%d, 3302=%d, 年結轉入3301=%d", ni, bsNi, closingTransfer), ni, bsNiPlusTransfer));
 
         List<AccountMatch> matches = reconcileTrialBalanceVsGeneralLedger(startDate, endDate);
         int fail = 0;

@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 3;
+    public static final int CURRENT_SCHEMA_VERSION = 4;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -226,6 +226,9 @@ public final class DbManager {
                     upgradeTriggers(conn);
                     getOrInitClientId(conn, currentDbPath);
                 }
+                if (version < 4) {
+                    migrateToV4(conn);
+                }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
                 conn.commit();
@@ -233,6 +236,78 @@ public final class DbManager {
                 conn.rollback();
                 throw new SQLException("資料庫升級遷移失敗，已安全回滾: " + e.getMessage(), e);
             } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * 調整分錄＋EAS 報表遷移（MIGRATION-v4-adjust-eas.sql 的 Java 對等實作，冪等）。
+     *
+     * <p>內容：accounts.classification 欄位（流動／非流動分類）＋代號區間回填、
+     * fixed_assets 最小固定資產登記簿。科目由工作流程 A 的 v4 科目表統一提供
+     * （累計折舊 1511／1512、累計攤銷 1711、備抵呆帳 1123、呆帳費用 5210、
+     * 攤銷費用 5211），本方法不再插入暫定科目 1402／1501／1502。</p>
+     *
+     * <p>由 {@link #migrateToV4} 在 v4 升級交易內呼叫；亦可單獨呼叫（此時本方法
+     * 自行管理交易）。若呼叫端已在交易內（autoCommit=false），本方法不提交、
+     * 不回滾，交由呼叫端統一提交。</p>
+     */
+    public static void applyAdjustmentEasMigration(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            // 1. accounts.classification 欄位（若不存在才加）
+            boolean hasClassification = false;
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("PRAGMA table_info(accounts)")) {
+                while (rs.next()) {
+                    if ("classification".equalsIgnoreCase(rs.getString("name"))) {
+                        hasClassification = true;
+                    }
+                }
+            }
+            try (Statement st = conn.createStatement()) {
+                if (!hasClassification) {
+                    st.execute("ALTER TABLE accounts ADD COLUMN classification TEXT "
+                            + "CHECK (classification IS NULL OR classification IN ('CURRENT', 'NON_CURRENT'))");
+                }
+                // 2. 代號區間回填（僅補空值，不覆寫人工已設分類）
+                st.execute("UPDATE accounts SET classification = 'CURRENT' "
+                        + "WHERE classification IS NULL AND (code LIKE '11%' OR code LIKE '12%' OR code LIKE '21%')");
+                st.execute("UPDATE accounts SET classification = 'NON_CURRENT' "
+                        + "WHERE classification IS NULL AND (code LIKE '14%' OR code LIKE '15%' "
+                        + "OR code LIKE '16%' OR code LIKE '17%' OR code LIKE '18%' "
+                        + "OR code LIKE '22%' OR code LIKE '23%' OR code LIKE '25%')");
+                // 3. 固定資產登記簿
+                st.execute("CREATE TABLE IF NOT EXISTS fixed_assets ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "asset_code TEXT NOT NULL UNIQUE, "
+                        + "name TEXT NOT NULL, "
+                        + "asset_account_code TEXT NOT NULL, "
+                        + "cost_minor INTEGER NOT NULL CHECK (cost_minor > 0), "
+                        + "useful_life_months INTEGER NOT NULL CHECK (useful_life_months > 0), "
+                        + "accumulated_depreciation_account_code TEXT NOT NULL, "
+                        + "depreciation_expense_account_code TEXT NOT NULL, "
+                        + "start_date TEXT NOT NULL, "
+                        + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED')))");
+                // 4. 科目：不插入暫定科目。累計折舊 1511／1512、累計攤銷 1711、
+                // 備抵呆帳 1123、呆帳費用 5210、攤銷費用 5211 皆由 migrateToV4
+                // 的稅務＋科目遷移（工作流程 A）統一 INSERT OR IGNORE 補齊。
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("調整分錄／EAS 遷移失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
                 conn.setAutoCommit(originAutoCommit);
             }
         }
@@ -349,6 +424,121 @@ public final class DbManager {
         // 若帶有備份檔時間戳格式（如 client_A_20261107_174034 或 client_A_1_20261107_174034），以正則精確去除時間戳
         // 如此可精確區分 client_A_1 與 client_A_2，避免只截斷前兩段造成的 ID 衝突
         return baseName.replaceAll("_\\d{8}_\\d{6}$", "");
+    }
+
+    /**
+     * v3 → v4 遷移（workstream C；與 MIGRATION-v4-audit-retention.sql 相同內容）。
+     * 僅加法：audit_log 加 prev_hash/hash、voucher_attachments 加 sha256_hex、
+     * destruction_log 加 fiscal_year/retention_years。SQLite 的 ALTER TABLE
+     * ADD COLUMN 無 IF NOT EXISTS，故先以 PRAGMA table_info 檢查再補欄；
+     * voucher_attachments / destruction_log 由各 Service 延遲建表，表不存在時跳過
+     * （首次使用時由 ensure* 以含新欄位的建表語句建立）。
+     * 注意：其他 workstream 亦可能提案 v4 遷移，協調者合併時須合併為同一 v4。
+     * 舊版 audit_log 列升級後 hash 為 ''，驗證時列為 LEGACY_NO_HASH，不回填。
+     */
+    public static void migrateToV4(Connection conn) throws SQLException {
+        if (tableExists(conn, "audit_log")) {
+            if (!columnExists(conn, "audit_log", "prev_hash")) {
+                try (Statement st = conn.createStatement()) {
+                    st.execute("ALTER TABLE audit_log ADD COLUMN prev_hash TEXT NOT NULL DEFAULT 'GENESIS'");
+                }
+            }
+            if (!columnExists(conn, "audit_log", "hash")) {
+                try (Statement st = conn.createStatement()) {
+                    st.execute("ALTER TABLE audit_log ADD COLUMN hash TEXT NOT NULL DEFAULT ''");
+                }
+            }
+        }
+        if (tableExists(conn, "voucher_attachments") && !columnExists(conn, "voucher_attachments", "sha256_hex")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE voucher_attachments ADD COLUMN sha256_hex TEXT");
+            }
+        }
+        if (tableExists(conn, "destruction_log")) {
+            if (!columnExists(conn, "destruction_log", "fiscal_year")) {
+                try (Statement st = conn.createStatement()) {
+                    st.execute("ALTER TABLE destruction_log ADD COLUMN fiscal_year INTEGER");
+                }
+            }
+            if (!columnExists(conn, "destruction_log", "retention_years")) {
+                try (Statement st = conn.createStatement()) {
+                    st.execute("ALTER TABLE destruction_log ADD COLUMN retention_years INTEGER");
+                }
+            }
+        }
+        // v4 稅務＋科目階層化（工作流 A）：僅新增科目，冪等 INSERT OR IGNORE。
+        // 新建庫由 schema.sql 直接建立相同科目；舊庫升級在此補齊，否則 TaxService
+        // 會因缺少 1142/2126 等科目而拒絕入帳。
+        if (tableExists(conn, "accounts")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("INSERT OR IGNORE INTO accounts (code, name, type, normal_side, parent_id, is_leaf, enabled) VALUES "
+                        + "('1100', '流動資產', 'ASSET', 'DEBIT', NULL, 0, 1),"
+                        + "('1120', '應收帳款（統制）', 'ASSET', 'DEBIT', NULL, 0, 1),"
+                        + "('1200', '存貨（統制）', 'ASSET', 'DEBIT', NULL, 0, 1),"
+                        + "('1500', '不動產、廠房及設備（統制）', 'ASSET', 'DEBIT', NULL, 0, 1),"
+                        + "('1700', '無形資產（統制）', 'ASSET', 'DEBIT', NULL, 0, 1),"
+                        + "('2120', '應付稅捐（統制）', 'LIABILITY', 'CREDIT', NULL, 0, 1),"
+                        + "('6100', '製造成本（統制）', 'EXPENSE', 'DEBIT', NULL, 0, 1)");
+                st.execute("INSERT OR IGNORE INTO accounts (code, name, type, normal_side, parent_id, is_leaf, enabled) VALUES "
+                        + "('1142', '進項稅額', 'ASSET', 'DEBIT', NULL, 1, 1),"
+                        + "('1143', '留抵稅額', 'ASSET', 'DEBIT', NULL, 1, 1),"
+                        + "('1144', '預付租金', 'ASSET', 'DEBIT', NULL, 1, 1),"
+                        + "('1145', '預付保險費', 'ASSET', 'DEBIT', NULL, 1, 1),"
+                        + "('1146', '暫付款', 'ASSET', 'DEBIT', NULL, 1, 1),"
+                        + "('2126', '銷項稅額', 'LIABILITY', 'CREDIT', NULL, 1, 1),"
+                        + "('2127', '應付營業稅', 'LIABILITY', 'CREDIT', NULL, 1, 1),"
+                        + "('2128', '應付所得稅', 'LIABILITY', 'CREDIT', NULL, 1, 1),"
+                        + "('2129', '應付費用', 'LIABILITY', 'CREDIT', NULL, 1, 1),"
+                        + "('2130', '預收款項', 'LIABILITY', 'CREDIT', NULL, 1, 1),"
+                        + "('1123', '備抵呆帳', 'ASSET', 'CREDIT', NULL, 1, 1),"
+                        + "('1202', '備抵存貨跌價損失', 'ASSET', 'CREDIT', NULL, 1, 1),"
+                        + "('1511', '累計折舊—不動產、廠房及設備', 'ASSET', 'CREDIT', NULL, 1, 1),"
+                        + "('1512', '累計折舊—運輸設備', 'ASSET', 'CREDIT', NULL, 1, 1),"
+                        + "('1701', '電腦軟體', 'ASSET', 'DEBIT', NULL, 1, 1),"
+                        + "('1711', '累計攤銷—電腦軟體', 'ASSET', 'CREDIT', NULL, 1, 1),"
+                        + "('5102', '存貨跌價損失', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('5209', '所得稅費用', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('5210', '呆帳費用', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('5211', '攤銷費用', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('6101', '製造成本—直接材料', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('6102', '製造成本—直接人工', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('6103', '製造費用', 'EXPENSE', 'DEBIT', NULL, 1, 1),"
+                        + "('6201', '勞務成本', 'EXPENSE', 'DEBIT', NULL, 1, 1)");
+                st.execute("UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1120') WHERE code = '1123'");
+                st.execute("UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1200') WHERE code = '1202'");
+                st.execute("UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1500') WHERE code IN ('1511', '1512')");
+                st.execute("UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '1700') WHERE code IN ('1701', '1711')");
+                st.execute("UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '2120') WHERE code IN ('2126', '2127', '2128')");
+                st.execute("UPDATE accounts SET parent_id = (SELECT id FROM accounts WHERE code = '6100') WHERE code IN ('6101', '6102', '6103')");
+            }
+        }
+        // v4 EAS 部分（須在科目補齊之後執行，否則 classification 回填
+        // 會漏掉本次新增的科目）：classification 欄位＋回填、fixed_assets 登記簿。
+        // （本方法由 migrateSchema 在交易內呼叫；applyAdjustmentEasMigration
+        // 偵測到 autoCommit=false 時不自行提交，交由外層統一提交。）
+        applyAdjustmentEasMigration(conn);
+    }
+
+    private static boolean tableExists(Connection conn, String table) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?")) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
+    }
+
+    private static boolean columnExists(Connection conn, String table, String column) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                if (column.equalsIgnoreCase(rs.getString("name"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public static void upgradeTriggers(Connection conn) throws SQLException {

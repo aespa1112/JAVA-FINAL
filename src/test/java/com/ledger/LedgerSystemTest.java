@@ -239,6 +239,46 @@ public class LedgerSystemTest {
     }
 
     @Test
+    @DisplayName("T07b: 紅字沖銷預設沿用原憑證日期（回歸測試：T07/T26 曾因預設用今天日期而跨月失效）")
+    void testT07b_ReversalDefaultsToOriginDate() throws SQLException {
+        var entries = List.of(
+                entry("1101", "1200.00", "0"),
+                entry("4101", "0", "1200.00")
+        );
+        Voucher original = voucherService.createDraft("2026-11-05", "原始銷貨", "Amy", entries);
+        voucherService.post(original.id(), "Bob");
+
+        Voucher reversalDraft = voucherService.reverse(original.id(), "銷貨退回重開", "Bob");
+        assertEquals("2026-11-05", reversalDraft.voucherDate(),
+                "未指定日期時，沖銷傳票應沿用原憑證日期，不可用今天日期");
+        assertTrue(reversalDraft.voucherNo().startsWith("2026-11-"),
+                "沖銷傳票編號應與原憑證同一月份，實際編號: " + reversalDraft.voucherNo());
+
+        voucherService.post(reversalDraft.id(), "David");
+        List<TrialBalanceItem> tb = reportService.getTrialBalance("2026-11-01", "2026-11-30");
+        long cashNet = tb.stream().filter(i -> i.accountCode().equals("1101"))
+                .mapToLong(TrialBalanceItem::netMinor).sum();
+        assertEquals(0L, cashNet, "同月沖銷後現金科目淨餘額應歸零");
+    }
+
+    @Test
+    @DisplayName("T07c: 原期間已結帳時，沖銷應被拒絕（須明確指定未結帳期間的日期）")
+    void testT07c_ReversalInClosedPeriodRejected() throws SQLException {
+        var entries = List.of(
+                entry("1101", "1200.00", "0"),
+                entry("4101", "0", "1200.00")
+        );
+        Voucher original = voucherService.createDraft("2026-11-05", "原始銷貨", "Amy", entries);
+        voucherService.post(original.id(), "Bob");
+        closingService.closePeriod(2026, 11, "Bob");
+
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                voucherService.reverse(original.id(), "銷貨退回重開", "Bob"));
+        assertTrue(be.getMessage().contains("已結帳鎖定"),
+                "原期間已結帳時沖銷應提示已結帳鎖定，實際訊息: " + be.getMessage());
+    }
+
+    @Test
     @DisplayName("T08: 已結帳期間新增憑證受攔截")
     void testT08_ClosedPeriodAddRejected() throws SQLException {
         try (Connection conn = DbManager.get()) {
@@ -479,7 +519,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(3, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 3");
+                assertEquals(4, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 4");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='trg_entry_no_update_on_posted'")) {
                 assertTrue(rs.next());
@@ -491,7 +531,7 @@ public class LedgerSystemTest {
     }
 
     @Test
-    @DisplayName("第二版升第三版遷移: 版本 2 帳套升級至版本 3 並補齊 system_meta 與 voucher_sequences")
+    @DisplayName("第二版升第四版遷移: 版本 2 帳套升級至版本 4 並補齊 system_meta 與 voucher_sequences")
     void testV2ToV3DatabaseMigration() throws SQLException, IOException {
         String legacyV2DbPath = "data/legacy_v2.db";
         Path path = Paths.get(legacyV2DbPath);
@@ -507,13 +547,13 @@ public class LedgerSystemTest {
             }
         }
 
-        // 使用 DbManager 開啟，應自動觸發遷移至版本 3
+        // 使用 DbManager 開啟，應自動觸發遷移至版本 4
         DbManager.switchDatabase(legacyV2DbPath);
         try (Connection conn = DbManager.get();
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(3, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 3");
+                assertEquals(4, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 4");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {
                 assertTrue(rs.next());

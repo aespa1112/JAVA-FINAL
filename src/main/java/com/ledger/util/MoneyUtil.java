@@ -8,8 +8,13 @@ import java.text.DecimalFormat;
  * 財務金額精確運算工具類別。
  * 遵循「資料庫以最小單位（分，INTEGER）儲存，運算使用 BigDecimal」的原則，
  * 避免浮點數精度損失（例如 0.1 + 0.2 != 0.3）。
+ * 本系統僅支援新臺幣（TWD），不支援多幣別：所有金額皆為 TWD 金額，
+ * 不得在任何程式路徑中默認或混用其他幣別。
  */
 public final class MoneyUtil {
+
+    /** 本系統唯一幣別：新臺幣（TWD）。金額以分為單位儲存時皆為 TWD 分。 */
+    public static final String CURRENCY = "TWD";
 
     private static final DecimalFormat FORMATTER = new DecimalFormat("#,##0.00");
 
@@ -17,7 +22,10 @@ public final class MoneyUtil {
     }
 
     /**
-     * 將元 (BigDecimal) 轉換為分 (long)
+     * 將元 (BigDecimal) 轉換為分 (long)。
+     * 捨入採 RoundingMode.HALF_UP（四捨五入至分）：此為本系統文件化的商業慣例選擇，
+     * 使 0.005 元進位為 1 分；特此說明 HALF_UP 是文件化選擇，並非法定強制規則，
+     * 法規並未規定本系統應採用的捨入模式。
      */
     public static long toMinor(BigDecimal major) {
         if (major == null) {
