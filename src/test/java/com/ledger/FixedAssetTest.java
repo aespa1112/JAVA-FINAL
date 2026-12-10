@@ -46,8 +46,8 @@ public class FixedAssetTest {
     private static final String DEP_EXP_ACCOUNT = "5208";
     private static final String CASH_ACCOUNT = "1101";
     private static final String PAYABLE_ACCOUNT = "2122";
-    private static final String GAIN_ACCOUNT = "4201";
-    private static final String LOSS_ACCOUNT = "5301";
+    private static final String GAIN_ACCOUNT = "7201";
+    private static final String LOSS_ACCOUNT = "7202";
 
     private VoucherService voucherService;
     private VoucherDao voucherDao;
@@ -138,11 +138,12 @@ public class FixedAssetTest {
     // =========================================================================
 
     @Test
-    @DisplayName("F00: v5 遷移後 schema_version 為 5，fixed_assets 具備處分／報廢欄位且狀態含 RETIRED")
+    @DisplayName("F00: v6 遷移後 schema_version 為 6，fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
     void testF00_SchemaV5() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(5, DbManager.getSchemaVersion(conn));
+            assertEquals(6, DbManager.getSchemaVersion(conn));
             boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
+            boolean hasSalvage = false;
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("PRAGMA table_info(fixed_assets)")) {
                 while (rs.next()) {
@@ -151,17 +152,22 @@ public class FixedAssetTest {
                         case "disposal_proceeds_minor" -> hasProceeds = true;
                         case "retired_date" -> hasRetiredDate = true;
                         case "disposal_voucher_id" -> hasVoucherId = true;
+                        case "salvage_value_minor" -> hasSalvage = true;
                     }
                 }
             }
-            assertTrue(hasDisposalDate && hasProceeds && hasRetiredDate && hasVoucherId,
-                    "fixed_assets 應有 disposal_date／disposal_proceeds_minor／retired_date／disposal_voucher_id");
+            assertTrue(hasDisposalDate && hasProceeds && hasRetiredDate && hasVoucherId && hasSalvage,
+                    "fixed_assets 應有 disposal_date／disposal_proceeds_minor／retired_date／disposal_voucher_id／salvage_value_minor");
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery(
                          "SELECT sql FROM sqlite_master WHERE type='table' AND name='fixed_assets'")) {
                 assertTrue(rs.next(), "fixed_assets 表應存在");
                 assertTrue(rs.getString(1).contains("RETIRED"), "status CHECK 應含 RETIRED");
+                assertTrue(rs.getString(1).contains("salvage_value_minor"), "應含殘值欄位與 CHECK");
             }
+            // 營業外損益科目 7201／7202 已種入科目表
+            assertTrue(accountDao.findByCode("7201").isPresent(), "應有 7201 處分不動產、廠房及設備利益");
+            assertTrue(accountDao.findByCode("7202").isPresent(), "應有 7202 處分不動產、廠房及設備損失");
         }
     }
 
@@ -605,5 +611,110 @@ public class FixedAssetTest {
         voucherService.post(catchUp.id(), "Bob");
         assertEquals(60_000L, adjustmentService.accumulatedDepreciationPosted("FA-092", ACC_DEP_ACCOUNT),
                 "過帳後累計折舊應等於新年限應有數 60,000");
+    }
+
+    // =========================================================================
+    // F20–F23：估計殘值（v6）
+    // =========================================================================
+
+    /** 取得一筆含殘值的資產：成本 120,000、殘值 20,000、年限 10 個月，月折舊 10,000。 */
+    private FixedAsset acquireSalvageAsset(String code) {
+        Voucher draft = fixedAssetService.acquireAsset(code, "含殘值資產 " + code,
+                ASSET_ACCOUNT, 120_000L, 20_000L, 10,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
+        voucherService.post(draft.id(), "Bob");
+        return fixedAssetService.findByCode(code).orElseThrow();
+    }
+
+    @Test
+    @DisplayName("F20: 殘值資產每月折舊以可折舊總額（成本−殘值）計提，帳面價值最低為殘值")
+    void testF20_SalvageMonthlyDepreciation() {
+        FixedAsset asset = acquireSalvageAsset("FA-100");
+        assertEquals(20_000L, asset.salvageValueMinor());
+
+        FixedAssetService.BookValue atStart = fixedAssetService.bookValueAt("FA-100", "2026-01-01");
+        assertEquals(10_000L, atStart.monthlyMinor(), "月折舊＝(120,000−20,000)÷10＝10,000");
+        assertEquals(120_000L, atStart.bookValueMinor());
+
+        FixedAssetService.BookValue atApr = fixedAssetService.bookValueAt("FA-100", "2026-04-01");
+        assertEquals(3, atApr.elapsedMonths());
+        assertEquals(30_000L, atApr.accumulatedDepreciationMinor());
+        assertEquals(90_000L, atApr.bookValueMinor());
+
+        // 提足後帳面價值停在殘值 20,000，不再下降
+        FixedAssetService.BookValue capped = fixedAssetService.bookValueAt("FA-100", "2027-06-01");
+        assertEquals(100_000L, capped.accumulatedDepreciationMinor(), "累計折舊以可折舊總額 100,000 為上限");
+        assertEquals(20_000L, capped.bookValueMinor(), "帳面價值最低為殘值 20,000");
+
+        // 實際提列一張折舊草稿亦為月折舊 10,000
+        Voucher draft = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-100");
+        assertEquals(10_000L, entryOf(draft, DEP_EXP_ACCOUNT).debitMinor());
+        assertEquals(10_000L, entryOf(draft, ACC_DEP_ACCOUNT).creditMinor());
+    }
+
+    @Test
+    @DisplayName("F21: 殘值資產提足後不得再提列（depreciateAllActiveAssets 跳過）")
+    void testF21_SalvageFullyDepreciatedSkipped() {
+        acquireSalvageAsset("FA-101");
+        // 10 個月提足可折舊總額 100,000
+        postMonthlyDepreciation("FA-101",
+                "2026-02-01", "2026-03-01", "2026-04-01", "2026-05-01", "2026-06-01",
+                "2026-07-01", "2026-08-01", "2026-09-01", "2026-10-01", "2026-11-01");
+        assertEquals(100_000L, adjustmentService.accumulatedDepreciationPosted("FA-101", ACC_DEP_ACCOUNT));
+        assertEquals(20_000L, fixedAssetService.bookValueAt("FA-101", "2026-11-01").bookValueMinor());
+
+        assertThrows(BusinessException.class,
+                () -> fixedAssetService.depreciateAsset("2026-12-01", "Amy", "FA-101"),
+                "已提足可折舊總額不得再提列");
+        assertTrue(fixedAssetService.depreciateAllActiveAssets("2026-12-01", "Amy").isEmpty(),
+                "提足資產應被跳過");
+    }
+
+    @Test
+    @DisplayName("F22: 殘值資產處分——處分損益入 7201／7202 營業外科目，不再經 4201／5301")
+    void testF22_SalvageDisposalGoesToNonOperating() throws SQLException {
+        acquireSalvageAsset("FA-102");
+        postMonthlyDepreciation("FA-102", "2026-02-01", "2026-03-01", "2026-04-01"); // 累計 30,000
+        // 帳面價值 90,000，價金 100,000 → 利益 10,000 應入 7201
+        Voucher draft = fixedAssetService.disposeAsset("FA-102", "2026-04-01", 100_000L, "Amy");
+        assertTrue(draft.isBalanced());
+        assertEquals(10_000L, entryOf(draft, GAIN_ACCOUNT).creditMinor(), "處分利益應入 7201 營業外收益");
+        assertNoEntry(draft, LOSS_ACCOUNT);
+        assertNoEntry(draft, "4201");
+        assertNoEntry(draft, "5301");
+        voucherService.post(draft.id(), "Bob");
+
+        // 報廢：提足可折舊總額後帳面價值停在殘值 20,000，報廢損失即為殘值，入 7202
+        acquireSalvageAsset("FA-103");
+        postMonthlyDepreciation("FA-103",
+                "2026-02-01", "2026-03-01", "2026-04-01", "2026-05-01", "2026-06-01",
+                "2026-07-01", "2026-08-01", "2026-09-01", "2026-10-01", "2026-11-01");
+        Voucher retired = fixedAssetService.retireAsset("FA-103", "2026-11-01", "Amy");
+        assertEquals(20_000L, entryOf(retired, LOSS_ACCOUNT).debitMinor(),
+                "提足後帳面價值為殘值 20,000，報廢損失即為 20,000（無殘值時損失為 0），應入 7202");
+        assertNoEntry(retired, "5301");
+        voucherService.post(retired.id(), "Bob");
+        assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "報廢過帳後累計折舊科目應歸零");
+    }
+
+    @Test
+    @DisplayName("F23: 殘值須 >= 0 且 < 成本，否則拒絕登記／取得")
+    void testF23_SalvageValidation() {
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.acquireAsset("FA-104", "殘值等於成本",
+                        ASSET_ACCOUNT, 120_000L, 120_000L, 10,
+                        ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy"),
+                "殘值等於成本（可折舊總額為 0）應拒絕");
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.acquireAsset("FA-105", "殘值大於成本",
+                        ASSET_ACCOUNT, 120_000L, 130_000L, 10,
+                        ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy"),
+                "殘值大於成本應拒絕");
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.acquireAsset("FA-106", "殘值為負",
+                        ASSET_ACCOUNT, 120_000L, -1L, 10,
+                        ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy"),
+                "殘值為負應拒絕");
+        assertTrue(fixedAssetService.findByCode("FA-104").isEmpty(), "驗證失敗不得留下主檔");
     }
 }

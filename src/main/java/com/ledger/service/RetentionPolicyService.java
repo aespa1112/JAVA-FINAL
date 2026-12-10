@@ -23,10 +23,14 @@ import java.util.regex.Pattern;
  *
  * <p>本系統的落實方式（皆可測試）：</p>
  * <ul>
- *   <li><b>起算日＝會計年度終了日</b>：{@link #fiscalYearEnd(int)} 回傳該年度 12 月 31 日。
- *       合格日為 {@code fiscalYearEnd(year) + 保存年數} 之「翌日」起（嚴格大於），
- *       例如 2025 年度憑證（5 年）須到 2031-01-01 才合格，2030-12-31 仍不合格。
- *       一律不用「紀錄建立日」起算。</li>
+ *   <li><b>起算日＝年度決算程序辦理終了日</b>（商業會計法第 38 條原文）：
+ *       每會計年度的決算終了日登記於 {@code retention_closing} 表
+ *       （{@link #getClosingCompletionDate(int)}），未登記者以次年 6 月 30 日
+ *       （股東常會承認財務報表期限）為預設值。合格日為
+ *       {@code 決算終了日 + 保存年數} 之「翌日」起（嚴格大於），
+ *       例如 2025 年度憑證（5 年，決算終了日 2026-06-30）須到 2031-07-01 才合格，
+ *       2031-06-30 仍不合格。一律不用「紀錄建立日」起算，
+ *       亦不再以會計年度終了日（12 月 31 日）起算。</li>
  *   <li><b>未了結事項（unsettled）定義</b>（查無資料時一律視為未了結，fail-closed）：
  *       <ul>
  *         <li>VOUCHER：傳票狀態非 POSTED（草稿／作廢）；或其所屬會計期間未結帳（OPEN）；
@@ -93,6 +97,13 @@ public class RetentionPolicyService {
                 "retain_years INTEGER NOT NULL, " +
                 "description TEXT)"
             );
+            // v6：每會計年度之決算程序辦理終了日（商業會計法第 38 條起算日）。
+            // 未登記者以次年 6 月 30 日為預設值（見 RetentionPolicy）。
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS retention_closing (" +
+                "fiscal_year INTEGER PRIMARY KEY, " +
+                "closing_completed_date TEXT NOT NULL)"
+            );
             st.execute(
                 "CREATE TABLE IF NOT EXISTS destruction_log (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
@@ -147,9 +158,85 @@ public class RetentionPolicyService {
         }
     }
 
-    /** 會計年度終了日：該年 12 月 31 日（保存年限起算日，商業會計法第 38 條；值由 {@link RetentionPolicy} 承載）。 */
+    /** 會計年度終了日：該年 12 月 31 日（僅為會計年度終了，非保存年限起算日；起算日為決算程序終了日，見 {@link RetentionPolicy}）。 */
     public static LocalDate fiscalYearEnd(int fiscalYear) {
         return RetentionPolicy.fiscalYearEnd(fiscalYear);
+    }
+
+    /**
+     * 某會計年度的決算程序辦理終了日（商業會計法第 38 條保存年限起算日）。
+     * 已登記者回傳登記值；未登記者回傳預設值次年 6 月 30 日
+     * （股東常會承認財務報表期限）。
+     */
+    public LocalDate getClosingCompletionDate(int fiscalYear) {
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            return getClosingCompletionDate(conn, fiscalYear);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢決算程序終了日失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** {@link #getClosingCompletionDate(int)} 的共用 Connection 版本。 */
+    public LocalDate getClosingCompletionDate(Connection conn, int fiscalYear) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT closing_completed_date FROM retention_closing WHERE fiscal_year = ?")) {
+            ps.setInt(1, fiscalYear);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return LocalDate.parse(rs.getString(1));
+                }
+            }
+        }
+        return RetentionPolicy.closingCompletionDateDefault(fiscalYear);
+    }
+
+    /**
+     * 登記某會計年度的決算程序辦理終了日（實際股東常會承認財務報表之日）。
+     * 決算程序不可能在該會計年度終了前完成，故終了日必須晚於該年 12 月 31 日。
+     * 本方法不做角色檢查：呼叫端（Controller）須限定 CHECKER 始可設定。
+     */
+    public void setClosingCompletionDate(int fiscalYear, LocalDate closingCompletedDate, String operator) {
+        if (closingCompletedDate == null) {
+            throw new BusinessException("決算程序終了日不可為空");
+        }
+        if (!closingCompletedDate.isAfter(RetentionPolicy.fiscalYearEnd(fiscalYear))) {
+            throw new BusinessException("決算程序終了日必須晚於會計年度終了日 "
+                    + RetentionPolicy.fiscalYearEnd(fiscalYear) + "，實際為: " + closingCompletedDate);
+        }
+        if (operator == null || operator.isBlank()) {
+            throw new BusinessException("設定決算程序終了日須指定操作人");
+        }
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO retention_closing (fiscal_year, closing_completed_date) VALUES (?, ?) "
+                            + "ON CONFLICT(fiscal_year) DO UPDATE SET closing_completed_date = excluded.closing_completed_date")) {
+                ps.setInt(1, fiscalYear);
+                ps.setString(2, closingCompletedDate.toString());
+                ps.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("登記決算程序終了日失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 是否屆滿保存年限（純時間判斷，不含未了結檢查）。
+     * 合格條件：{@code asOf} 嚴格晚於 {@code 決算程序終了日(fiscalYear) + 保存年數}。
+     * 例如 2025 年度憑證（5 年，預設決算終了日 2026-06-30）：2031-06-30 不合格，
+     * 2031-07-01 合格。
+     */
+    public boolean isEligibleForDestruction(String dataType, int fiscalYear, LocalDate asOf) {
+        if (asOf == null) {
+            throw new BusinessException("asOf 不可為空");
+        }
+        try {
+            LocalDate closingDate = getClosingCompletionDate(fiscalYear);
+            return RetentionPolicy.DEFAULT.isEligible(dataType, fiscalYear, closingDate, asOf);
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
+        }
     }
 
     /**
@@ -165,24 +252,8 @@ public class RetentionPolicyService {
     }
 
     /**
-     * 是否屆滿保存年限（純時間判斷，不含未了結檢查）。
-     * 合格條件：{@code asOf} 嚴格晚於 {@code fiscalYearEnd(fiscalYear) + 保存年數}。
-     * 例如 2025 年度憑證（5 年）：2030-12-31 不合格，2031-01-01 合格。
-     */
-    public boolean isEligibleForDestruction(String dataType, int fiscalYear, LocalDate asOf) {
-        if (asOf == null) {
-            throw new BusinessException("asOf 不可為空");
-        }
-        try {
-            return RetentionPolicy.DEFAULT.isEligible(dataType, fiscalYear, asOf);
-        } catch (IllegalArgumentException e) {
-            throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
-        }
-    }
-
-    /**
-     * 相容舊簽章：以紀錄日期的「所屬會計年度」起算（年度終了日＋年數），
-     * 而非紀錄日期本身＋年數。例如 2025-01-10 的憑證在 2030-06-01 仍不合格
+     * 相容舊簽章：以紀錄日期的「所屬會計年度」起算（決算終了日＋年數），
+     * 而非紀錄日期本身＋年數。例如 2025-01-10 的憑證在 2031-06-01 仍不合格
      * （舊演算法會誤判為合格）。
      */
     public boolean isEligibleForDestruction(String dataType, LocalDate recordDate, LocalDate asOf) {
@@ -192,10 +263,11 @@ public class RetentionPolicyService {
         return isEligibleForDestruction(dataType, recordDate.getYear(), asOf);
     }
 
-    /** 屆滿日（fiscalYearEnd + 保存年數）；asOf 須嚴格晚於此日才合格。 */
+    /** 屆滿日（決算程序終了日＋保存年數）；asOf 須嚴格晚於此日才合格。 */
     public LocalDate retentionExpiryDate(String dataType, int fiscalYear) {
         try {
-            return RetentionPolicy.DEFAULT.expiryDate(dataType, fiscalYear);
+            LocalDate closingDate = getClosingCompletionDate(fiscalYear);
+            return RetentionPolicy.DEFAULT.expiryDate(dataType, fiscalYear, closingDate);
         } catch (IllegalArgumentException e) {
             throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
         }

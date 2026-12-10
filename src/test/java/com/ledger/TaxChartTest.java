@@ -12,6 +12,7 @@ import com.ledger.model.FiscalPeriod;
 import com.ledger.model.TrialBalanceItem;
 import com.ledger.model.Voucher;
 import com.ledger.model.VoucherEntry;
+import com.ledger.policy.TaxPolicy;
 import com.ledger.service.AccountService;
 import com.ledger.service.ReportService;
 import com.ledger.service.TaxService;
@@ -120,9 +121,9 @@ public class TaxChartTest {
     @DisplayName("TAX-01: 銷貨拆分 含稅 105,000 → 淨額 100,000＋銷項稅額 5,000")
     void testTax01_SplitSale() {
         TaxService.TaxSplit split = taxService.splitSale(new BigDecimal("105000"));
-        assertEquals(new BigDecimal("100000.00"), split.netAmount());
-        assertEquals(new BigDecimal("5000.00"), split.vatAmount());
-        assertEquals(new BigDecimal("105000.00"), split.grossAmount());
+        assertEquals(new BigDecimal("100000"), split.netAmount());
+        assertEquals(new BigDecimal("5000"), split.vatAmount());
+        assertEquals(new BigDecimal("105000"), split.grossAmount());
         assertEquals(split.grossAmount(), split.netAmount().add(split.vatAmount()),
                 "淨額＋稅額必須等於含稅總額，分毫不差");
     }
@@ -131,16 +132,25 @@ public class TaxChartTest {
     @DisplayName("TAX-02: 進貨拆分 含稅 105,000 → 淨額 100,000＋進項稅額 5,000")
     void testTax02_SplitPurchase() {
         TaxService.TaxSplit split = taxService.splitPurchase(new BigDecimal("105000"));
-        assertEquals(new BigDecimal("100000.00"), split.netAmount());
-        assertEquals(new BigDecimal("5000.00"), split.vatAmount());
+        assertEquals(new BigDecimal("100000"), split.netAmount());
+        assertEquals(new BigDecimal("5000"), split.vatAmount());
     }
 
     @Test
-    @DisplayName("TAX-03: 拆分進位 含稅 1,000 → 稅額 47.62、淨額 952.38（HALF_UP 至分）")
+    @DisplayName("TAX-03: 拆分進位 含稅 1,000 → 稅額 48、淨額 952（HALF_UP 至元）")
     void testTax03_SplitRounding() {
         TaxService.TaxSplit split = taxService.splitSale(new BigDecimal("1000"));
-        assertEquals(new BigDecimal("47.62"), split.vatAmount(), "1,000×5/105=47.619…應進位為 47.62");
-        assertEquals(new BigDecimal("952.38"), split.netAmount());
+        assertEquals(new BigDecimal("48"), split.vatAmount(), "1,000×5/105=47.619…應進位為 48（元）");
+        assertEquals(new BigDecimal("952"), split.netAmount());
+        assertEquals(split.grossAmount(), split.netAmount().add(split.vatAmount()));
+    }
+
+    @Test
+    @DisplayName("TAX-03b: 拆分進位 含稅 1,001 → 稅額 48、淨額 953（47.666…進位）")
+    void testTax03b_SplitRoundingBoundary() {
+        TaxService.TaxSplit split = taxService.splitSale(new BigDecimal("1001"));
+        assertEquals(new BigDecimal("48"), split.vatAmount());
+        assertEquals(new BigDecimal("953"), split.netAmount());
         assertEquals(split.grossAmount(), split.netAmount().add(split.vatAmount()));
     }
 
@@ -247,13 +257,94 @@ public class TaxChartTest {
         assertTrue(be.getMessage().contains("不存在"));
     }
 
+    // ================= 稅別（v6） =================
+
+    @Test
+    @DisplayName("TAX-11: 零稅率銷貨——稅額 0、收入即含稅總額，不產生銷項稅額分錄")
+    void testTax11_ZeroRateSale() throws SQLException {
+        TaxService.TaxSplit split = taxService.splitSale(new BigDecimal("105000"),
+                TaxPolicy.TaxCategory.ZERO_RATE);
+        assertEquals(new BigDecimal("0"), split.vatAmount());
+        assertEquals(new BigDecimal("105000"), split.netAmount());
+
+        Voucher draft = taxService.createTaxedSaleVoucher("2026-11-05", "外銷銷貨", "Amy",
+                new BigDecimal("105000"), "1122", "4101", TaxPolicy.TaxCategory.ZERO_RATE);
+        assertEquals(2, draft.entries().size(), "零稅率銷貨僅 2 筆分錄：應收／收入");
+        assertTrue(draft.isBalanced());
+        assertTrue(draft.entries().stream().noneMatch(e -> "2126".equals(e.accountCode())),
+                "零稅率不得產生銷項稅額分錄");
+        voucherService.post(draft.id(), "Bob");
+        long pid = periodId(2026, 11);
+        assertEquals(new BigDecimal("0.00"), taxService.computeOutputVat(pid),
+                "零稅率銷貨不計入銷項稅額");
+    }
+
+    @Test
+    @DisplayName("TAX-12: 免稅進貨——稅額 0、成本即含稅總額，不產生進項稅額分錄")
+    void testTax12_ExemptPurchase() {
+        TaxService.TaxSplit split = taxService.splitPurchase(new BigDecimal("105000"),
+                TaxPolicy.TaxCategory.EXEMPT);
+        assertEquals(new BigDecimal("0"), split.vatAmount());
+        assertEquals(new BigDecimal("105000"), split.netAmount());
+
+        Voucher draft = taxService.createTaxedPurchaseVoucher("2026-11-06", "免稅進貨", "Amy",
+                new BigDecimal("105000"), "1201", "2122", TaxPolicy.TaxCategory.EXEMPT);
+        assertEquals(2, draft.entries().size(), "免稅進貨僅 2 筆分錄：成本／應付");
+        assertTrue(draft.isBalanced());
+        assertTrue(draft.entries().stream().noneMatch(e -> "1142".equals(e.accountCode())),
+                "免稅不得產生進項稅額分錄");
+        assertEquals(10_500_000L, draft.totalDebitMinor(), "成本借方為含稅總額 105,000.00");
+    }
+
+    @Test
+    @DisplayName("TAX-13: 不可扣抵進貨（營業稅法第 19 條）——進項稅額併入成本，不入 1142")
+    void testTax13_NonDeductiblePurchaseGoesToCost() throws SQLException {
+        Voucher draft = taxService.createTaxedPurchaseVoucher("2026-11-06", "交際應酬餐費", "Amy",
+                new BigDecimal("105000"), "5205", "2122", TaxPolicy.TaxCategory.NON_DEDUCTIBLE);
+        assertEquals(2, draft.entries().size(), "不可扣抵進貨僅 2 筆分錄：成本／應付");
+        assertTrue(draft.isBalanced());
+        assertTrue(draft.entries().stream().noneMatch(e -> "1142".equals(e.accountCode())),
+                "不可扣抵進項稅額不得入 1142");
+        assertEquals(10_500_000L, draft.totalDebitMinor(), "成本借方為含稅總額 105,000.00（已含稅額）");
+        assertTrue(draft.summary().contains("不可扣抵"), "摘要應標記稅別以利稽核");
+        voucherService.post(draft.id(), "Bob");
+        long pid = periodId(2026, 11);
+        assertEquals(new BigDecimal("0.00"), taxService.computeInputVat(pid),
+                "不可扣抵進貨不計入進項稅額");
+    }
+
+    @Test
+    @DisplayName("TAX-14: 銷貨不得使用不可扣抵稅別")
+    void testTax14_NonDeductibleSaleRejected() {
+        assertThrows(BusinessException.class, () ->
+                taxService.splitSale(new BigDecimal("105000"), TaxPolicy.TaxCategory.NON_DEDUCTIBLE));
+        assertThrows(BusinessException.class, () ->
+                taxService.createTaxedSaleVoucher("2026-11-05", "銷貨", "Amy",
+                        new BigDecimal("105000"), "1122", "4101", TaxPolicy.TaxCategory.NON_DEDUCTIBLE));
+    }
+
+    @Test
+    @DisplayName("TAX-15: 含稅銷貨傳票以元進位入帳——含稅 1,000：應收 100,000 分、收入 95,200 分、銷項稅 4,800 分")
+    void testTax15_TaxedSaleVoucherBooksYuanRoundedAmounts() {
+        Voucher draft = taxService.createTaxedSaleVoucher("2026-11-05", "含稅銷貨", "Amy",
+                new BigDecimal("1000"));
+        assertTrue(draft.isBalanced());
+        assertEquals(100_000L, draft.totalDebitMinor(), "應收借方為含稅總額 1,000.00");
+        long revCredit = draft.entries().stream()
+                .filter(e -> "4101".equals(e.accountCode())).mapToLong(VoucherEntry::creditMinor).sum();
+        long vatCredit = draft.entries().stream()
+                .filter(e -> "2126".equals(e.accountCode())).mapToLong(VoucherEntry::creditMinor).sum();
+        assertEquals(95_200L, revCredit, "收入貸方為未稅淨額 952.00（元進位）");
+        assertEquals(4_800L, vatCredit, "銷項稅額貸方為 48.00（元進位）");
+    }
+
     // ================= v4 會計科目 =================
 
     @Test
     @DisplayName("CHART-01: 原有 28 筆科目全數保留（代碼、名稱皆未變動）")
     void testChart01_Legacy28AccountsPreserved() throws SQLException {
         List<Account> all = accountDao.findAll();
-        assertEquals(59, all.size(), "28 筆原有＋31 筆新增（7 筆統制＋24 筆末級）＝59 筆科目");
+        assertEquals(61, all.size(), "28 筆原有＋31 筆 v4 新增＋2 筆 v6 營業外（7201／7202）＝61 筆科目");
         for (String code : LEGACY_28_CODES) {
             assertTrue(accountDao.findByCode(code).isPresent(), "原有科目不得消失: " + code);
         }
@@ -354,5 +445,20 @@ public class TaxChartTest {
         ));
         voucherService.post(draft.id(), "Bob");
         assertEquals("POSTED", voucherDao.findById(draft.id()).orElseThrow().status());
+    }
+
+    @Test
+    @DisplayName("CHART-07: v6 營業外損益科目 7201／7202 存在、為末級且借貸方向正確")
+    void testChart07_NonOperatingAccountsExist() throws SQLException {
+        Account gain = accountDao.findByCode("7201").orElseThrow();
+        assertEquals("處分不動產、廠房及設備利益", gain.name());
+        assertEquals("REVENUE", gain.type());
+        assertEquals("CREDIT", gain.normalSide());
+        assertTrue(gain.isLeaf());
+        Account loss = accountDao.findByCode("7202").orElseThrow();
+        assertEquals("處分不動產、廠房及設備損失", loss.name());
+        assertEquals("EXPENSE", loss.type());
+        assertEquals("DEBIT", loss.normalSide());
+        assertTrue(loss.isLeaf());
     }
 }

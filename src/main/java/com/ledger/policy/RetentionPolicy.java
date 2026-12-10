@@ -8,9 +8,17 @@ import java.util.Map;
  *
  * <p>法源值（與舊版 {@code RetentionPolicyService} 內硬編碼／種子資料完全一致，
  * 不得任意更動）：會計憑證保存 5 年，會計帳簿、財務報表與審計日誌保存 10 年；
- * 保存年限自「年度決算程序辦理終了之日」起算，本系統以會計年度終了日
- * （該年 12 月 31 日）為起算日；屆滿日為起算日＋保存年數，須嚴格晚於屆滿日
- * 才合格（例如 2025 年度憑證：2030-12-31 不合格，2031-01-01 合格）。</p>
+ * 保存年限自「年度決算程序辦理終了之日」起算（商業會計法第 38 條原文），
+ * 即公司組織通常為股東常會承認財務報表之日；本系統以次年 6 月 30 日
+ * （股東常會召開期限）為預設決算終了日，實務上可由使用者依實際承認日
+ * 另行設定（見 {@code RetentionPolicyService#setClosingCompletionDate}）。
+ * 屆滿日為起算日＋保存年數，須嚴格晚於屆滿日才合格（例如 2025 年度憑證、
+ * 決算終了日 2026-06-30：2031-06-30 不合格，2031-07-01 合格）。</p>
+ *
+ * <p>注意：本系統會計年度為歷年制（1 月 1 日至 12 月 31 日）。商業會計法第 6 條
+ * 雖允許經核准採用非歷年制會計年度，但本系統期間模型（fiscal_periods 以
+ * 歷年月份為單位、年結以歷年為單位）未支援非歷年制；此為已知限制，見 README
+ * 與作業手冊，非歷年制帳套請勿以本系統記帳。</p>
  *
  * <p>本類別只做純計算，不碰資料庫、不依賴任何服務；資料庫判定（未了結檢查、
  * 銷毀核准流程）仍由 {@code RetentionPolicyService} 負責，並委派本類別計算
@@ -61,18 +69,46 @@ public final class RetentionPolicy {
         return years;
     }
 
-    /** 會計年度終了日：該年 12 月 31 日（保存年限起算日，商業會計法第 38 條）。 */
+    /** 會計年度終了日：該年 12 月 31 日（會計年度終了，非保存年限起算日）。 */
     public static LocalDate fiscalYearEnd(int fiscalYear) {
         return LocalDate.of(fiscalYear, 12, 31);
     }
 
-    /** 屆滿日（fiscalYearEnd + 保存年數）；asOf 須嚴格晚於此日才合格。 */
+    /**
+     * 預設決算程序終了日：次年 6 月 30 日（商業會計法第 38 條「年度決算程序
+     * 辦理終了之日」；公司組織股東常會承認財務報表之期限為次年 6 月 30 日前）。
+     * 實際承認日較早或較晚時，應由使用者依實際日期另行設定。
+     */
+    public static LocalDate closingCompletionDateDefault(int fiscalYear) {
+        return LocalDate.of(fiscalYear + 1, 6, 30);
+    }
+
+    /** 屆滿日（決算終了日＋保存年數）；asOf 須嚴格晚於此日才合格。 */
+    public LocalDate expiryDate(String dataType, int fiscalYear, LocalDate closingCompletedDate) {
+        if (closingCompletedDate == null) {
+            throw new IllegalArgumentException("決算程序終了日不可為空");
+        }
+        return closingCompletedDate.plusYears(retentionYears(dataType));
+    }
+
+    /** 屆滿日（以預設決算終了日次年 6 月 30 日起算）；asOf 須嚴格晚於此日才合格。 */
     public LocalDate expiryDate(String dataType, int fiscalYear) {
-        return fiscalYearEnd(fiscalYear).plusYears(retentionYears(dataType));
+        return expiryDate(dataType, fiscalYear, closingCompletionDateDefault(fiscalYear));
     }
 
     /**
      * 是否屆滿保存年限（純時間判斷，不含未了結檢查）。
+     * 合格條件：{@code asOf} 嚴格晚於 {@code expiryDate(dataType, fiscalYear, closingCompletedDate)}。
+     */
+    public boolean isEligible(String dataType, int fiscalYear, LocalDate closingCompletedDate, LocalDate asOf) {
+        if (asOf == null) {
+            throw new IllegalArgumentException("asOf 不可為空");
+        }
+        return asOf.isAfter(expiryDate(dataType, fiscalYear, closingCompletedDate));
+    }
+
+    /**
+     * 是否屆滿保存年限（純時間判斷，不含未了結檢查；以預設決算終了日起算）。
      * 合格條件：{@code asOf} 嚴格晚於 {@code expiryDate(dataType, fiscalYear)}。
      */
     public boolean isEligible(String dataType, int fiscalYear, LocalDate asOf) {

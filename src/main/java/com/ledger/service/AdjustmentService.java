@@ -43,12 +43,13 @@ import java.util.List;
 * 若代號不存在，本服務拋出指明代號的 {@link BusinessException}，
 * 不以硬編碼金額或靜默零值帶過。預設代號見下方常數（已與工作流程 A 的科目表合併確認）。</li>
 * <li>金額以「分」（long minor）計價，直線法月折舊／攤銷採 HALF_UP 四捨五入，
-* 並以資產成本為上限（已提列累計數＋本月數不得超過成本）。</li>
+* 並以可折舊總額（成本 − 估計殘值，v6）為上限（已提列累計數＋本月數不得超過
+* 可折舊總額；殘值為 0 時等同舊版以成本為上限）。</li>
 * </ul>
 */
 public class AdjustmentService {
 
-/** 調整分錄摘要前綴，同時是現金流量表「加回項」與年結識別的依據。 */
+/** 調整分錄摘要前綴（人工識別與 isAdjustmentVoucher 判別之用；現金流量表加回與年結識別皆不依賴本前綴，見類別說明）。 */
 public static final String ADJUSTMENT_SUMMARY_PREFIX = "【調整】";
 
 /** 折舊費用（種子科目表已有）。 */
@@ -184,10 +185,32 @@ public Voucher createDepreciationDraft(String voucherDate, String maker,
 String assetCode, long costMinor, int usefulLifeMonths,
 String accumulatedDepreciationCode,
 String depreciationExpenseCode) {
-long monthly = monthlyStraightLineMinor(costMinor, usefulLifeMonths);
+return createDepreciationDraft(voucherDate, maker, assetCode, costMinor, 0L,
+usefulLifeMonths, accumulatedDepreciationCode, depreciationExpenseCode);
+}
+
+/**
+* 建立每月折舊調整分錄草稿（含估計殘值，v6）。
+*
+* <p>可折舊總額＝成本 − 殘值（EAS 第 8 號、所得稅法第 54 條）；月折舊額＝
+* HALF_UP（可折舊總額 ÷ 耐用月數），累計提列以可折舊總額為上限（殘值部分
+* 永不折舊，帳面價值最低為殘值）。殘值為 0 時與舊版行為完全一致。</p>
+*
+* @param salvageMinor 估計殘值（分），須 &gt;= 0 且 &lt; 成本
+*/
+public Voucher createDepreciationDraft(String voucherDate, String maker,
+String assetCode, long costMinor, long salvageMinor, int usefulLifeMonths,
+String accumulatedDepreciationCode,
+String depreciationExpenseCode) {
+if (salvageMinor < 0 || salvageMinor >= costMinor) {
+throw new BusinessException("估計殘值必須 >= 0 且小於成本: 殘值 "
++ MoneyUtil.format(salvageMinor) + " 元，成本 " + MoneyUtil.format(costMinor) + " 元");
+}
+long baseMinor = costMinor - salvageMinor;
+long monthly = monthlyStraightLineMinor(baseMinor, usefulLifeMonths);
 if (assetCode!= null &&!assetCode.isBlank()) {
 long already = accumulatedDepreciationPosted(assetCode.trim(), accumulatedDepreciationCode);
-long remaining = costMinor - already;
+long remaining = baseMinor - already;
 if (remaining <= 0) {
 throw new BusinessException("資產 " + assetCode.trim() + " 已提足折舊（累計 "
 + MoneyUtil.format(already) + " 元），不得再提列");
@@ -195,9 +218,11 @@ throw new BusinessException("資產 " + assetCode.trim() + " 已提足折舊（�
 monthly = Math.min(monthly, remaining);
 }
 String assetLabel = (assetCode == null || assetCode.isBlank())? "": "（資產編號：" + assetCode.trim() + "）";
+String salvageLabel = salvageMinor > 0
+? "（殘值 " + MoneyUtil.format(salvageMinor) + " 元）": "";
 String summary = ADJUSTMENT_SUMMARY_PREFIX + "折舊費用" + assetLabel
 + " 每月 " + MoneyUtil.format(monthly) + " 元（成本 "
-+ MoneyUtil.format(costMinor) + " 元／" + usefulLifeMonths + " 個月，直線法）";
++ MoneyUtil.format(costMinor) + " 元" + salvageLabel + "／" + usefulLifeMonths + " 個月，直線法）";
 return createTwoLineDraft(voucherDate, maker,
 depreciationExpenseCode, accumulatedDepreciationCode, monthly, summary);
 }
@@ -457,9 +482,24 @@ return voucherService.createDraft(conn, requireDate(voucherDate), summary, maker
 /**
 * 登記一筆固定資產（主檔寫入，非傳票；寫入方式與 {@code AccountDao.create} 相同）。
 * 若 {@code fixed_assets} 表尚未建立（未執行 MIGRATION-v4），先行建表。
+* 殘值預設 0（與舊版全額攤提一致）。
 */
 public void registerAsset(String assetCode, String name, String assetAccountCode,
 long costMinor, int usefulLifeMonths,
+String accumulatedDepreciationCode, String depreciationExpenseCode,
+String startDate) {
+registerAsset(assetCode, name, assetAccountCode, costMinor, 0L, usefulLifeMonths,
+accumulatedDepreciationCode, depreciationExpenseCode, startDate);
+}
+
+/**
+* 登記一筆固定資產（含估計殘值，v6）。
+*
+* @param salvageMinor 估計殘值（分），須 &gt;= 0 且 &lt; 成本（EAS 第 8 號、
+*                      所得稅法第 54 條：應折舊總額＝成本 − 殘值）
+*/
+public void registerAsset(String assetCode, String name, String assetAccountCode,
+long costMinor, long salvageMinor, int usefulLifeMonths,
 String accumulatedDepreciationCode, String depreciationExpenseCode,
 String startDate) {
 if (assetCode == null || assetCode.isBlank()) {
@@ -468,6 +508,10 @@ throw new BusinessException("資產編號不可為空");
 if (costMinor <= 0 || usefulLifeMonths <= 0) {
 throw new BusinessException("資產成本與耐用年限（月）必須大於零");
 }
+if (salvageMinor < 0 || salvageMinor >= costMinor) {
+throw new BusinessException("估計殘值必須 >= 0 且小於成本: 殘值 "
++ MoneyUtil.format(salvageMinor) + " 元，成本 " + MoneyUtil.format(costMinor) + " 元");
+}
 requireAccount(assetAccountCode, "資產科目");
 requireAccount(accumulatedDepreciationCode, "累計折舊科目");
 requireAccount(depreciationExpenseCode, "折舊費用科目");
@@ -475,17 +519,18 @@ try (Connection conn = DbManager.get()) {
 ensureFixedAssetTable(conn);
 try (PreparedStatement ps = conn.prepareStatement(
 "INSERT INTO fixed_assets (asset_code, name, asset_account_code, cost_minor, "
-+ "useful_life_months, accumulated_depreciation_account_code, "
++ "salvage_value_minor, useful_life_months, accumulated_depreciation_account_code, "
 + "depreciation_expense_account_code, start_date, status) "
-+ "VALUES (?,?,?,?,?,?,?,?, 'ACTIVE')")) {
++ "VALUES (?,?,?,?,?,?,?,?,?, 'ACTIVE')")) {
 ps.setString(1, assetCode.trim());
 ps.setString(2, name == null? assetCode.trim(): name.trim());
 ps.setString(3, assetAccountCode.trim());
 ps.setLong(4, costMinor);
-ps.setInt(5, usefulLifeMonths);
-ps.setString(6, accumulatedDepreciationCode.trim());
-ps.setString(7, depreciationExpenseCode.trim());
-ps.setString(8, requireDate(startDate));
+ps.setLong(5, salvageMinor);
+ps.setInt(6, usefulLifeMonths);
+ps.setString(7, accumulatedDepreciationCode.trim());
+ps.setString(8, depreciationExpenseCode.trim());
+ps.setString(9, requireDate(startDate));
 ps.executeUpdate();
 }
 } catch (SQLException e) {
@@ -501,7 +546,7 @@ throw new BusinessException("資產編號不可為空");
 try (Connection conn = DbManager.get()) {
 ensureFixedAssetTable(conn);
 try (PreparedStatement ps = conn.prepareStatement(
-"SELECT cost_minor, useful_life_months, accumulated_depreciation_account_code, "
+"SELECT cost_minor, salvage_value_minor, useful_life_months, accumulated_depreciation_account_code, "
 + "depreciation_expense_account_code FROM fixed_assets "
 + "WHERE asset_code =? AND status = 'ACTIVE'")) {
 ps.setString(1, assetCode.trim());
@@ -510,7 +555,8 @@ if (!rs.next()) {
 throw new BusinessException("固定資產登記簿無此資產編號（或已停用）: " + assetCode.trim());
 }
 return createDepreciationDraft(voucherDate, maker, assetCode.trim(),
-rs.getLong("cost_minor"), rs.getInt("useful_life_months"),
+rs.getLong("cost_minor"), rs.getLong("salvage_value_minor"),
+rs.getInt("useful_life_months"),
 rs.getString("accumulated_depreciation_account_code"),
 rs.getString("depreciation_expense_account_code"));
 }
@@ -520,13 +566,13 @@ throw new BusinessException("查詢固定資產登記簿失敗: " + e.getMessage
 }
 }
 
-/** 建表（若不存在）：與 MIGRATION-v5-fixed-assets.sql／schema.sql 相同定義，冪等。
+/** 建表（若不存在）：與 MIGRATION-v6-optimization.sql／schema.sql 相同定義，冪等。
 * 既有表不因 CREATE TABLE IF NOT EXISTS 而改變，故再以 safeAddColumn
-* 逐一補上 v5 新增欄位（disposal_date／disposal_proceeds_minor／
-* retired_date／disposal_voucher_id）。注意：status CHECK 擴充為
-* ('ACTIVE','DISPOSED','RETIRED') 無法以 ADD COLUMN 完成，舊表須經
-* DbManager.migrateToV5 重建；本方法不重建表（新建庫由 schema.sql 直接
-* 建立正確定義；舊庫升級走 migrateSchema 的 v5 分支）。 */
+* 逐一補上 v5／v6 新增欄位（disposal_date／disposal_proceeds_minor／
+* retired_date／disposal_voucher_id／salvage_value_minor）。注意：status CHECK 擴充與
+* 殘值 CHECK 無法以 ADD COLUMN 完成，舊表須經 DbManager.migrateToV5／migrateToV6
+* 重建；本方法不重建表（新建庫由 schema.sql 直接建立正確定義；舊庫升級走
+* migrateSchema 的 v5／v6 分支）。 */
 public static void ensureFixedAssetTable(Connection conn) throws SQLException {
 try (PreparedStatement ps = conn.prepareStatement(
 "CREATE TABLE IF NOT EXISTS fixed_assets ("
@@ -536,6 +582,8 @@ try (PreparedStatement ps = conn.prepareStatement(
 + "asset_account_code TEXT NOT NULL, "
 + "cost_minor INTEGER NOT NULL CHECK (cost_minor > 0), "
 + "useful_life_months INTEGER NOT NULL CHECK (useful_life_months > 0), "
++ "salvage_value_minor INTEGER NOT NULL DEFAULT 0 "
++ "CHECK (salvage_value_minor >= 0 AND salvage_value_minor < cost_minor), "
 + "accumulated_depreciation_account_code TEXT NOT NULL, "
 + "depreciation_expense_account_code TEXT NOT NULL, "
 + "start_date TEXT NOT NULL, "
@@ -551,6 +599,7 @@ safeAddColumn(conn, "fixed_assets", "disposal_date", "TEXT");
 safeAddColumn(conn, "fixed_assets", "disposal_proceeds_minor", "INTEGER");
 safeAddColumn(conn, "fixed_assets", "retired_date", "TEXT");
 safeAddColumn(conn, "fixed_assets", "disposal_voucher_id", "INTEGER REFERENCES vouchers(id)");
+safeAddColumn(conn, "fixed_assets", "salvage_value_minor", "INTEGER NOT NULL DEFAULT 0");
 }
 
 /** 與 YearEndSchema.safeAddColumn 相同模式：欄位不存在時才 ALTER TABLE 補欄。 */

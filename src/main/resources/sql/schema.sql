@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_parent ON accounts(parent_id);
 
--- ========== 1b. 最小固定資產登記簿（v4；v5 新增處分／報廢欄位與 RETIRED 狀態） ==========
+-- ========== 1b. 最小固定資產登記簿（v4；v5 新增處分／報廢欄位與 RETIRED 狀態；
+--   v6 新增 salvage_value_minor 估計殘值欄位，預設 0，須小於成本） ==========
 CREATE TABLE IF NOT EXISTS fixed_assets (
     id                                  INTEGER PRIMARY KEY AUTOINCREMENT,
     asset_code                          TEXT    NOT NULL UNIQUE,
@@ -33,6 +34,10 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
     asset_account_code                  TEXT    NOT NULL,
     cost_minor                          INTEGER NOT NULL CHECK (cost_minor > 0),
     useful_life_months                  INTEGER NOT NULL CHECK (useful_life_months > 0),
+    -- v6：估計殘值（分）。可折舊總額＝成本 − 殘值；殘值須 >= 0 且 < 成本
+    -- （EAS 第 8 號、所得稅法第 54 條）。預設 0 時與舊版全額攤提完全一致。
+    salvage_value_minor                INTEGER NOT NULL DEFAULT 0
+                                        CHECK (salvage_value_minor >= 0 AND salvage_value_minor < cost_minor),
     accumulated_depreciation_account_code TEXT  NOT NULL,
     depreciation_expense_account_code   TEXT    NOT NULL,
     start_date                          TEXT    NOT NULL,
@@ -192,6 +197,37 @@ BEGIN
     SELECT RAISE(ABORT, '該會計期間已結帳鎖定，不得新增憑證');
 END;
 
+-- (8b) v6：已結帳期間禁止將草稿傳票改掛進去（UPDATE OF period_id）。
+-- 已過帳傳票另受 trg_voucher_no_update 全面保護；本觸發器針對草稿。
+CREATE TRIGGER IF NOT EXISTS trg_period_locked_update
+BEFORE UPDATE OF period_id ON vouchers
+WHEN (SELECT status FROM fiscal_periods WHERE id = NEW.period_id) = 'CLOSED'
+BEGIN
+    SELECT RAISE(ABORT, '該會計期間已結帳鎖定，不得將傳票改掛進去');
+END;
+
+-- (8c) v6：傳票日期的年月必須與所屬期間的 (year, month) 一致，
+-- 防止「1 月傳票掛在 2 月期間」的跨期錯帳。INSERT 與 UPDATE 各一觸發器。
+CREATE TRIGGER IF NOT EXISTS trg_voucher_date_period_insert
+BEFORE INSERT ON vouchers
+WHEN (SELECT year FROM fiscal_periods WHERE id = NEW.period_id)
+       <> CAST(strftime('%Y', NEW.voucher_date) AS INTEGER)
+  OR (SELECT month FROM fiscal_periods WHERE id = NEW.period_id)
+       <> CAST(strftime('%m', NEW.voucher_date) AS INTEGER)
+BEGIN
+    SELECT RAISE(ABORT, '傳票日期與所屬會計期間不符');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_voucher_date_period_update
+BEFORE UPDATE OF voucher_date, period_id ON vouchers
+WHEN (SELECT year FROM fiscal_periods WHERE id = NEW.period_id)
+       <> CAST(strftime('%Y', NEW.voucher_date) AS INTEGER)
+  OR (SELECT month FROM fiscal_periods WHERE id = NEW.period_id)
+       <> CAST(strftime('%m', NEW.voucher_date) AS INTEGER)
+BEGIN
+    SELECT RAISE(ABORT, '傳票日期與所屬會計期間不符');
+END;
+
 -- (9) 審計日誌本身不可被竄改
 CREATE TRIGGER IF NOT EXISTS trg_audit_immutable_update
 BEFORE UPDATE ON audit_log
@@ -271,7 +307,13 @@ INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled,
 ('6101', '製造成本—直接材料', 'EXPENSE', 'DEBIT', 1, 1, NULL),
 ('6102', '製造成本—直接人工', 'EXPENSE', 'DEBIT', 1, 1, NULL),
 ('6103', '製造費用', 'EXPENSE', 'DEBIT', 1, 1, NULL),
-('6201', '勞務成本', 'EXPENSE', 'DEBIT', 1, 1, NULL);
+('6201', '勞務成本', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+-- ========== v6（營業外收益及費損）新增科目：處分不動產、廠房及設備損益 ==========
+-- 代號依經濟部「商業會計項目表」（104 年 12 月，商業會計法第 27 條）：
+-- 720 處分不動產、廠房及設備損益 → 7201 利益（REVENUE）、7202 損失（EXPENSE）。
+-- 損益表已將 7xxx 歸類為營業外收支（ReportDao.isNonOperatingCode）。
+('7201', '處分不動產、廠房及設備利益', 'REVENUE', 'CREDIT', 1, 1, NULL),
+('7202', '處分不動產、廠房及設備損失', 'EXPENSE', 'DEBIT', 1, 1, NULL);
 
 -- ========== v4 階層連結：將新增末級科目掛入統制科目 ==========
 -- 注意：原有 28 筆科目之 parent_id 刻意保持 NULL（不重新掛接），以免改變既有

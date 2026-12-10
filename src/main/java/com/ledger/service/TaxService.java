@@ -27,13 +27,19 @@ import java.util.Optional;
  * 本系統採「含稅價內含」制：對外報價／收款金額為含稅總額，入帳時必須拆分
  * 為未稅淨額與營業稅額，銷貨收入絕對不得以含稅總額入帳。</p>
  *
- * <p>拆分公式（四捨五入至分，HALF_UP，與 {@link MoneyUtil} 一致）由
+ * <p>拆分公式（四捨五入至元，HALF_UP，與 {@link MoneyUtil} 一致）由
  * {@link TaxPolicy} 承載，本服務僅委派計算：</p>
  * <pre>
- *   營業稅額 = 含稅總額 × 5 / 105（四捨五入至分）
+ *   營業稅額 = 含稅總額 × 5 / 105（四捨五入至元）
  *   未稅淨額 = 含稅總額 − 營業稅額
  * </pre>
- * <p>先算稅額再倒推淨額，保證「淨額 + 稅額 = 含稅總額」分毫不差。</p>
+ * <p>先算稅額再倒推淨額，保證「淨額 + 稅額 = 含稅總額」分毫不差（以元計）。
+ * 入帳時金額由 {@link MoneyUtil#toMinor} 轉為分（×100），帳上仍以分儲存。</p>
+ *
+ * <p>稅別（v6，{@link TaxPolicy.TaxCategory}）：應稅 5%、零稅率 0%、免稅、
+ * 不可扣抵進項稅額（營業稅法第 19 條：交際應酬、職工福利、自用乘人小汽車等，
+ * 進項稅額併入成本／費用，不得入 1142）。零稅率／免稅之銷貨、進貨皆不產生
+ * 銷項／進項稅額；不可扣抵僅適用於進貨（銷貨使用時拋錯）。</p>
  *
  * <p>使用科目（皆為 v4 新增科目，見 schema.sql / MIGRATION-v4-tax-chart.sql）：</p>
  * <ul>
@@ -51,7 +57,7 @@ public class TaxService {
 
     /** 營業稅稅率 5%（營業稅法第 10 條；值由 {@link TaxPolicy} 承載）。 */
     public static final BigDecimal VAT_RATE = TaxPolicy.VAT_RATE;
-    /** 金額小數位數：分（值由 {@link TaxPolicy} 承載）。 */
+    /** 金額小數位數：元（值由 {@link TaxPolicy} 承載；入帳時再轉為分）。 */
     private static final int SCALE = TaxPolicy.SCALE;
 
     /** 預設銷貨收入科目。 */
@@ -90,7 +96,15 @@ public class TaxService {
      * 例：含稅 105,000 → 淨額 100,000、銷項稅額 5,000。
      */
     public TaxSplit splitSale(BigDecimal grossAmount) {
-        return split(grossAmount, "銷貨含稅金額");
+        return splitSale(grossAmount, TaxPolicy.TaxCategory.TAXABLE);
+    }
+
+    /** 依稅別拆分銷貨含稅總額（零稅率／免稅：稅額 0；不可扣抵不適用於銷貨）。 */
+    public TaxSplit splitSale(BigDecimal grossAmount, TaxPolicy.TaxCategory category) {
+        if (category == TaxPolicy.TaxCategory.NON_DEDUCTIBLE) {
+            throw new BusinessException("銷貨不得使用「不可扣抵進項稅額」稅別（僅進貨適用）");
+        }
+        return split(grossAmount, category, "銷貨含稅金額");
     }
 
     /**
@@ -98,21 +112,33 @@ public class TaxService {
      * 例：含稅 105,000 → 淨額 100,000、進項稅額 5,000。
      */
     public TaxSplit splitPurchase(BigDecimal grossAmount) {
-        return split(grossAmount, "進貨含稅金額");
+        return splitPurchase(grossAmount, TaxPolicy.TaxCategory.TAXABLE);
     }
 
-    private TaxSplit split(BigDecimal grossAmount, String label) {
+    /** 依稅別拆分進貨含稅總額（不可扣抵：稅額 0，進項稅額併入成本，見分錄方法）。 */
+    public TaxSplit splitPurchase(BigDecimal grossAmount, TaxPolicy.TaxCategory category) {
+        return split(grossAmount, category, "進貨含稅金額");
+    }
+
+    private TaxSplit split(BigDecimal grossAmount, TaxPolicy.TaxCategory category, String label) {
         if (grossAmount == null) {
             throw new BusinessException(label + "不可為空");
+        }
+        if (category == null) {
+            throw new BusinessException("稅別不可為空");
         }
         BigDecimal gross = grossAmount.setScale(SCALE, RoundingMode.HALF_UP);
         if (gross.compareTo(BigDecimal.ZERO) <= 0) {
             throw new BusinessException(label + "必須大於零，實際為: " + grossAmount);
         }
-        // 拆分計算委派 TaxPolicy（稅額 = 含稅總額 × 5 / 105，HALF_UP 至分；
-        // 淨額 = 總額 − 稅額，保證加總無差）。
-        TaxPolicy.Split s = TaxPolicy.DEFAULT.split(gross);
+        // 拆分計算委派 TaxPolicy（稅額 = 含稅總額 × 5 / 105，HALF_UP 至元；
+        // 淨額 = 總額 − 稅額，保證加總無差；零稅率／免稅／不可扣抵稅額為 0）。
+        TaxPolicy.Split s = TaxPolicy.DEFAULT.split(gross, category);
         return new TaxSplit(s.grossAmount(), s.netAmount(), s.vatAmount());
+    }
+
+    private TaxSplit split(BigDecimal grossAmount, String label) {
+        return split(grossAmount, TaxPolicy.TaxCategory.TAXABLE, label);
     }
 
     /**
@@ -135,19 +161,58 @@ public class TaxService {
     public Voucher createTaxedSaleVoucher(String voucherDate, String summary, String preparer,
                                           BigDecimal grossAmount,
                                           String receivableCode, String revenueCode) {
-        TaxSplit split = splitSale(grossAmount);
+        return createTaxedSaleVoucher(voucherDate, summary, preparer, grossAmount,
+                receivableCode, revenueCode, TaxPolicy.TaxCategory.TAXABLE);
+    }
+
+    /**
+     * 依稅別建立含稅銷貨傳票（草稿，不自動過帳，維持制單／審核職責分離）。
+     * <ul>
+     *   <li>應稅：借 應收帳款（含稅總額）／貸 銷貨收入（未稅淨額）、銷項稅額（2126）5%。</li>
+     *   <li>零稅率／免稅：借 應收帳款（含稅總額）／貸 銷貨收入（含稅總額），不產生銷項稅額。</li>
+     *   <li>不可扣抵：不適用於銷貨，拋錯。</li>
+     * </ul>
+     * 稅別寫入摘要以利稽核追溯。
+     */
+    public Voucher createTaxedSaleVoucher(String voucherDate, String summary, String preparer,
+                                          BigDecimal grossAmount,
+                                          String receivableCode, String revenueCode,
+                                          TaxPolicy.TaxCategory category) {
+        TaxSplit split = splitSale(grossAmount, category);
         Account receivable = requireAccount(receivableCode);
         Account revenue = requireAccount(revenueCode);
-        Account outputVat = requireAccount(OUTPUT_VAT_CODE);
+        String taggedSummary = tagSummary(summary, category);
+        if (category == TaxPolicy.TaxCategory.TAXABLE) {
+            Account outputVat = requireAccount(OUTPUT_VAT_CODE);
+            List<VoucherEntry> entries = List.of(
+                    new VoucherEntry(1, receivable.id(), "應收帳款（含稅）",
+                            split.grossAmount(), BigDecimal.ZERO),
+                    new VoucherEntry(2, revenue.id(), "銷貨收入（未稅淨額）",
+                            BigDecimal.ZERO, split.netAmount()),
+                    new VoucherEntry(3, outputVat.id(), "銷項稅額 5%",
+                            BigDecimal.ZERO, split.vatAmount())
+            );
+            return voucherService.createDraft(voucherDate, taggedSummary, preparer, entries);
+        }
+        // 零稅率／免稅：無銷項稅額，收入即為含稅總額。
         List<VoucherEntry> entries = List.of(
                 new VoucherEntry(1, receivable.id(), "應收帳款（含稅）",
                         split.grossAmount(), BigDecimal.ZERO),
-                new VoucherEntry(2, revenue.id(), "銷貨收入（未稅淨額）",
-                        BigDecimal.ZERO, split.netAmount()),
-                new VoucherEntry(3, outputVat.id(), "銷項稅額 5%",
-                        BigDecimal.ZERO, split.vatAmount())
+                new VoucherEntry(2, revenue.id(), "銷貨收入（" + category.label() + "）",
+                        BigDecimal.ZERO, split.netAmount())
         );
-        return voucherService.createDraft(voucherDate, summary, preparer, entries);
+        return voucherService.createDraft(voucherDate, taggedSummary, preparer, entries);
+    }
+
+    /** 稅別標記：應稅不加註，其餘稅別於摘要末加註「（稅別）」以利稽核追溯。 */
+    private static String tagSummary(String summary, TaxPolicy.TaxCategory category) {
+        if (summary == null) {
+            return "";
+        }
+        if (category == null || category == TaxPolicy.TaxCategory.TAXABLE) {
+            return summary;
+        }
+        return summary + "（" + category.label() + "）";
     }
 
     /**
@@ -167,19 +232,51 @@ public class TaxService {
     public Voucher createTaxedPurchaseVoucher(String voucherDate, String summary, String preparer,
                                               BigDecimal grossAmount,
                                               String costAccountCode, String payableCode) {
-        TaxSplit split = splitPurchase(grossAmount);
+        return createTaxedPurchaseVoucher(voucherDate, summary, preparer, grossAmount,
+                costAccountCode, payableCode, TaxPolicy.TaxCategory.TAXABLE);
+    }
+
+    /**
+     * 依稅別建立含稅進貨傳票（草稿，不自動過帳）。
+     * <ul>
+     *   <li>應稅：借 進貨成本（未稅淨額）、進項稅額（1142）5%／貸 應付帳款（含稅總額）。</li>
+     *   <li>零稅率／免稅：借 進貨成本（含稅總額）／貸 應付帳款（含稅總額），不產生進項稅額。</li>
+     *   <li>不可扣抵（營業稅法第 19 條）：借 進貨成本（含稅總額，進項稅額併入成本，
+     *       不入 1142）／貸 應付帳款（含稅總額）。</li>
+     * </ul>
+     * 稅別寫入摘要以利稽核追溯。
+     */
+    public Voucher createTaxedPurchaseVoucher(String voucherDate, String summary, String preparer,
+                                              BigDecimal grossAmount,
+                                              String costAccountCode, String payableCode,
+                                              TaxPolicy.TaxCategory category) {
+        TaxSplit split = splitPurchase(grossAmount, category);
         Account cost = requireAccount(costAccountCode);
-        Account inputVat = requireAccount(INPUT_VAT_CODE);
         Account payable = requireAccount(payableCode);
+        String taggedSummary = tagSummary(summary, category);
+        if (category == TaxPolicy.TaxCategory.TAXABLE) {
+            Account inputVat = requireAccount(INPUT_VAT_CODE);
+            List<VoucherEntry> entries = List.of(
+                    new VoucherEntry(1, cost.id(), "進貨成本（未稅淨額）",
+                            split.netAmount(), BigDecimal.ZERO),
+                    new VoucherEntry(2, inputVat.id(), "進項稅額 5%",
+                            split.vatAmount(), BigDecimal.ZERO),
+                    new VoucherEntry(3, payable.id(), "應付帳款（含稅）",
+                            BigDecimal.ZERO, split.grossAmount())
+            );
+            return voucherService.createDraft(voucherDate, taggedSummary, preparer, entries);
+        }
+        // 零稅率／免稅／不可扣抵：無進項稅額可扣抵，成本即為含稅總額。
+        String costMemo = category == TaxPolicy.TaxCategory.NON_DEDUCTIBLE
+                ? "進貨成本（含稅，進項稅額不可扣抵併入成本）"
+                : "進貨成本（" + category.label() + "）";
         List<VoucherEntry> entries = List.of(
-                new VoucherEntry(1, cost.id(), "進貨成本（未稅淨額）",
+                new VoucherEntry(1, cost.id(), costMemo,
                         split.netAmount(), BigDecimal.ZERO),
-                new VoucherEntry(2, inputVat.id(), "進項稅額 5%",
-                        split.vatAmount(), BigDecimal.ZERO),
-                new VoucherEntry(3, payable.id(), "應付帳款（含稅）",
+                new VoucherEntry(2, payable.id(), "應付帳款（含稅）",
                         BigDecimal.ZERO, split.grossAmount())
         );
-        return voucherService.createDraft(voucherDate, summary, preparer, entries);
+        return voucherService.createDraft(voucherDate, taggedSummary, preparer, entries);
     }
 
     /**

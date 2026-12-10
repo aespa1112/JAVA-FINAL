@@ -117,6 +117,232 @@ public class ReportService {
         return getIncomeStatement(startDate, endDate);
     }
 
+    // ------------------------------------------------------------------
+    // 比較期報表（v6；依《商業會計處理準則》，對外財務報表採兩期對照）
+    //
+    // 本期與上期各自以既有查詢取得後，依科目代號合併：本期有的列在前（維持
+    // 本期順序），僅上期有的列補在後（依代號排序）。金額皆為分；上期無該科目
+    // 時上期金額為 0。總分類帳為逐筆明細，不做比較期欄位。
+    // ------------------------------------------------------------------
+
+    /** 比較期報表列：本期金額＋上期金額（皆為分）。 */
+    public record ComparativeRow(String section, String code, String name,
+                                 long amountMinor, long priorAmountMinor) {
+    }
+
+    /** 比較期試算表列：本期借／貸／淨額＋上期借／貸／淨額（皆為分）。 */
+    public record ComparativeTrialRow(String accountCode, String accountName, String accountType,
+                                      String normalSide,
+                                      long totalDebitMinor, long totalCreditMinor, long netMinor,
+                                      long priorTotalDebitMinor, long priorTotalCreditMinor,
+                                      long priorNetMinor) {
+    }
+
+    private static List<ComparativeRow> mergeComparative(
+            List<FinancialStatementItem> current, List<FinancialStatementItem> prior) {
+        java.util.Map<String, Long> priorByCode = new java.util.LinkedHashMap<>();
+        for (FinancialStatementItem item : prior) {
+            priorByCode.put(item.code(), item.amountMinor());
+        }
+        List<ComparativeRow> rows = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (FinancialStatementItem item : current) {
+            rows.add(new ComparativeRow(item.section(), item.code(), item.name(),
+                    item.amountMinor(), priorByCode.getOrDefault(item.code(), 0L)));
+            seen.add(item.code());
+        }
+        List<FinancialStatementItem> priorOnly = new ArrayList<>();
+        for (FinancialStatementItem item : prior) {
+            if (!seen.contains(item.code())) {
+                priorOnly.add(item);
+            }
+        }
+        priorOnly.sort(java.util.Comparator.comparing(FinancialStatementItem::code));
+        for (FinancialStatementItem item : priorOnly) {
+            rows.add(new ComparativeRow(item.section(), item.code(), item.name(),
+                    0L, item.amountMinor()));
+        }
+        return rows;
+    }
+
+    /** 試算表比較期（本期與上期皆僅計已過帳分錄）。 */
+    public List<ComparativeTrialRow> getTrialBalanceComparison(
+            String startDate, String endDate, String priorStartDate, String priorEndDate) {
+        List<TrialBalanceItem> current = getTrialBalance(startDate, endDate);
+        List<TrialBalanceItem> prior = getTrialBalance(priorStartDate, priorEndDate);
+        java.util.Map<String, TrialBalanceItem> priorByCode = new java.util.LinkedHashMap<>();
+        for (TrialBalanceItem item : prior) {
+            priorByCode.put(item.accountCode(), item);
+        }
+        List<ComparativeTrialRow> rows = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (TrialBalanceItem item : current) {
+            TrialBalanceItem p = priorByCode.get(item.accountCode());
+            rows.add(new ComparativeTrialRow(item.accountCode(), item.accountName(), item.accountType(),
+                    item.normalSide(), item.totalDebitMinor(), item.totalCreditMinor(), item.netMinor(),
+                    p == null ? 0L : p.totalDebitMinor(),
+                    p == null ? 0L : p.totalCreditMinor(),
+                    p == null ? 0L : p.netMinor()));
+            seen.add(item.accountCode());
+        }
+        List<TrialBalanceItem> priorOnly = new ArrayList<>();
+        for (TrialBalanceItem item : prior) {
+            if (!seen.contains(item.accountCode())) {
+                priorOnly.add(item);
+            }
+        }
+        priorOnly.sort(java.util.Comparator.comparing(TrialBalanceItem::accountCode));
+        for (TrialBalanceItem item : priorOnly) {
+            rows.add(new ComparativeTrialRow(item.accountCode(), item.accountName(), item.accountType(),
+                    item.normalSide(), 0L, 0L, 0L,
+                    item.totalDebitMinor(), item.totalCreditMinor(), item.netMinor()));
+        }
+        return rows;
+    }
+
+    /** 資產負債表比較期（本期截止日與上期截止日）。 */
+    public List<ComparativeRow> getBalanceSheetComparison(String asOfDate, String priorAsOfDate) {
+        return mergeComparative(getBalanceSheet(asOfDate), getBalanceSheet(priorAsOfDate));
+    }
+
+    /** 損益表比較期。 */
+    public List<ComparativeRow> getIncomeStatementComparison(
+            String startDate, String endDate, String priorStartDate, String priorEndDate) {
+        return mergeComparative(getIncomeStatement(startDate, endDate),
+                getIncomeStatement(priorStartDate, priorEndDate));
+    }
+
+    /** 權益變動表比較期。 */
+    public List<ComparativeRow> getEquityChangesComparison(
+            String startDate, String endDate, String priorStartDate, String priorEndDate) {
+        return mergeComparative(getEquityChanges(startDate, endDate),
+                getEquityChanges(priorStartDate, priorEndDate));
+    }
+
+    /** 現金流量表比較期。 */
+    public List<ComparativeRow> getCashFlowComparison(
+            String startDate, String endDate, String priorStartDate, String priorEndDate) {
+        return mergeComparative(getCashFlow(startDate, endDate),
+                getCashFlow(priorStartDate, priorEndDate));
+    }
+
+    /** 試算表比較期 CSV 匯出。欄位：本期借／貸／淨額＋上期借／貸／淨額。 */
+    public void exportTrialBalanceComparisonCsv(String startDate, String endDate,
+                                                String priorStartDate, String priorEndDate,
+                                                Path targetFile) throws IOException {
+        List<ComparativeTrialRow> rows = getTrialBalanceComparison(startDate, endDate, priorStartDate, priorEndDate);
+        try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
+            writer.write('\ufeff');
+            writer.write("科目代號,科目名稱,科目類別,借貸性別,本期借方金額,本期貸方金額,本期淨餘額,上期借方金額,上期貸方金額,上期淨餘額\n");
+            for (ComparativeTrialRow row : rows) {
+                writer.write(String.format("%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
+                        escapeCsv(row.accountCode()),
+                        escapeCsv(row.accountName()),
+                        escapeCsv(row.accountType()),
+                        escapeCsv(row.normalSide()),
+                        formatMoneyCsv(row.totalDebitMinor()),
+                        formatMoneyCsv(row.totalCreditMinor()),
+                        formatMoneyCsv(row.netMinor()),
+                        formatMoneyCsv(row.priorTotalDebitMinor()),
+                        formatMoneyCsv(row.priorTotalCreditMinor()),
+                        formatMoneyCsv(row.priorNetMinor())));
+            }
+        }
+    }
+
+    /** 試算表比較期 Excel 匯出。欄位與 CSV 版完全相同。 */
+    public void exportTrialBalanceComparisonXlsx(String startDate, String endDate,
+                                                 String priorStartDate, String priorEndDate,
+                                                 Path targetFile) throws IOException {
+        List<ComparativeTrialRow> rows = getTrialBalanceComparison(startDate, endDate, priorStartDate, priorEndDate);
+        List<Object[]> xlsxRows = new ArrayList<>();
+        for (ComparativeTrialRow row : rows) {
+            xlsxRows.add(new Object[]{
+                    row.accountCode(), row.accountName(), row.accountType(), row.normalSide(),
+                    row.totalDebitMinor(), row.totalCreditMinor(), row.netMinor(),
+                    row.priorTotalDebitMinor(), row.priorTotalCreditMinor(), row.priorNetMinor()});
+        }
+        writeXlsx(targetFile, "試算表",
+                new String[]{"科目代號", "科目名稱", "科目類別", "借貸性別",
+                        "本期借方金額", "本期貸方金額", "本期淨餘額",
+                        "上期借方金額", "上期貸方金額", "上期淨餘額"},
+                xlsxRows);
+    }
+
+    private void exportComparativeCsv(List<ComparativeRow> rows, Path targetFile) throws IOException {
+        try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
+            writer.write('\ufeff');
+            writer.write("報表分類,科目代號,科目名稱,本期金額,上期金額\n");
+            for (ComparativeRow row : rows) {
+                writer.write(String.format("%s,%s,%s,%s,%s\n",
+                        escapeCsv(row.section()),
+                        escapeCsv(row.code()),
+                        escapeCsv(row.name()),
+                        formatMoneyCsv(row.amountMinor()),
+                        formatMoneyCsv(row.priorAmountMinor())));
+            }
+        }
+    }
+
+    private void exportComparativeXlsx(List<ComparativeRow> rows, String sheetName, Path targetFile) throws IOException {
+        List<Object[]> xlsxRows = new ArrayList<>();
+        for (ComparativeRow row : rows) {
+            xlsxRows.add(new Object[]{row.section(), row.code(), row.name(),
+                    row.amountMinor(), row.priorAmountMinor()});
+        }
+        writeXlsx(targetFile, sheetName,
+                new String[]{"報表分類", "科目代號", "科目名稱", "本期金額", "上期金額"},
+                xlsxRows);
+    }
+
+    /** 資產負債表比較期 CSV／Excel 匯出。 */
+    public void exportBalanceSheetComparisonCsv(String asOfDate, String priorAsOfDate, Path targetFile) throws IOException {
+        exportComparativeCsv(getBalanceSheetComparison(asOfDate, priorAsOfDate), targetFile);
+    }
+
+    public void exportBalanceSheetComparisonXlsx(String asOfDate, String priorAsOfDate, Path targetFile) throws IOException {
+        exportComparativeXlsx(getBalanceSheetComparison(asOfDate, priorAsOfDate), "資產負債表", targetFile);
+    }
+
+    /** 損益表比較期 CSV／Excel 匯出。 */
+    public void exportIncomeStatementComparisonCsv(String startDate, String endDate,
+                                                   String priorStartDate, String priorEndDate,
+                                                   Path targetFile) throws IOException {
+        exportComparativeCsv(getIncomeStatementComparison(startDate, endDate, priorStartDate, priorEndDate), targetFile);
+    }
+
+    public void exportIncomeStatementComparisonXlsx(String startDate, String endDate,
+                                                    String priorStartDate, String priorEndDate,
+                                                    Path targetFile) throws IOException {
+        exportComparativeXlsx(getIncomeStatementComparison(startDate, endDate, priorStartDate, priorEndDate), "損益表", targetFile);
+    }
+
+    /** 權益變動表比較期 CSV／Excel 匯出。 */
+    public void exportEquityChangesComparisonCsv(String startDate, String endDate,
+                                                 String priorStartDate, String priorEndDate,
+                                                 Path targetFile) throws IOException {
+        exportComparativeCsv(getEquityChangesComparison(startDate, endDate, priorStartDate, priorEndDate), targetFile);
+    }
+
+    public void exportEquityChangesComparisonXlsx(String startDate, String endDate,
+                                                  String priorStartDate, String priorEndDate,
+                                                  Path targetFile) throws IOException {
+        exportComparativeXlsx(getEquityChangesComparison(startDate, endDate, priorStartDate, priorEndDate), "權益變動表", targetFile);
+    }
+
+    /** 現金流量表比較期 CSV／Excel 匯出。 */
+    public void exportCashFlowComparisonCsv(String startDate, String endDate,
+                                            String priorStartDate, String priorEndDate,
+                                            Path targetFile) throws IOException {
+        exportComparativeCsv(getCashFlowComparison(startDate, endDate, priorStartDate, priorEndDate), targetFile);
+    }
+
+    public void exportCashFlowComparisonXlsx(String startDate, String endDate,
+                                             String priorStartDate, String priorEndDate,
+                                             Path targetFile) throws IOException {
+        exportComparativeXlsx(getCashFlowComparison(startDate, endDate, priorStartDate, priorEndDate), "現金流量表", targetFile);
+    }
+
     private String escapeCsv(Object val) {
         if (val == null) return "\"\"";
         String s = String.valueOf(val);
