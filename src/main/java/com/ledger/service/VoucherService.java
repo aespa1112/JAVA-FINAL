@@ -353,9 +353,15 @@ public class VoucherService {
             }
 
             String summary = "【沖銷】" + reason.trim();
+            // 沖銷傳票預設沿用原憑證日期（同一會計期間），而非今天日期：
+            // 更正分錄必須與原分錄落在同一期間，試算表／報表才能正確對沖歸零。
+            // 以前預設用今天日期時，若原憑證是上個月、今天已跨月，沖銷會落在
+            // 下一個月，導致原月份試算表看不到沖銷、餘額歸不了零（T07/T26 失敗原因）。
+            // 若原期間已結帳，createDraftInternal 會以「已結帳鎖定」拒絕，
+            // 此時須由呼叫端明確傳入 targetDate（未結帳期間）再沖銷。
             String draftDate = (targetDate != null && !targetDate.isBlank())
                     ? targetDate.trim()
-                    : LocalDate.now().toString();
+                    : origin.voucherDate();
 
             // 沖銷傳票之制單人保留原傳票制單人（MAKER），以符合會計內控職責分離原則；
             // 審核時必須由另一位會計師審核，杜絕一人沖銷加過帳的風險
