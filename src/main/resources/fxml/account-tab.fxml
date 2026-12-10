@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.account.AccountTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Button text="+ 新增會計科目" onAction="#onNewAccount" styleClass="button"/>
+        <Button text="重新整理" onAction="#loadAccounts" styleClass="button-secondary"/>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Label text="標準會計科目五大類：資產(1)、負債(2)、權益(3)、收入(4)、費用(5)" style="-fx-text-fill: #64748b;"/>
+    </HBox>
+    <TableView fx:id="accountTable" VBox.vgrow="ALWAYS">
+        <columns>
+            <TableColumn fx:id="colAccCode" text="科目代碼" prefWidth="120"/>
+            <TableColumn fx:id="colAccName" text="會計科目名稱" prefWidth="280"/>
+            <TableColumn fx:id="colAccType" text="科目分類" prefWidth="150"/>
+            <TableColumn fx:id="colAccSide" text="正常借貸方" prefWidth="160"/>
+            <TableColumn fx:id="colAccStatus" text="使用狀態" prefWidth="100"/>
+        </columns>
+    </TableView>
+</VBox>

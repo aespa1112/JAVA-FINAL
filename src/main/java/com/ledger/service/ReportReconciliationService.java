@@ -53,7 +53,15 @@ public class ReportReconciliationService {
         }
     }
 
-    private final ReportService reportService = new ReportService();
+    private final ReportService reportService;
+
+    public ReportReconciliationService() {
+        this(new ReportService());
+    }
+
+    public ReportReconciliationService(ReportService reportService) {
+        this.reportService = reportService;
+    }
 
     public List<CheckResult> reconcile(String startDate, String endDate) {
         List<CheckResult> results = new ArrayList<>();

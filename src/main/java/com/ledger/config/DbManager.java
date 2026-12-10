@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 4;
+    public static final int CURRENT_SCHEMA_VERSION = 5;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -228,6 +228,9 @@ public final class DbManager {
                 }
                 if (version < 4) {
                     migrateToV4(conn);
+                }
+                if (version < 5) {
+                    migrateToV5(conn);
                 }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
@@ -517,6 +520,81 @@ public final class DbManager {
         // （本方法由 migrateSchema 在交易內呼叫；applyAdjustmentEasMigration
         // 偵測到 autoCommit=false 時不自行提交，交由外層統一提交。）
         applyAdjustmentEasMigration(conn);
+    }
+
+    /**
+     * v4 → v5 遷移（固定資產處分／報廢；與 MIGRATION-v5-fixed-assets.sql 相同內容，冪等）。
+     * 僅加法＋結構重建：fixed_assets 新增 disposal_date／disposal_proceeds_minor／
+     * retired_date／disposal_voucher_id，並將 status CHECK 擴充為
+     * ('ACTIVE','DISPOSED','RETIRED')。SQLite 無法以 ALTER 修改 CHECK，故以
+     * 「更名 → 建新表 → 複製 → 刪舊表」重建；重建前先以 PRAGMA table_info
+     * 補欄（若表為 v4 定義但遷移中途已補欄，仍可續行），再以 sqlite_master.sql
+     * 檢查是否已含 RETIRED，未含才重建。表不存在時跳過（首次使用時由
+     * AdjustmentService.ensureFixedAssetTable 以含新欄位的建表語句建立）。
+     * 本方法不管理交易：由 migrateSchema 在升級交易內呼叫。
+     */
+    public static void migrateToV5(Connection conn) throws SQLException {
+        if (!tableExists(conn, "fixed_assets")) {
+            return;
+        }
+        if (!columnExists(conn, "fixed_assets", "disposal_date")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE fixed_assets ADD COLUMN disposal_date TEXT");
+            }
+        }
+        if (!columnExists(conn, "fixed_assets", "disposal_proceeds_minor")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE fixed_assets ADD COLUMN disposal_proceeds_minor INTEGER");
+            }
+        }
+        if (!columnExists(conn, "fixed_assets", "retired_date")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE fixed_assets ADD COLUMN retired_date TEXT");
+            }
+        }
+        if (!columnExists(conn, "fixed_assets", "disposal_voucher_id")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE fixed_assets ADD COLUMN disposal_voucher_id INTEGER REFERENCES vouchers(id)");
+            }
+        }
+        String tableSql = null;
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT sql FROM sqlite_master WHERE type='table' AND name='fixed_assets'")) {
+            if (rs.next()) {
+                tableSql = rs.getString(1);
+            }
+        }
+        if (tableSql != null && !tableSql.contains("RETIRED")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("DROP TABLE IF EXISTS fixed_assets_v4");
+                st.execute("ALTER TABLE fixed_assets RENAME TO fixed_assets_v4");
+                st.execute("CREATE TABLE fixed_assets ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "asset_code TEXT NOT NULL UNIQUE, "
+                        + "name TEXT NOT NULL, "
+                        + "asset_account_code TEXT NOT NULL, "
+                        + "cost_minor INTEGER NOT NULL CHECK (cost_minor > 0), "
+                        + "useful_life_months INTEGER NOT NULL CHECK (useful_life_months > 0), "
+                        + "accumulated_depreciation_account_code TEXT NOT NULL, "
+                        + "depreciation_expense_account_code TEXT NOT NULL, "
+                        + "start_date TEXT NOT NULL, "
+                        + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED','RETIRED')), "
+                        + "disposal_date TEXT, "
+                        + "disposal_proceeds_minor INTEGER, "
+                        + "retired_date TEXT, "
+                        + "disposal_voucher_id INTEGER REFERENCES vouchers(id))");
+                st.execute("INSERT INTO fixed_assets ("
+                        + "id, asset_code, name, asset_account_code, cost_minor, useful_life_months, "
+                        + "accumulated_depreciation_account_code, depreciation_expense_account_code, "
+                        + "start_date, status, disposal_date, disposal_proceeds_minor, retired_date, "
+                        + "disposal_voucher_id) SELECT "
+                        + "id, asset_code, name, asset_account_code, cost_minor, useful_life_months, "
+                        + "accumulated_depreciation_account_code, depreciation_expense_account_code, "
+                        + "start_date, status, disposal_date, disposal_proceeds_minor, retired_date, "
+                        + "disposal_voucher_id FROM fixed_assets_v4");
+                st.execute("DROP TABLE fixed_assets_v4");
+            }
+        }
     }
 
     private static boolean tableExists(Connection conn, String table) throws SQLException {

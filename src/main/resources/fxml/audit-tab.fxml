@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.audit.AuditTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Button text="重新整理日誌" onAction="#loadAudits" styleClass="button-secondary"/>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Label text="依法規要求：所有制單、過帳、沖銷、修改皆有完整審計軌跡，不可竄改" style="-fx-text-fill: #475569; -fx-font-weight: bold;"/>
+    </HBox>
+    <TableView fx:id="auditTable" VBox.vgrow="ALWAYS">
+        <columns>
+            <TableColumn fx:id="colAuditId" text="日誌序號" prefWidth="80"/>
+            <TableColumn fx:id="colAuditAction" text="操作動作" prefWidth="130"/>
+            <TableColumn fx:id="colAuditTarget" text="操作目標" prefWidth="110"/>
+            <TableColumn fx:id="colAuditRecordId" text="記錄編號" prefWidth="80"/>
+            <TableColumn fx:id="colAuditOperator" text="操作人員" prefWidth="110"/>
+            <TableColumn fx:id="colAuditOldData" text="原資料狀態" prefWidth="180"/>
+            <TableColumn fx:id="colAuditNewData" text="新資料狀態" prefWidth="180"/>
+            <TableColumn fx:id="colAuditTime" text="操作時間" prefWidth="180"/>
+        </columns>
+    </TableView>
+</VBox>

@@ -7,7 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-public class AccountDao {
+public class AccountDao implements AccountQueryService {
 
     public List<Account> findAll() throws SQLException {
         try (Connection conn = DbManager.get()) {

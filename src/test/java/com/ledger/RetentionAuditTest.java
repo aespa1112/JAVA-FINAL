@@ -554,10 +554,10 @@ public class RetentionAuditTest {
     }
 
     @Test
-    @DisplayName("C20: v4 遷移後 schema_version 為 4，且新欄位存在")
+    @DisplayName("C20: v5 遷移後 schema_version 為 5，且新欄位存在")
     void testC20_SchemaVersion4() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(4, DbManager.getSchemaVersion(conn));
+            assertEquals(5, DbManager.getSchemaVersion(conn));
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("PRAGMA table_info(audit_log)")) {
                 boolean hasPrev = false, hasHash = false;
@@ -574,6 +574,21 @@ public class RetentionAuditTest {
                     if ("sha256_hex".equals(rs.getString("name"))) hasSha = true;
                 }
                 assertTrue(hasSha, "voucher_attachments 應有 sha256_hex 欄位");
+            }
+            // v5：fixed_assets 處分／報廢欄位與 RETIRED 狀態
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("PRAGMA table_info(fixed_assets)")) {
+                boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
+                while (rs.next()) {
+                    switch (rs.getString("name")) {
+                        case "disposal_date" -> hasDisposalDate = true;
+                        case "disposal_proceeds_minor" -> hasProceeds = true;
+                        case "retired_date" -> hasRetiredDate = true;
+                        case "disposal_voucher_id" -> hasVoucherId = true;
+                    }
+                }
+                assertTrue(hasDisposalDate && hasProceeds && hasRetiredDate && hasVoucherId,
+                        "fixed_assets 應有 v5 處分／報廢欄位");
             }
         }
     }

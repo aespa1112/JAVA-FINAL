@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_parent ON accounts(parent_id);
 
--- ========== 1b. 最小固定資產登記簿（v4） ==========
+-- ========== 1b. 最小固定資產登記簿（v4；v5 新增處分／報廢欄位與 RETIRED 狀態） ==========
 CREATE TABLE IF NOT EXISTS fixed_assets (
     id                                  INTEGER PRIMARY KEY AUTOINCREMENT,
     asset_code                          TEXT    NOT NULL UNIQUE,
@@ -36,7 +36,12 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
     accumulated_depreciation_account_code TEXT  NOT NULL,
     depreciation_expense_account_code   TEXT    NOT NULL,
     start_date                          TEXT    NOT NULL,
-    status                              TEXT    NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED'))
+    status                              TEXT    NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED','RETIRED')),
+    -- v5：處分／報廢紀錄（僅於狀態變更時填寫；報廢時 disposal_proceeds_minor 記 0）
+    disposal_date                       TEXT,
+    disposal_proceeds_minor             INTEGER,
+    retired_date                        TEXT,
+    disposal_voucher_id                 INTEGER REFERENCES vouchers(id)
 );
 
 -- ========== 2. 會計期間 ==========

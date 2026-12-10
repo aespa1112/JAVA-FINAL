@@ -30,9 +30,19 @@ public class OpeningBalanceService {
 
     public record OpeningLine(String accountCode, long debitMinor, long creditMinor, String memo) {}
 
-    private final AuditDao auditDao = new AuditDao();
-    private final VoucherDao voucherDao = new VoucherDao();
-    private final VoucherService voucherService = new VoucherService();
+    private final AuditDao auditDao;
+    private final VoucherDao voucherDao;
+    private final VoucherCommandService voucherService;
+
+    public OpeningBalanceService() {
+        this(new AuditDao(), new VoucherDao(), new VoucherService());
+    }
+
+    public OpeningBalanceService(AuditDao auditDao, VoucherDao voucherDao, VoucherCommandService voucherService) {
+        this.auditDao = auditDao;
+        this.voucherDao = voucherDao;
+        this.voucherService = voucherService;
+    }
 
     /**
      * 建立期初餘額草稿（MAKER 專用）。回傳草稿傳票 ID；傳票狀態為 DRAFT，

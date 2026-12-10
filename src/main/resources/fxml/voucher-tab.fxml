@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.voucher.VoucherTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Button text="+ 新增傳票" onAction="#onNewVoucher" styleClass="button"/>
+        <Button text="✎ 修改草稿" onAction="#onEditVoucher" styleClass="button-secondary"/>
+        <Button text="✔ 審核過帳" onAction="#onPostVoucher" styleClass="button-success"/>
+        <Button text="↩ 紅字沖銷" onAction="#onReverseVoucher" styleClass="button-warning"/>
+        <Button text="✖ 刪除草稿" onAction="#onDeleteVoucher" styleClass="button-danger"/>
+        <Button text="📎 原始憑證" onAction="#onManageAttachments" styleClass="button-secondary"/>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Label text="狀態:"/>
+        <ComboBox fx:id="voucherStatusFilter" prefWidth="110"/>
+        <TextField fx:id="voucherKeywordFilter" promptText="搜尋摘要或編號..." onAction="#loadVouchers" prefWidth="180"/>
+        <Button text="查詢" onAction="#loadVouchers" styleClass="button-secondary"/>
+    </HBox>
+
+    <Label text="傳票主檔清單（點選查看下方分錄明細，雙擊草稿可編輯）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <TableView fx:id="voucherTable" prefHeight="260" VBox.vgrow="ALWAYS">
+        <columns>
+            <TableColumn fx:id="colVoucherNo" text="傳票號碼" prefWidth="130"/>
+            <TableColumn fx:id="colVoucherDate" text="憑證日期" prefWidth="100"/>
+            <TableColumn fx:id="colSummary" text="傳票摘要" prefWidth="260"/>
+            <TableColumn fx:id="colStatus" text="狀態" prefWidth="90"/>
+            <TableColumn fx:id="colPreparer" text="制單人" prefWidth="90"/>
+            <TableColumn fx:id="colReviewer" text="審核人" prefWidth="90"/>
+            <TableColumn fx:id="colTotalDebit" text="借方總額" prefWidth="110" styleClass="money-cell"/>
+            <TableColumn fx:id="colTotalCredit" text="貸方總額" prefWidth="110" styleClass="money-cell"/>
+            <TableColumn fx:id="colReversedId" text="沖銷關聯" prefWidth="100"/>
+        </columns>
+    </TableView>
+
+    <Label text="分錄複式記帳明細" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <TableView fx:id="entryTable" prefHeight="180">
+        <columns>
+            <TableColumn fx:id="colEntryLine" text="序號" prefWidth="60"/>
+            <TableColumn fx:id="colEntryCode" text="科目代碼" prefWidth="100"/>
+            <TableColumn fx:id="colEntryName" text="會計科目名稱" prefWidth="200"/>
+            <TableColumn fx:id="colEntryMemo" text="備註摘要" prefWidth="260"/>
+            <TableColumn fx:id="colEntryDebit" text="借方金額" prefWidth="140" styleClass="money-cell"/>
+            <TableColumn fx:id="colEntryCredit" text="貸方金額" prefWidth="140" styleClass="money-cell"/>
+        </columns>
+    </TableView>
+</VBox>
