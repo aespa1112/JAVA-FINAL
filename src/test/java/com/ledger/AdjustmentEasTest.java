@@ -145,7 +145,10 @@ assertTrue(draft.isBalanced(), "調整分錄必須借貸平衡");
 assertEquals(200_000L, draft.totalDebitMinor());
 assertEquals(200_000L, draft.totalCreditMinor());
 assertTrue(AdjustmentService.isAdjustmentVoucher(draft), "摘要須標示");
-assertTrue(draft.summary().startsWith("折舊費用"));
+assertTrue(draft.summary().startsWith(
+AdjustmentService.ADJUSTMENT_SUMMARY_PREFIX + "折舊費用"),
+"調整分錄摘要應以【調整】前綴開頭，實際摘要：" + draft.summary());
+assertFalse(AdjustmentService.isAdjustmentVoucher(null), "無傳票時不應判為調整分錄");
 
 adjustmentService.postAdjustment(draft.id(), "Bob");
 Voucher posted = voucherDao.findById(draft.id()).orElseThrow();
@@ -159,6 +162,19 @@ assertEquals(200_000L, amountOfTb(tb, "1511"), "累計折舊貸方淨額應為 2
 private static long amountOfTb(List<com.ledger.model.TrialBalanceItem> tb, String code) {
 return tb.stream().filter(i -> code.equals(i.accountCode()))
 .mapToLong(com.ledger.model.TrialBalanceItem::netMinor).findFirst().orElse(0L);
+}
+
+@Test
+@DisplayName("B01b: 一般傳票不得判為調整分錄（isAdjustmentVoucher 須能區分，空字串前綴時期此斷言恆為真）")
+void testB01b_NormalVoucherIsNotAdjustmentVoucher() throws SQLException {
+Voucher normal = post("2041-03-31", "一般銷貨傳票", List.of(
+entry("1101", "1000.00", "0"),
+entry("4101", "0", "1000.00")));
+assertFalse(AdjustmentService.isAdjustmentVoucher(normal),
+"一般傳票摘要無【調整】前綴，不得判為調整分錄");
+Voucher draft = adjustmentService.createDepreciationDraft(
+"2041-03-31", "Amy", "FA-001", 12_000_000L, 60);
+assertTrue(AdjustmentService.isAdjustmentVoucher(draft), "調整分錄應判為真");
 }
 
 @Test
