@@ -28,6 +28,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 
@@ -344,7 +346,7 @@ public class TaxChartTest {
     @DisplayName("CHART-01: 原有 28 筆科目全數保留（代碼、名稱皆未變動）")
     void testChart01_Legacy28AccountsPreserved() throws SQLException {
         List<Account> all = accountDao.findAll();
-        assertEquals(61, all.size(), "28 筆原有＋31 筆 v4 新增＋2 筆 v6 營業外（7201／7202）＝61 筆科目");
+        assertEquals(65, all.size(), "32 筆原有（含 v8 新增 1103／1104／2123／2201）＋31 筆 v4 新增＋2 筆 v6 營業外（7201／7202）＝65 筆科目");
         for (String code : LEGACY_28_CODES) {
             assertTrue(accountDao.findByCode(code).isPresent(), "原有科目不得消失: " + code);
         }
@@ -427,10 +429,42 @@ public class TaxChartTest {
         assertEquals("1513", created.code());
         assertEquals("CREDIT", created.normalSide());
 
+        // 1103 已為種子科目（零用金），改以同為一般資產、目前空閒的 1105 驗證同一規則。
         BusinessException be = assertThrows(BusinessException.class, () ->
-                accountService.createAccount("1103", "零用金", "ASSET", "CREDIT", null, "Amy"));
+                accountService.createAccount("1105", "其他現金", "ASSET", "CREDIT", null, "Amy"));
         assertTrue(be.getMessage().contains("正常借貸方應為 DEBIT") || be.getMessage().contains("不符"),
                 "一般資產科目仍須為借方正常方向，實際訊息: " + be.getMessage());
+    }
+
+    @Test
+    @DisplayName("CHART-08: v8 種子科目 1103／1104／2123／2201 存在且與 r13 定義一致")
+    void testChart08_V8SeedAccountsExist() throws SQLException {
+        // 代號／名稱／類別／正常方向皆照 r13 原值；classification 依 main 慣例
+        // （1103／1104／2123 CURRENT、2201 長期借款 NON_CURRENT）。
+        // Account 未攜帶 classification，故分類以 SQL 直接驗證。
+        assertSeedAccount("1103", "零用金", "ASSET", "DEBIT", "CURRENT");
+        assertSeedAccount("1104", "約當現金", "ASSET", "DEBIT", "CURRENT");
+        assertSeedAccount("2123", "應付設備款", "LIABILITY", "CREDIT", "CURRENT");
+        assertSeedAccount("2201", "長期借款", "LIABILITY", "CREDIT", "NON_CURRENT");
+    }
+
+    private void assertSeedAccount(String code, String name, String type, String normalSide,
+                                   String classification) throws SQLException {
+        Account acc = accountDao.findByCode(code).orElseThrow(() -> new AssertionError("缺少科目: " + code));
+        assertEquals(name, acc.name(), "科目 " + code + " 名稱須與 r13 一致");
+        assertEquals(type, acc.type(), "科目 " + code + " 類別須與 r13 一致");
+        assertEquals(normalSide, acc.normalSide(), "科目 " + code + " 正常方向須與 r13 一致");
+        assertTrue(acc.isLeaf(), "科目 " + code + " 應為末級");
+        assertTrue(acc.enabled(), "科目 " + code + " 應為啟用");
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT classification FROM accounts WHERE code = ?")) {
+            ps.setString(1, code);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next(), "科目 " + code + " 應存在");
+                assertEquals(classification, rs.getString(1), "科目 " + code + " 分類須符合 main 慣例");
+            }
+        }
     }
 
     @Test

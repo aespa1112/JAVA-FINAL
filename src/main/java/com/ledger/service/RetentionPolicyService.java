@@ -1,6 +1,7 @@
 package com.ledger.service;
 
 import com.ledger.config.DbManager;
+import com.ledger.config.SessionContext;
 import com.ledger.dao.AuditDao;
 import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.exception.BusinessException;
@@ -64,16 +65,38 @@ import java.util.regex.Pattern;
  */
 public class RetentionPolicyService {
 
+    /**
+     * 核准紀錄僅代表法定保存期限已滿且完成銷毀核准，不等同於實體檔案／資料列已實際執行銷毀。
+     */
+    public static final String STATUS_APPROVED_PENDING_EXECUTION = "APPROVED_PENDING_EXECUTION";
+
+    private static final Object CLOSING_LOCK = new Object();
+    private static final Object DESTRUCTION_LOCK = new Object();
+
     public record Policy(String dataType, int years, String description) {}
     public record DestructionRecord(long id, String dataType, String targetRef, String reason,
                                     String approvedBy, String createdAt,
-                                    Integer fiscalYear, Integer retentionYears) {
+                                    Integer fiscalYear, Integer retentionYears,
+                                    String batchId, LocalDate recordDate,
+                                    LocalDate closingCompletionDate, String status) {
         /** 相容舊版 6 欄位建構。 */
         public DestructionRecord(long id, String dataType, String targetRef, String reason,
                                  String approvedBy, String createdAt) {
-            this(id, dataType, targetRef, reason, approvedBy, createdAt, null, null);
+            this(id, dataType, targetRef, reason, approvedBy, createdAt, null, null,
+                    null, null, null, STATUS_APPROVED_PENDING_EXECUTION);
+        }
+        /** 相容舊版 8 欄位建構（fiscalYear／retentionYears）。 */
+        public DestructionRecord(long id, String dataType, String targetRef, String reason,
+                                 String approvedBy, String createdAt,
+                                 Integer fiscalYear, Integer retentionYears) {
+            this(id, dataType, targetRef, reason, approvedBy, createdAt, fiscalYear, retentionYears,
+                    null, null, null, STATUS_APPROVED_PENDING_EXECUTION);
         }
     }
+    public record ClosingCompletion(int fiscalYear, LocalDate completionDate, String recordedBy, String recordedAt) {}
+    public record ClosingCompletionCorrection(long id, int fiscalYear, LocalDate oldCompletionDate,
+                                              LocalDate newCompletionDate, String reason,
+                                              String correctedBy, String correctedAt) {}
 
     private static final Pattern LEADING_YEAR = Pattern.compile("^(\\d{4})\\b");
 
@@ -115,6 +138,17 @@ public class RetentionPolicyService {
                 "fiscal_year INTEGER, " +
                 "retention_years INTEGER)"
             );
+            // v7：年度決算終了日更正歷程（P7，port 自 r13）
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS annual_closing_completion_history (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "fiscal_year INTEGER NOT NULL, " +
+                "old_completion_date TEXT NOT NULL, " +
+                "new_completion_date TEXT NOT NULL, " +
+                "reason TEXT NOT NULL, " +
+                "corrected_by TEXT NOT NULL, " +
+                "corrected_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))"
+            );
             ensureDestructionColumns(conn);
             st.execute("INSERT OR IGNORE INTO retention_policy VALUES ('VOUCHER', 5, '會計憑證（記帳憑證／原始憑證）')");
             st.execute("INSERT OR IGNORE INTO retention_policy VALUES ('BOOK', 10, '會計帳簿')");
@@ -123,7 +157,7 @@ public class RetentionPolicyService {
         }
     }
 
-    /** 冪等補欄：舊版 destruction_log 若缺少新欄位，在此補上。 */
+    /** 冪等補欄：舊版 destruction_log 若缺少新欄位，在此補上（v7 批次／狀態欄位）。 */
     private static void ensureDestructionColumns(Connection conn) throws SQLException {
         java.util.Set<String> cols = new java.util.HashSet<>();
         try (Statement st = conn.createStatement();
@@ -139,6 +173,25 @@ public class RetentionPolicyService {
             if (!cols.contains("retention_years")) {
                 st.execute("ALTER TABLE destruction_log ADD COLUMN retention_years INTEGER");
             }
+            if (!cols.contains("batch_id")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN batch_id TEXT NOT NULL DEFAULT 'LEGACY-BATCH'");
+            }
+            if (!cols.contains("record_date")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN record_date TEXT");
+            }
+            if (!cols.contains("closing_completion_date")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN closing_completion_date TEXT");
+            }
+            if (!cols.contains("status")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN status TEXT NOT NULL DEFAULT '" + STATUS_APPROVED_PENDING_EXECUTION + "'");
+            }
+        }
+        // UNIQUE(data_type, target_ref)：重複銷毀核准防護；既有重複資料時 best-effort
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_unique_target "
+                    + "ON destruction_log (data_type, target_ref)");
+        } catch (SQLException ignored) {
+            // 既有重複資料：索引無法建立，程式層 pre-check 仍可防護
         }
     }
 
@@ -222,6 +275,236 @@ public class RetentionPolicyService {
     }
 
     /**
+     * 登記年度決算程序辦理終了日期（port 自 r13，寫入 main 的 {@code retention_closing} 表）。
+     * 僅 CHECKER 可登錄；已登錄之年度不得直接覆寫或縮短（須走
+     * {@link #correctAnnualClosingCompletion} 並留存原因）；該年度仍有未結年結事項時拒絕。
+     * 完成日不得早於該會計年度終了日（12 月 31 日當日可接受，與 r13 一致；
+     * 與 {@link #setClosingCompletionDate} 的嚴格晚於 12/31 不同）。
+     */
+    public void recordAnnualClosingCompletion(int fiscalYear, LocalDate completionDate, String operator) {
+        String norm = SessionContext.resolveOperator(operator);
+        if (OperatorRole.resolve(norm) != OperatorRole.CHECKER) {
+            throw new BusinessException("權限不足：僅會計師（CHECKER）可登錄年度決算程序完成日");
+        }
+        if (completionDate == null) {
+            throw new BusinessException("年度決算完成日不可為空");
+        }
+        if (completionDate.isBefore(LocalDate.of(fiscalYear, 12, 31))) {
+            throw new BusinessException("年度決算程序完成日不得早於該會計年度終了日（" + fiscalYear + "-12-31）");
+        }
+        synchronized (CLOSING_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+                if (hasUnsettledMattersForYear(conn, fiscalYear)) {
+                    throw new BusinessException("會計年度 " + fiscalYear + " 仍有未結會計事項或未過帳草稿，不得標記決算程序完成");
+                }
+                LocalDate existing = null;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT closing_completed_date FROM retention_closing WHERE fiscal_year = ?")) {
+                    ps.setInt(1, fiscalYear);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            existing = LocalDate.parse(rs.getString(1));
+                        }
+                    }
+                }
+                if (existing != null) {
+                    throw new BusinessException("會計年度 " + fiscalYear + " 已登錄決算完成日（" + existing
+                            + "），禁止直接覆寫或縮短保存起算日；如需更正請使用 correctAnnualClosingCompletion 並留存原因");
+                }
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO retention_closing (fiscal_year, closing_completed_date) VALUES (?, ?)")) {
+                    ps.setInt(1, fiscalYear);
+                    ps.setString(2, completionDate.toString());
+                    ps.executeUpdate();
+                }
+                auditDao.log(conn, "ANNUAL_CLOSING_COMPLETE", "retention_closing", (long) fiscalYear,
+                        norm, null, "fiscalYear=" + fiscalYear + "; completionDate=" + completionDate);
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("記錄年度決算完成日失敗: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * 更正年度決算程序完成日（port 自 r13）：僅允許延後，嚴禁縮短已登錄之保存起算日，
+     * 並記錄更正歷程與審計軌跡。歷程寫入 {@code annual_closing_completion_history}，
+     * 登記值更新於 {@code retention_closing}。
+     */
+    public ClosingCompletionCorrection correctAnnualClosingCompletion(int fiscalYear, LocalDate newCompletionDate,
+                                                                      String reason, String operator) {
+        String norm = SessionContext.resolveOperator(operator);
+        if (OperatorRole.resolve(norm) != OperatorRole.CHECKER) {
+            throw new BusinessException("權限不足：僅會計師（CHECKER）可更正年度決算程序完成日");
+        }
+        if (newCompletionDate == null) {
+            throw new BusinessException("更正後年度決算完成日不可為空");
+        }
+        if (reason == null || reason.isBlank()) {
+            throw new BusinessException("更正年度決算完成日必須填具明確原因");
+        }
+        if (newCompletionDate.isBefore(LocalDate.of(fiscalYear, 12, 31))) {
+            throw new BusinessException("更正後年度決算完成日不得早於該會計年度終了日（" + fiscalYear + "-12-31）");
+        }
+        synchronized (CLOSING_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+                LocalDate oldDate = null;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT closing_completed_date FROM retention_closing WHERE fiscal_year = ?")) {
+                    ps.setInt(1, fiscalYear);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            oldDate = LocalDate.parse(rs.getString(1));
+                        }
+                    }
+                }
+                if (oldDate == null) {
+                    throw new BusinessException("會計年度 " + fiscalYear + " 尚未登錄決算完成日，請先呼叫 recordAnnualClosingCompletion");
+                }
+                if (newCompletionDate.isBefore(oldDate)) {
+                    throw new BusinessException("禁止縮短保存起算日：更正後完成日（" + newCompletionDate
+                            + "）不得早於原登錄完成日（" + oldDate + "）");
+                }
+                if (newCompletionDate.equals(oldDate)) {
+                    throw new BusinessException("更正後完成日與原登錄完成日相同（" + oldDate + "），無需變更");
+                }
+
+                boolean originAutoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                try {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "UPDATE retention_closing SET closing_completed_date = ? WHERE fiscal_year = ?")) {
+                        ps.setString(1, newCompletionDate.toString());
+                        ps.setInt(2, fiscalYear);
+                        ps.executeUpdate();
+                    }
+                    long histId;
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "INSERT INTO annual_closing_completion_history"
+                            + "(fiscal_year, old_completion_date, new_completion_date, reason, corrected_by) VALUES (?,?,?,?,?)",
+                            Statement.RETURN_GENERATED_KEYS)) {
+                        ps.setInt(1, fiscalYear);
+                        ps.setString(2, oldDate.toString());
+                        ps.setString(3, newCompletionDate.toString());
+                        ps.setString(4, reason.trim());
+                        ps.setString(5, norm);
+                        ps.executeUpdate();
+                        try (ResultSet keys = ps.getGeneratedKeys()) {
+                            histId = keys.next() ? keys.getLong(1) : 0;
+                        }
+                    }
+                    auditDao.log(conn, "ANNUAL_CLOSING_CORRECT", "retention_closing", (long) fiscalYear,
+                            norm,
+                            "completionDate=" + oldDate,
+                            "completionDate=" + newCompletionDate + "; reason=" + reason.trim());
+                    conn.commit();
+                    return new ClosingCompletionCorrection(histId, fiscalYear, oldDate, newCompletionDate,
+                            reason.trim(), norm, LocalDate.now().toString());
+                } catch (Exception ex) {
+                    conn.rollback();
+                    throw ex;
+                } finally {
+                    conn.setAutoCommit(originAutoCommit);
+                }
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("更正年度決算完成日失敗: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /** 列出某會計年度的決算完成日更正歷程（依 id 排序）。 */
+    public List<ClosingCompletionCorrection> listClosingCorrections(int fiscalYear) {
+        List<ClosingCompletionCorrection> list = new ArrayList<>();
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT id, fiscal_year, old_completion_date, new_completion_date, reason, corrected_by, corrected_at "
+                    + "FROM annual_closing_completion_history WHERE fiscal_year = ? ORDER BY id")) {
+                ps.setInt(1, fiscalYear);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        list.add(new ClosingCompletionCorrection(
+                                rs.getLong("id"),
+                                rs.getInt("fiscal_year"),
+                                LocalDate.parse(rs.getString("old_completion_date")),
+                                LocalDate.parse(rs.getString("new_completion_date")),
+                                rs.getString("reason"),
+                                rs.getString("corrected_by"),
+                                rs.getString("corrected_at")));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("查詢決算完成日更正紀錄失敗: " + e.getMessage(), e);
+        }
+        return list;
+    }
+
+    /**
+     * 某會計年度已登錄的決算程序完成日；未登錄者回傳 null（無預設值，與 r13 一致；
+     * 與 {@link #getClosingCompletionDate(int)} 的次年 6 月 30 日預設值不同）。
+     */
+    public LocalDate getAnnualClosingCompletionDate(int fiscalYear) {
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            return getAnnualClosingCompletionDate(conn, fiscalYear);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢年度決算完成日失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static LocalDate getAnnualClosingCompletionDate(Connection conn, int fiscalYear) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT closing_completed_date FROM retention_closing WHERE fiscal_year = ?")) {
+            ps.setInt(1, fiscalYear);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return LocalDate.parse(rs.getString(1));
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 該年度年結表是否存在未完成狀態（PENDING/DRAFT/REOPEN/REVERSED/FAILED）；表不存在時視為無。 */
+    private static boolean hasUnsettledMattersForYear(Connection conn, int fiscalYear) throws SQLException {
+        boolean hasClosings = false;
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(
+                     "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='year_end_closings'")) {
+            if (rs.next() && rs.getInt(1) > 0) hasClosings = true;
+        }
+        if (hasClosings) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT 1 FROM year_end_closings WHERE fiscal_year = ? "
+                    + "AND status IN ('PENDING_DRAFT', 'DRAFT', 'REOPEN_PENDING', 'REOPEN_DRAFT', 'REVERSED', 'REOPENED', 'FAILED') "
+                    + "LIMIT 1")) {
+                ps.setInt(1, fiscalYear);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 是否存在日期 ≤ recordDate 的未過帳草稿傳票（r13 式未結檢查，用於紀錄日期版銷毀評估）。 */
+    private static boolean hasDraftVouchersOnOrBefore(Connection conn, LocalDate recordDate) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 1 FROM vouchers WHERE status = 'DRAFT' AND voucher_date <= ? LIMIT 1")) {
+            ps.setString(1, recordDate.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /**
      * 是否屆滿保存年限（純時間判斷，不含未了結檢查）。
      * 合格條件：{@code asOf} 嚴格晚於 {@code 決算程序終了日(fiscalYear) + 保存年數}。
      * 例如 2025 年度憑證（5 年，預設決算終了日 2026-06-30）：2031-06-30 不合格，
@@ -255,10 +538,32 @@ public class RetentionPolicyService {
      * 相容舊簽章：以紀錄日期的「所屬會計年度」起算（決算終了日＋年數），
      * 而非紀錄日期本身＋年數。例如 2025-01-10 的憑證在 2031-06-01 仍不合格
      * （舊演算法會誤判為合格）。
+     * 另加 r13 式草稿檢查：紀錄日期之前尚有未過帳草稿者，視為未了結、不可銷毀。
+     * 未知資料類型先驗證並拋錯（fail-closed）。
      */
     public boolean isEligibleForDestruction(String dataType, LocalDate recordDate, LocalDate asOf) {
+        return isEligibleForDestruction(dataType, recordDate, asOf, false);
+    }
+
+    public boolean isEligibleForDestruction(String dataType, LocalDate recordDate, LocalDate asOf,
+                                            boolean hasUnsettledMatters) {
         if (recordDate == null) {
             throw new BusinessException("recordDate 不可為空");
+        }
+        if (asOf == null) {
+            throw new BusinessException("asOf 不可為空");
+        }
+        if (hasUnsettledMatters) {
+            return false;
+        }
+        retentionYears(dataType); // 未知類型先驗證並拋錯
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            if (hasDraftVouchersOnOrBefore(conn, recordDate)) {
+                return false;
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("銷毀資格檢查失敗: " + e.getMessage(), e);
         }
         return isEligibleForDestruction(dataType, recordDate.getYear(), asOf);
     }
@@ -419,6 +724,7 @@ public class RetentionPolicyService {
             conn.setAutoCommit(false);
             try {
                 ensureTables(conn);
+                assertNoDuplicateApproval(conn, dataType, targetRef);
                 try (PreparedStatement ps = conn.prepareStatement(
                         "INSERT INTO destruction_log(data_type, target_ref, reason, approved_by, fiscal_year, retention_years) "
                         + "VALUES (?,?,?,?,?,?)")) {
@@ -444,6 +750,130 @@ public class RetentionPolicyService {
             }
         } catch (SQLException e) {
             throw new BusinessException("記錄銷毀核准失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 程式層重複核准 pre-check（與 UNIQUE 索引雙重防護；既有重複資料致索引缺失時仍可防護）。 */
+    private static void assertNoDuplicateApproval(Connection conn, String dataType, String targetRef) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT batch_id FROM destruction_log WHERE data_type = ? AND target_ref = ?")) {
+            ps.setString(1, dataType);
+            ps.setString(2, targetRef);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    throw new BusinessException("禁止重複銷毀核准：目標 [" + dataType + "/" + targetRef
+                            + "] 已於批次 [" + rs.getString(1) + "] 核准銷毀");
+                }
+            }
+        }
+    }
+
+    /**
+     * 核准銷毀會計檔案（批次 overload，port 自 r13）：綁定銷毀批次 batchId、
+     * 檢核法定保存期間與未結事項、防止併發重複核准。
+     * 資格判定採 main 的決算終了日模型（未登記者以次年 6 月 30 日為預設值，
+     * asOf 須嚴格晚於終了日＋年數之「翌日」起）＋ r13 式草稿檢查
+     * （紀錄日期之前尚有未過帳草稿者不可銷毀）。
+     * 本方法僅建立「核准待執行（APPROVED_PENDING_EXECUTION）」核准紀錄，
+     * 並不代表已完成實體檔案銷毀。
+     */
+    public DestructionRecord recordDestructionApproval(String batchId, String dataType, String targetRef,
+                                                       LocalDate recordDate, LocalDate asOfDate,
+                                                       String reason, String operator) {
+        String norm = SessionContext.resolveOperator(operator);
+        if (OperatorRole.resolve(norm) != OperatorRole.CHECKER) {
+            throw new BusinessException("權限不足：僅會計師（CHECKER）可核准會計檔案銷毀紀錄");
+        }
+        if (batchId == null || batchId.isBlank()) {
+            throw new BusinessException("銷毀核准必須綁定明確的銷毀批次編號（batchId）");
+        }
+        if (dataType == null || dataType.isBlank() || targetRef == null || targetRef.isBlank()) {
+            throw new BusinessException("資料類別與目標參照不可為空");
+        }
+        if (recordDate == null || asOfDate == null) {
+            throw new BusinessException("憑證／帳簿日期與核准基準日不可為空");
+        }
+        if (reason == null || reason.isBlank()) {
+            throw new BusinessException("銷毀必須填寫原因");
+        }
+
+        String normBatch = batchId.trim();
+        String normType = dataType.trim().toUpperCase();
+        String normTarget = targetRef.trim();
+
+        synchronized (DESTRUCTION_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+
+                // 驗證 dataType 是否合法，避免未知類型進到核准流程
+                int years = retentionYears(normType);
+
+                assertNoDuplicateApproval(conn, normType, normTarget);
+
+                // 資格：main 決算終了日模型（嚴格翌日規則）＋草稿檢查
+                LocalDate closingCompletion = getClosingCompletionDate(conn, recordDate.getYear());
+                if (hasDraftVouchersOnOrBefore(conn, recordDate)) {
+                    closingCompletion = null;
+                }
+                if (closingCompletion == null
+                        || !asOfDate.isAfter(closingCompletion.plusYears(years))) {
+                    throw new BusinessException("不符銷毀資格：資料 [" + normType + "/" + normTarget
+                            + "]（年度 " + recordDate.getYear() + "）尚未達法定保存期限（應自年度決算完成日起算）、年度未完成決算或仍有未結會計事項");
+                }
+
+                boolean originAutoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                try {
+                    long id;
+                    String insertSql = "INSERT INTO destruction_log"
+                            + "(batch_id, data_type, target_ref, fiscal_year, record_date, closing_completion_date, reason, approved_by, status, retention_years) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?)";
+                    try (PreparedStatement ps = conn.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
+                        ps.setString(1, normBatch);
+                        ps.setString(2, normType);
+                        ps.setString(3, normTarget);
+                        ps.setInt(4, recordDate.getYear());
+                        ps.setString(5, recordDate.toString());
+                        ps.setString(6, closingCompletion.toString());
+                        ps.setString(7, reason.trim());
+                        ps.setString(8, norm);
+                        ps.setString(9, STATUS_APPROVED_PENDING_EXECUTION);
+                        ps.setInt(10, years);
+                        ps.executeUpdate();
+                        try (ResultSet keys = ps.getGeneratedKeys()) {
+                            id = keys.next() ? keys.getLong(1) : 0;
+                        }
+                    }
+
+                    auditDao.log(conn, "DESTROY_APPROVE", normType, id, norm, null,
+                            "batchId=" + normBatch + "; targetRef=" + normTarget + "; fiscalYear=" + recordDate.getYear()
+                                    + "; closingCompletion=" + closingCompletion
+                                    + "; status=" + STATUS_APPROVED_PENDING_EXECUTION
+                                    + "; reason=" + reason.trim());
+                    conn.commit();
+
+                    return new DestructionRecord(id, normType, normTarget, reason.trim(), norm,
+                            LocalDate.now().toString(), recordDate.getYear(), years,
+                            normBatch, recordDate, closingCompletion, STATUS_APPROVED_PENDING_EXECUTION);
+                } catch (SQLException ex) {
+                    conn.rollback();
+                    String msg = ex.getMessage() == null ? "" : ex.getMessage();
+                    if (msg.contains("UNIQUE constraint failed") || msg.contains("SQLITE_CONSTRAINT")) {
+                        throw new BusinessException("禁止重複銷毀核准：目標 [" + normType + "/" + normTarget + "] 已核准銷毀", ex);
+                    }
+                    throw ex;
+                } finally {
+                    conn.setAutoCommit(originAutoCommit);
+                }
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                String msg = e.getMessage() == null ? "" : e.getMessage();
+                if (msg.contains("UNIQUE constraint failed") || msg.contains("SQLITE_CONSTRAINT")) {
+                    throw new BusinessException("禁止重複銷毀核准：目標 [" + normType + "/" + normTarget + "] 已核准銷毀", e);
+                }
+                throw new BusinessException("記錄銷毀核准失敗: " + e.getMessage(), e);
+            }
         }
     }
 
@@ -530,22 +960,35 @@ public class RetentionPolicyService {
             List<DestructionRecord> list = new ArrayList<>();
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery(
-                         "SELECT id, data_type, target_ref, reason, approved_by, created_at, fiscal_year, retention_years "
+                         "SELECT id, data_type, target_ref, reason, approved_by, created_at, fiscal_year, retention_years, "
+                         + "batch_id, record_date, closing_completion_date, status "
                          + "FROM destruction_log ORDER BY id")) {
                 while (rs.next()) {
                     int fy = rs.getInt("fiscal_year");
                     Integer fiscalYear = rs.wasNull() ? null : fy;
                     int ry = rs.getInt("retention_years");
                     Integer retentionYears = rs.wasNull() ? null : ry;
+                    String recStr = rs.getString("record_date");
+                    String compStr = rs.getString("closing_completion_date");
+                    String stStr = rs.getString("status");
                     list.add(new DestructionRecord(
                             rs.getLong("id"), rs.getString("data_type"), rs.getString("target_ref"),
                             rs.getString("reason"), rs.getString("approved_by"), rs.getString("created_at"),
-                            fiscalYear, retentionYears));
+                            fiscalYear, retentionYears,
+                            rs.getString("batch_id"),
+                            (recStr != null && !recStr.isBlank()) ? LocalDate.parse(recStr) : null,
+                            (compStr != null && !compStr.isBlank()) ? LocalDate.parse(compStr) : null,
+                            (stStr != null && !stStr.isBlank()) ? stStr : STATUS_APPROVED_PENDING_EXECUTION));
                 }
             }
             return list;
         } catch (SQLException e) {
             throw new BusinessException("查詢銷毀紀錄失敗: " + e.getMessage(), e);
         }
+    }
+
+    /** 與 {@link #listDestructionLog()} 相同（r13 命名相容）。 */
+    public List<DestructionRecord> listDestructionApprovals() {
+        return listDestructionLog();
     }
 }

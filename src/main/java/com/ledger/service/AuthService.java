@@ -18,6 +18,29 @@ import javax.crypto.spec.PBEKeySpec;
 
 public class AuthService {
 
+    /** 憑證驗證通過後交給 SessionContext 建立 Session 的一次性憑證（port 自 r13）。 */
+    public static final class SessionToken {
+        private final String username;
+        private final String displayName;
+        private final OperatorRole role;
+        private final boolean enabled;
+        private final long epoch;
+
+        private SessionToken(String username, String displayName, OperatorRole role, boolean enabled, long epoch) {
+            this.username = username;
+            this.displayName = displayName;
+            this.role = role;
+            this.enabled = enabled;
+            this.epoch = epoch;
+        }
+
+        public String username() { return username; }
+        public String displayName() { return displayName; }
+        public OperatorRole role() { return role; }
+        public boolean enabled() { return enabled; }
+        public long epoch() { return epoch; }
+    }
+
     public record UserAccount(String username, String displayName, OperatorRole role, boolean enabled) {}
 
     private static final String DB_PATH = "data/system_users.db";
@@ -164,6 +187,8 @@ public class AuthService {
             if (username == null || username.isBlank()) throw new BusinessException("請輸入帳號");
             if (password == null || password.isEmpty()) throw new BusinessException("請輸入密碼");
             String key = username.trim().toLowerCase();
+            // 登入開始時的撤銷世代：登入期間若帳號被停用，establishSession 會因世代不符而拒絕。
+            long preEpoch = SessionContext.getUserRevocationEpoch(key);
 
             int maxRetries = 10;
             for (int retry = 0; retry < maxRetries; retry++) {
@@ -248,10 +273,29 @@ public class AuthService {
                                     }
                                 }
                                 conn.commit();
-                                String canonical = rs.getString("username");
-                                OperatorRole.register(canonical, OperatorRole.valueOf(rs.getString("role")));
+                                String rawUser = rs.getString("username");
+                                String displayName = rs.getString("display_name");
+                                OperatorRole role = OperatorRole.valueOf(rs.getString("role"));
+                                boolean isEnabled = rs.getInt("enabled") == 1;
+
+                                OperatorRole.register(rawUser, role);
+                                String canonical;
+                                try {
+                                    canonical = OperatorRole.normalize(rawUser);
+                                } catch (BusinessException ignored) {
+                                    canonical = rawUser;
+                                }
+                                // 停用／已撤銷帳號不得建立 Session；通過後由 AuthService
+                                // 建立 Session（LoginController 不再自行 setUser）。
+                                synchronized (SessionContext.getSessionStateLock()) {
+                                    if (!isEnabled || !isEnabled(rawUser) || SessionContext.isUserRevoked(canonical)) {
+                                        throw new BusinessException("此帳號已停用或憑證已撤銷，禁止登入");
+                                    }
+                                    SessionContext.establishSession(
+                                            new SessionToken(canonical, displayName, role, true, preEpoch));
+                                }
                                 auditAuth("LOGIN_OK", canonical, "success");
-                                return canonical;
+                                return rawUser;
                             }
                         }
                     } catch (SQLException e) {
@@ -394,29 +438,33 @@ public class AuthService {
     }
 
     public void setEnabled(String username, boolean enabled, String operator) {
-        requireAdmin(operator);
-        if (username == null) throw new BusinessException("請指定帳號");
-        String user = username.trim().toLowerCase();
-        if ("admin".equals(user) && !enabled) throw new BusinessException("不可停用內建管理員 admin");
-        try (Connection conn = open();
-             PreparedStatement ps = conn.prepareStatement(
-                     "UPDATE users SET enabled = ? WHERE lower(username) = ?")) {
-            ps.setInt(1, enabled ? 1 : 0);
-            ps.setString(2, user);
-            if (ps.executeUpdate() == 0) throw new BusinessException("找不到帳號: " + user);
-            if (!enabled) {
-                OperatorRole.unregister(user);
-                if (user.equalsIgnoreCase(SessionContext.getUser())) {
-                    SessionContext.invalidate();
+        synchronized (AUTH_LOCK) {
+            requireAdmin(operator);
+            if (username == null) throw new BusinessException("請指定帳號");
+            String user = username.trim().toLowerCase();
+            if ("admin".equals(user) && !enabled) throw new BusinessException("不可停用內建管理員 admin");
+            try (Connection conn = open();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "UPDATE users SET enabled = ? WHERE lower(username) = ?")) {
+                ps.setInt(1, enabled ? 1 : 0);
+                ps.setString(2, user);
+                if (ps.executeUpdate() == 0) throw new BusinessException("找不到帳號: " + user);
+                // 停用即跨執行緒撤銷該帳號全部 Session；重新啟用則清除撤銷標記。
+                synchronized (SessionContext.getSessionStateLock()) {
+                    if (!enabled) {
+                        OperatorRole.unregister(user);
+                        SessionContext.invalidateUserSessions(user);
+                    } else {
+                        SessionContext.clearUserRevocation(user);
+                        UserAccount acc = getAccount(user);
+                        if (acc != null) OperatorRole.register(user, acc.role());
+                    }
                 }
-            } else {
-                UserAccount acc = getAccount(user);
-                if (acc != null) OperatorRole.register(user, acc.role());
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("更新啟用狀態失敗: " + e.getMessage(), e);
             }
-        } catch (BusinessException e) {
-            throw e;
-        } catch (SQLException e) {
-            throw new BusinessException("更新啟用狀態失敗: " + e.getMessage(), e);
         }
     }
 
@@ -440,8 +488,9 @@ public class AuthService {
     
         }
     private void requireAdmin(String operator) {
-        UserAccount acc = getAccount(operator);
-        if (acc == null || acc.role() != OperatorRole.ADMIN) {
+        String normOp = SessionContext.resolveOperator(operator);
+        UserAccount acc = getAccount(normOp);
+        if (acc == null || acc.role() != OperatorRole.ADMIN || !acc.enabled()) {
             throw new BusinessException("僅系統管理員可管理人員帳號");
         }
     }

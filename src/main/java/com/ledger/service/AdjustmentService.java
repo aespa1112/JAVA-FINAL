@@ -134,6 +134,26 @@ throw new BusinessException("查詢會計科目失敗: " + e.getMessage(), e);
 }
 }
 
+/**
+ * {@link #requireAccount(String, String)} 的共用 Connection 版本：於呼叫端
+ * 交易內以同一條連線查詢科目（逐次租用制下，交易內不得再以
+ * {@code DbManager.get()} 取得第二條連線，否則讀到交易外快照、寫入亦
+ * 不加入同一交易）。
+ */
+private Account requireAccount(Connection conn, String code, String roleDescription) {
+if (code == null || code.isBlank()) {
+throw new BusinessException(roleDescription + "：未指定會計科目代號");
+}
+try {
+return accountDao.findByCode(conn, code.trim())
+.orElseThrow(() -> new BusinessException(
+roleDescription + "：會計科目 " + code.trim() + " 不存在，"
++ "請先由工作流程 A 補入標準科目表（或於呼叫時指定已存在的代號）"));
+} catch (SQLException e) {
+throw new BusinessException("查詢會計科目失敗: " + e.getMessage(), e);
+}
+}
+
 private static void requirePositiveAmount(long amountMinor) {
 if (amountMinor <= 0) {
 throw new BusinessException("調整金額必須大於零（分）: " + amountMinor);
@@ -242,8 +262,23 @@ public long accumulatedDepreciationPosted(String assetCode, String accumulatedDe
 if (assetCode == null || assetCode.isBlank()) {
 return 0L;
 }
-try (Connection conn = DbManager.get();
-PreparedStatement ps = conn.prepareStatement(
+try (Connection conn = DbManager.get()) {
+return accumulatedDepreciationPosted(conn, assetCode, accumulatedDepreciationCode);
+} catch (SQLException e) {
+throw new BusinessException("查詢已提列累計折舊失敗: " + e.getMessage(), e);
+}
+}
+
+/**
+ * {@link #accumulatedDepreciationPosted(String, String)} 的共用 Connection 版本：
+ * 於呼叫端交易內以同一條連線查詢（逐次租用制：交易內不得再 get()，
+ * 否則讀到交易外快照——例如處分／耐用年限變更交易內須看到同一交易的已過帳數）。
+ */
+public long accumulatedDepreciationPosted(Connection conn, String assetCode, String accumulatedDepreciationCode) {
+if (assetCode == null || assetCode.isBlank()) {
+return 0L;
+}
+try (PreparedStatement ps = conn.prepareStatement(
 "SELECT COALESCE(SUM(e.credit_minor - e.debit_minor), 0) "
 + "FROM voucher_entries e "
 + "JOIN vouchers v ON v.id = e.voucher_id "
@@ -463,8 +498,10 @@ public Voucher createDepreciationAmountDraft(Connection conn, String voucherDate
 String assetCode, long amountMinor,
 String debitCode, String creditCode, String description) {
 requirePositiveAmount(amountMinor);
-Account debit = requireAccount(debitCode, "借方科目");
-Account credit = requireAccount(creditCode, "貸方科目");
+Account debit = requireAccount(conn, debitCode, "借方科目");
+Account credit = requireAccount(conn, creditCode, "貸方科目");
+// 注意：此為共用 Connection 版本，科目查詢必須用同一條 conn（逐次租用制下
+// 交易內不得再以 DbManager.get() 取得第二條連線，否則寫入不加入同一交易）。
 String assetLabel = (assetCode == null || assetCode.isBlank())? "": "（資產編號：" + assetCode.trim() + "）";
 String summary = ADJUSTMENT_SUMMARY_PREFIX + nullSafe(description) + assetLabel
 + " " + MoneyUtil.format(amountMinor) + " 元";
@@ -502,6 +539,24 @@ public void registerAsset(String assetCode, String name, String assetAccountCode
 long costMinor, long salvageMinor, int usefulLifeMonths,
 String accumulatedDepreciationCode, String depreciationExpenseCode,
 String startDate) {
+try (Connection conn = DbManager.get()) {
+registerAsset(conn, assetCode, name, assetAccountCode, costMinor, salvageMinor,
+usefulLifeMonths, accumulatedDepreciationCode, depreciationExpenseCode, startDate);
+} catch (SQLException e) {
+throw new BusinessException("登記固定資產失敗: " + e.getMessage(), e);
+}
+}
+
+/**
+ * {@link #registerAsset(String, String, String, long, long, int, String, String, String)}
+ * 的共用 Connection 版本：不取得新連線，供需在同一交易內同時建立傳票的流程
+ * （如 {@code FixedAssetService.acquireAsset}）使用，登記寫入與傳票建立共用
+ * 同一條租用連線、同一交易，任一步失敗即整體回滾。
+ */
+public void registerAsset(Connection conn, String assetCode, String name, String assetAccountCode,
+long costMinor, long salvageMinor, int usefulLifeMonths,
+String accumulatedDepreciationCode, String depreciationExpenseCode,
+String startDate) {
 if (assetCode == null || assetCode.isBlank()) {
 throw new BusinessException("資產編號不可為空");
 }
@@ -512,10 +567,10 @@ if (salvageMinor < 0 || salvageMinor >= costMinor) {
 throw new BusinessException("估計殘值必須 >= 0 且小於成本: 殘值 "
 + MoneyUtil.format(salvageMinor) + " 元，成本 " + MoneyUtil.format(costMinor) + " 元");
 }
-requireAccount(assetAccountCode, "資產科目");
-requireAccount(accumulatedDepreciationCode, "累計折舊科目");
-requireAccount(depreciationExpenseCode, "折舊費用科目");
-try (Connection conn = DbManager.get()) {
+requireAccount(conn, assetAccountCode, "資產科目");
+requireAccount(conn, accumulatedDepreciationCode, "累計折舊科目");
+requireAccount(conn, depreciationExpenseCode, "折舊費用科目");
+try {
 ensureFixedAssetTable(conn);
 try (PreparedStatement ps = conn.prepareStatement(
 "INSERT INTO fixed_assets (asset_code, name, asset_account_code, cost_minor, "

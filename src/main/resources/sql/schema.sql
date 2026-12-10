@@ -242,9 +242,13 @@ BEGIN
 END;
 
 -- ========== 8. 預設標準會計科目種子資料 ==========
+-- v8 新增（port 自 r13）：1103 零用金、1104 約當現金（CURRENT）、
+-- 2123 應付設備款（CURRENT）、2201 長期借款（NON_CURRENT；22xx 依 v4 回填規則為非流動）。
 INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled, classification) VALUES
 ('1101', '庫存現金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
 ('1102', '銀行存款', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1103', '零用金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
+('1104', '約當現金', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
 ('1122', '應收帳款', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
 ('1141', '預付款項', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
 ('1201', '存貨', 'ASSET', 'DEBIT', 1, 1, 'CURRENT'),
@@ -252,8 +256,10 @@ INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled,
 ('2101', '短期借款', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
 ('2121', '應付票據', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
 ('2122', '應付帳款', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2123', '應付設備款', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
 ('2124', '應付薪資', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
 ('2125', '應付稅捐', 'LIABILITY', 'CREDIT', 1, 1, 'CURRENT'),
+('2201', '長期借款', 'LIABILITY', 'CREDIT', 1, 1, 'NON_CURRENT'),
 ('3101', '普通股股本', 'EQUITY', 'CREDIT', 1, 1, NULL),
 ('3201', '資本公積', 'EQUITY', 'CREDIT', 1, 1, NULL),
 ('3301', '保留盈餘', 'EQUITY', 'CREDIT', 1, 1, NULL),

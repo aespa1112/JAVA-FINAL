@@ -20,6 +20,7 @@ import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.CellType;
@@ -82,6 +83,15 @@ public class ReportService {
         }
     }
 
+    /** 明細分類帳（port 自 r13） */
+    public Map<String, List<GeneralLedgerItem>> getSubLedger(String accountCodePrefix, String startDate, String endDate) {
+        try {
+            return reportDao.getSubLedger(accountCodePrefix, startDate, endDate);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢明細分類帳失敗: " + e.getMessage(), e);
+        }
+    }
+
     /** 權益變動表 */
     public List<FinancialStatementItem> getEquityChanges(String startDate, String endDate) {
         try {
@@ -91,7 +101,7 @@ public class ReportService {
         }
     }
 
-    /** 現金流量表（簡化間接法，折舊／攤銷／呆帳以實際已過帳金額加回） */
+    /** 現金流量表（完整間接法：淨利＋非現金加回＋營運資金變動，分營業／投資／籌資活動） */
     public List<FinancialStatementItem> getCashFlow(String startDate, String endDate) {
         try {
             return reportDaoExtra.getCashFlow(startDate, endDate);
