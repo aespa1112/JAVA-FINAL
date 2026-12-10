@@ -3,6 +3,7 @@ package com.ledger.service;
 import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
 import com.ledger.dao.AccountDao;
+import com.ledger.dao.AccountQueryService;
 import com.ledger.dao.AuditDao;
 import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.dao.VoucherDao;
@@ -21,12 +22,12 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 
-public class VoucherService {
+public class VoucherService implements VoucherCommandService {
 
     private final VoucherDao voucherDao;
     private final FiscalPeriodDao periodDao;
     private final AuditDao auditDao;
-    private final AccountDao accountDao;
+    private final AccountQueryService accountDao;
 
     public VoucherService() {
         this(new VoucherDao(), new FiscalPeriodDao(), new AuditDao(), new AccountDao());
@@ -36,7 +37,7 @@ public class VoucherService {
         this(voucherDao, periodDao, auditDao, new AccountDao());
     }
 
-    public VoucherService(VoucherDao voucherDao, FiscalPeriodDao periodDao, AuditDao auditDao, AccountDao accountDao) {
+    public VoucherService(VoucherDao voucherDao, FiscalPeriodDao periodDao, AuditDao auditDao, AccountQueryService accountDao) {
         this.voucherDao = voucherDao;
         this.periodDao = periodDao;
         this.auditDao = auditDao;

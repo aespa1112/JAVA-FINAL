@@ -15,6 +15,7 @@
         <javafx.version>21.0.6</javafx.version>
         <sqlite.version>3.49.1.0</sqlite.version>
         <junit.version>5.11.4</junit.version>
+        <poi.version>5.3.0</poi.version>
     </properties>
 
     <dependencies>
@@ -43,6 +44,46 @@
             <artifactId>junit-jupiter</artifactId>
             <version>${junit.version}</version>
             <scope>test</scope>
+        </dependency>
+
+        <!-- Apache POI for Excel (.xlsx) report export -->
+        <dependency>
+            <groupId>org.apache.poi</groupId>
+            <artifactId>poi</artifactId>
+            <version>${poi.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.poi</groupId>
+            <artifactId>poi-ooxml</artifactId>
+            <version>${poi.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>1.26.2</version>
+        </dependency>
+        <dependency>
+            <groupId>commons-io</groupId>
+            <artifactId>commons-io</artifactId>
+            <!-- POI 5.3.0 的 WorkbookFactory/IOUtils 呼叫 BoundedInputStream.builder()，
+                 該 API 自 commons-io 2.16.0 才有；2.15.1 會在執行期拋 NoSuchMethodError，
+                 故此處不用 2.15.1，改用 2.16.0（SHA1 已與 Maven Central 核對） -->
+            <version>2.16.0</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.xmlbeans</groupId>
+            <artifactId>xmlbeans</artifactId>
+            <version>5.2.0</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+            <version>2.23.1</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-collections4</artifactId>
+            <version>4.4</version>
         </dependency>
     </dependencies>
 

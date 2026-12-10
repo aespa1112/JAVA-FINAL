@@ -1,0 +1,533 @@
+package com.ledger;
+
+import com.ledger.config.DbManager;
+import com.ledger.config.SessionContext;
+import com.ledger.dao.AccountDao;
+import com.ledger.dao.AuditDao;
+import com.ledger.dao.FiscalPeriodDao;
+import com.ledger.dao.VoucherDao;
+import com.ledger.exception.BusinessException;
+import com.ledger.model.FixedAsset;
+import com.ledger.model.Voucher;
+import com.ledger.model.VoucherEntry;
+import com.ledger.service.AdjustmentService;
+import com.ledger.service.FixedAssetService;
+import com.ledger.service.VoucherService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Step 4：固定資產取得／折舊／處分／報廢／耐用年限變更測試。
+ *
+ * <p>本測試檔使用獨立測試庫 {@code data/test_fixed_asset.db}。金額以「分」計
+ * （1 元 = 100 分）。制單人 Amy（MAKER），審核人 Bob（CHECKER）。</p>
+ */
+public class FixedAssetTest {
+
+    private static final String TEST_DB_PATH = "data/test_fixed_asset.db";
+
+    private static final String ASSET_ACCOUNT = "1401";
+    private static final String ACC_DEP_ACCOUNT = "1511";
+    private static final String DEP_EXP_ACCOUNT = "5208";
+    private static final String CASH_ACCOUNT = "1101";
+    private static final String PAYABLE_ACCOUNT = "2122";
+    private static final String GAIN_ACCOUNT = "4201";
+    private static final String LOSS_ACCOUNT = "5301";
+
+    private VoucherService voucherService;
+    private VoucherDao voucherDao;
+    private AccountDao accountDao;
+    private AdjustmentService adjustmentService;
+    private FixedAssetService fixedAssetService;
+
+    @BeforeEach
+    void setUp() throws SQLException, java.io.IOException {
+        DbManager.closeCurrent();
+        Path testDb = Paths.get(TEST_DB_PATH);
+        if (Files.exists(testDb)) {
+            Files.delete(testDb);
+        }
+        Files.deleteIfExists(Paths.get(TEST_DB_PATH + "-wal"));
+        Files.deleteIfExists(Paths.get(TEST_DB_PATH + "-shm"));
+
+        SessionContext.clear();
+        System.setProperty("ledger.test", "true");
+        SessionContext.enableTestIdentityProvider("Amy");
+        DbManager.switchDatabase(TEST_DB_PATH);
+
+        voucherDao = new VoucherDao();
+        accountDao = new AccountDao();
+        voucherService = new VoucherService(voucherDao, new FiscalPeriodDao(), new AuditDao(), accountDao);
+        adjustmentService = new AdjustmentService(voucherService, accountDao);
+        fixedAssetService = new FixedAssetService(voucherService, accountDao, adjustmentService);
+    }
+
+    @AfterEach
+    void tearDown() {
+        SessionContext.clear();
+        DbManager.closeCurrent();
+    }
+
+    // =========================================================================
+    // helpers
+    // =========================================================================
+
+    /** 取得並過帳一筆資產（成本 120,000 分、年限 12 個月、啟用日 2026-01-01）。 */
+    private FixedAsset acquireStandardAsset(String code) {
+        Voucher draft = fixedAssetService.acquireAsset(code, "測試資產 " + code,
+                ASSET_ACCOUNT, 120_000L, 12,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
+        voucherService.post(draft.id(), "Bob");
+        return fixedAssetService.findByCode(code).orElseThrow();
+    }
+
+    /** 按月提列並過帳折舊（每月一張草稿，逐月過帳，使帳載累計數與理論數一致）。 */
+    private void postMonthlyDepreciation(String assetCode, String... voucherDates) {
+        for (String date : voucherDates) {
+            Voucher draft = fixedAssetService.depreciateAsset(date, "Amy", assetCode);
+            voucherService.post(draft.id(), "Bob");
+        }
+    }
+
+    private static VoucherEntry entryOf(Voucher voucher, String accountCode) {
+        return voucher.entries().stream()
+                .filter(e -> accountCode.equals(e.accountCode()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "傳票 " + voucher.voucherNo() + " 缺少科目 " + accountCode + " 的分錄"));
+    }
+
+    private static void assertNoEntry(Voucher voucher, String accountCode) {
+        assertTrue(voucher.entries().stream().noneMatch(e -> accountCode.equals(e.accountCode())),
+                "傳票 " + voucher.voucherNo() + " 不應有科目 " + accountCode + " 的分錄");
+    }
+
+    /** 已過帳傳票在某科目的借減貸淨額（分）。 */
+    private long postedNetMinor(String accountCode) throws SQLException {
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT COALESCE(SUM(e.debit_minor - e.credit_minor), 0) "
+                             + "FROM voucher_entries e "
+                             + "JOIN vouchers v ON v.id = e.voucher_id "
+                             + "JOIN accounts a ON a.id = e.account_id "
+                             + "WHERE v.status = 'POSTED' AND a.code = ?")) {
+            ps.setString(1, accountCode);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        }
+    }
+
+    // =========================================================================
+    // F00：schema v5
+    // =========================================================================
+
+    @Test
+    @DisplayName("F00: v5 遷移後 schema_version 為 5，fixed_assets 具備處分／報廢欄位且狀態含 RETIRED")
+    void testF00_SchemaV5() throws SQLException {
+        try (Connection conn = DbManager.get()) {
+            assertEquals(5, DbManager.getSchemaVersion(conn));
+            boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("PRAGMA table_info(fixed_assets)")) {
+                while (rs.next()) {
+                    switch (rs.getString("name")) {
+                        case "disposal_date" -> hasDisposalDate = true;
+                        case "disposal_proceeds_minor" -> hasProceeds = true;
+                        case "retired_date" -> hasRetiredDate = true;
+                        case "disposal_voucher_id" -> hasVoucherId = true;
+                    }
+                }
+            }
+            assertTrue(hasDisposalDate && hasProceeds && hasRetiredDate && hasVoucherId,
+                    "fixed_assets 應有 disposal_date／disposal_proceeds_minor／retired_date／disposal_voucher_id");
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT sql FROM sqlite_master WHERE type='table' AND name='fixed_assets'")) {
+                assertTrue(rs.next(), "fixed_assets 表應存在");
+                assertTrue(rs.getString(1).contains("RETIRED"), "status CHECK 應含 RETIRED");
+            }
+        }
+    }
+
+    // =========================================================================
+    // F01：取得
+    // =========================================================================
+
+    @Test
+    @DisplayName("F01: 取得資產——同一交易建立取得草稿（借資產／貸現金）並登記主檔")
+    void testF01_AcquireAssetCash() {
+        Voucher draft = fixedAssetService.acquireAsset("FA-001", "辦公電腦",
+                ASSET_ACCOUNT, 120_000L, 12,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
+
+        assertEquals("DRAFT", draft.status());
+        assertTrue(draft.isBalanced());
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).debitMinor());
+        assertEquals(120_000L, entryOf(draft, CASH_ACCOUNT).creditMinor());
+        assertEquals(2, draft.entries().size());
+
+        FixedAsset asset = fixedAssetService.findByCode("FA-001").orElseThrow();
+        assertEquals("ACTIVE", asset.status());
+        assertEquals(120_000L, asset.costMinor());
+        assertEquals(12, asset.usefulLifeMonths());
+        assertEquals("2026-01-01", asset.startDate());
+        assertEquals(ASSET_ACCOUNT, asset.assetAccountCode());
+    }
+
+    @Test
+    @DisplayName("F02: 取得資產——賒購時貸記應付帳款")
+    void testF02_AcquireAssetPayable() {
+        Voucher draft = fixedAssetService.acquireAsset("FA-002", "賒購設備",
+                ASSET_ACCOUNT, 60_000L, 6,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", PAYABLE_ACCOUNT, "Amy");
+
+        assertEquals("DRAFT", draft.status());
+        assertEquals(60_000L, entryOf(draft, ASSET_ACCOUNT).debitMinor());
+        assertEquals(60_000L, entryOf(draft, PAYABLE_ACCOUNT).creditMinor());
+        assertNoEntry(draft, CASH_ACCOUNT);
+        assertEquals("ACTIVE", fixedAssetService.findByCode("FA-002").orElseThrow().status());
+    }
+
+    // =========================================================================
+    // F03：每月折舊
+    // =========================================================================
+
+    @Test
+    @DisplayName("F03: 每月折舊——直線法月折舊額 10,000 分，借折舊費用／貸累計折舊")
+    void testF03_MonthlyDepreciation() {
+        acquireStandardAsset("FA-010");
+        Voucher draft = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-010");
+
+        assertEquals("DRAFT", draft.status());
+        assertEquals(10_000L, entryOf(draft, DEP_EXP_ACCOUNT).debitMinor());
+        assertEquals(10_000L, entryOf(draft, ACC_DEP_ACCOUNT).creditMinor());
+        assertTrue(draft.summary().contains("FA-010"));
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-010", ACC_DEP_ACCOUNT));
+    }
+
+    @Test
+    @DisplayName("F04: 每月折舊——累計提列以成本為上限，提足後拒絕再提列")
+    void testF04_DepreciationCap() {
+        fixedAssetService.acquireAsset("FA-011", "尾差資產",
+                ASSET_ACCOUNT, 10_000L, 3,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
+        // 月折舊 HALF_UP(10,000/3)=3,333；三個月共 9,999，剩餘 1 分
+        postMonthlyDepreciation("FA-011", "2026-02-01", "2026-03-01", "2026-04-01");
+        assertEquals(9_999L, adjustmentService.accumulatedDepreciationPosted("FA-011", ACC_DEP_ACCOUNT));
+
+        Voucher last = fixedAssetService.depreciateAsset("2026-05-01", "Amy", "FA-011");
+        assertEquals(1L, entryOf(last, DEP_EXP_ACCOUNT).debitMinor());
+        voucherService.post(last.id(), "Bob");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-011", ACC_DEP_ACCOUNT));
+
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                fixedAssetService.depreciateAsset("2026-06-01", "Amy", "FA-011"));
+        assertTrue(be.getMessage().contains("已提足折舊"), be.getMessage());
+    }
+
+    @Test
+    @DisplayName("F05: depreciateAllActiveAssets——每筆 ACTIVE 資產一張草稿，跳過已提足與月折舊為零者")
+    void testF05_DepreciateAllActiveAssets() {
+        acquireStandardAsset("FA-020"); // 成本 120,000、年限 12，每月 10,000
+        fixedAssetService.acquireAsset("FA-021", "一年攤提完畢",
+                ASSET_ACCOUNT, 10_000L, 1,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
+        postMonthlyDepreciation("FA-021", "2026-02-01"); // 已提足 10,000
+        fixedAssetService.acquireAsset("FA-022", "極小成本",
+                ASSET_ACCOUNT, 10L, 100,
+                ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy"); // 月折舊 HALF_UP(0.1)=0
+
+        List<Voucher> drafts = fixedAssetService.depreciateAllActiveAssets("2026-02-01", "Amy");
+
+        assertEquals(1, drafts.size(), "僅 FA-020 應建立折舊草稿");
+        assertTrue(drafts.get(0).summary().contains("FA-020"));
+        assertEquals(10_000L, entryOf(drafts.get(0), DEP_EXP_ACCOUNT).debitMinor());
+    }
+
+    // =========================================================================
+    // F06：處分（利益／損失）
+    // =========================================================================
+
+    @Test
+    @DisplayName("F06: 處分有利益——價金 100,000＋累計折舊 30,000－成本 120,000＝利益 10,000")
+    void testF06_DisposalWithGain() throws SQLException {
+        acquireStandardAsset("FA-030");
+        postMonthlyDepreciation("FA-030", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        Voucher draft = fixedAssetService.disposeAsset("FA-030", "2026-04-01", 100_000L, "Amy");
+
+        assertEquals("DRAFT", draft.status());
+        assertTrue(draft.isBalanced());
+        assertEquals(100_000L, entryOf(draft, CASH_ACCOUNT).debitMinor());
+        assertEquals(30_000L, entryOf(draft, ACC_DEP_ACCOUNT).debitMinor());
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
+        assertEquals(10_000L, entryOf(draft, GAIN_ACCOUNT).creditMinor());
+        assertNoEntry(draft, LOSS_ACCOUNT);
+
+        FixedAsset asset = fixedAssetService.findByCode("FA-030").orElseThrow();
+        assertEquals("DISPOSED", asset.status());
+        assertEquals("2026-04-01", asset.disposalDate());
+        assertEquals(100_000L, asset.disposalProceedsMinor());
+        assertEquals(draft.id(), asset.disposalVoucherId());
+        assertNull(asset.retiredDate());
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "資產科目過帳後應歸零");
+        assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "累計折舊科目過帳後應歸零");
+    }
+
+    @Test
+    @DisplayName("F07: 處分有損失——價金 50,000＋累計折舊 30,000－成本 120,000＝損失 40,000")
+    void testF07_DisposalWithLoss() throws SQLException {
+        acquireStandardAsset("FA-031");
+        postMonthlyDepreciation("FA-031", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        Voucher draft = fixedAssetService.disposeAsset("FA-031", "2026-04-01", 50_000L, "Amy");
+
+        assertEquals("DRAFT", draft.status());
+        assertTrue(draft.isBalanced());
+        assertEquals(50_000L, entryOf(draft, CASH_ACCOUNT).debitMinor());
+        assertEquals(30_000L, entryOf(draft, ACC_DEP_ACCOUNT).debitMinor());
+        assertEquals(40_000L, entryOf(draft, LOSS_ACCOUNT).debitMinor());
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
+        assertNoEntry(draft, GAIN_ACCOUNT);
+
+        FixedAsset asset = fixedAssetService.findByCode("FA-031").orElseThrow();
+        assertEquals("DISPOSED", asset.status());
+        assertEquals(50_000L, asset.disposalProceedsMinor());
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "資產科目過帳後應歸零");
+    }
+
+    @Test
+    @DisplayName("F08: 處分損益兩平——價金等於帳面價值時無損益分錄")
+    void testF08_DisposalBreakEven() {
+        acquireStandardAsset("FA-032");
+        postMonthlyDepreciation("FA-032", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        // 帳面價值 90,000，價金 90,000，損益為零
+        Voucher draft = fixedAssetService.disposeAsset("FA-032", "2026-04-01", 90_000L, "Amy");
+
+        assertTrue(draft.isBalanced());
+        assertNoEntry(draft, GAIN_ACCOUNT);
+        assertNoEntry(draft, LOSS_ACCOUNT);
+        assertEquals(3, draft.entries().size());
+    }
+
+    // =========================================================================
+    // F09：報廢
+    // =========================================================================
+
+    @Test
+    @DisplayName("F09: 報廢——剩餘帳面價值 90,000 全數認列損失，狀態 RETIRED")
+    void testF09_Retirement() throws SQLException {
+        acquireStandardAsset("FA-040");
+        postMonthlyDepreciation("FA-040", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        Voucher draft = fixedAssetService.retireAsset("FA-040", "2026-04-01", "Amy");
+
+        assertEquals("DRAFT", draft.status());
+        assertTrue(draft.isBalanced());
+        assertEquals(30_000L, entryOf(draft, ACC_DEP_ACCOUNT).debitMinor());
+        assertEquals(90_000L, entryOf(draft, LOSS_ACCOUNT).debitMinor());
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
+        assertNoEntry(draft, CASH_ACCOUNT);
+        assertNoEntry(draft, GAIN_ACCOUNT);
+
+        FixedAsset asset = fixedAssetService.findByCode("FA-040").orElseThrow();
+        assertEquals("RETIRED", asset.status());
+        assertEquals("2026-04-01", asset.retiredDate());
+        assertEquals(0L, asset.disposalProceedsMinor());
+        assertEquals(draft.id(), asset.disposalVoucherId());
+        assertNull(asset.disposalDate());
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "資產科目過帳後應歸零");
+    }
+
+    // =========================================================================
+    // F10：耐用年限變更
+    // =========================================================================
+
+    @Test
+    @DisplayName("F10: 耐用年限縮短——追補折舊 30,000（應有 60,000－已提 30,000）")
+    void testF10_UsefulLifeShortenedCatchUp() {
+        acquireStandardAsset("FA-050");
+        postMonthlyDepreciation("FA-050", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        Voucher catchUp = fixedAssetService.changeUsefulLife("FA-050", 6, "2026-04-01", "Amy");
+
+        assertNotNull(catchUp, "應建立追補折舊草稿");
+        assertEquals("DRAFT", catchUp.status());
+        assertEquals(30_000L, entryOf(catchUp, DEP_EXP_ACCOUNT).debitMinor());
+        assertEquals(30_000L, entryOf(catchUp, ACC_DEP_ACCOUNT).creditMinor());
+        assertTrue(catchUp.summary().contains("FA-050"));
+
+        assertEquals(6, fixedAssetService.findByCode("FA-050").orElseThrow().usefulLifeMonths());
+
+        voucherService.post(catchUp.id(), "Bob");
+        assertEquals(60_000L, adjustmentService.accumulatedDepreciationPosted("FA-050", ACC_DEP_ACCOUNT));
+
+        FixedAssetService.BookValue bv = fixedAssetService.bookValueAt("FA-050", "2026-04-01");
+        assertEquals(20_000L, bv.monthlyMinor(), "新月折舊額＝成本 120,000／6 個月");
+        assertEquals(60_000L, bv.accumulatedDepreciationMinor());
+        assertEquals(60_000L, bv.bookValueMinor(), "剩餘帳面價值＝新月折舊額 20,000×剩餘 3 個月");
+    }
+
+    @Test
+    @DisplayName("F11: 耐用年限延長——迴轉折舊 15,000（應有 15,000－已提 30,000）")
+    void testF11_UsefulLifeExtendedReversal() {
+        acquireStandardAsset("FA-051");
+        postMonthlyDepreciation("FA-051", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        Voucher reversal = fixedAssetService.changeUsefulLife("FA-051", 24, "2026-04-01", "Amy");
+
+        assertNotNull(reversal, "應建立迴轉折舊草稿");
+        assertEquals("DRAFT", reversal.status());
+        assertEquals(15_000L, entryOf(reversal, ACC_DEP_ACCOUNT).debitMinor());
+        assertEquals(15_000L, entryOf(reversal, DEP_EXP_ACCOUNT).creditMinor());
+
+        assertEquals(24, fixedAssetService.findByCode("FA-051").orElseThrow().usefulLifeMonths());
+
+        voucherService.post(reversal.id(), "Bob");
+        assertEquals(15_000L, adjustmentService.accumulatedDepreciationPosted("FA-051", ACC_DEP_ACCOUNT));
+
+        FixedAssetService.BookValue bv = fixedAssetService.bookValueAt("FA-051", "2026-04-01");
+        assertEquals(5_000L, bv.monthlyMinor(), "新月折舊額＝成本 120,000／24 個月");
+        assertEquals(15_000L, bv.accumulatedDepreciationMinor());
+        assertEquals(105_000L, bv.bookValueMinor(), "剩餘帳面價值＝新月折舊額 5,000×剩餘 21 個月");
+    }
+
+    @Test
+    @DisplayName("F12: 耐用年限不變——追補額為零，不建立分錄，僅回傳 null")
+    void testF12_UsefulLifeUnchangedNoDraft() {
+        acquireStandardAsset("FA-052");
+        postMonthlyDepreciation("FA-052", "2026-02-01", "2026-03-01", "2026-04-01");
+
+        assertNull(fixedAssetService.changeUsefulLife("FA-052", 12, "2026-04-01", "Amy"));
+        assertEquals(12, fixedAssetService.findByCode("FA-052").orElseThrow().usefulLifeMonths());
+    }
+
+    // =========================================================================
+    // F13：拒絕情形
+    // =========================================================================
+
+    @Test
+    @DisplayName("F13: 重複處分與處分後報廢皆拒絕")
+    void testF13_DoubleDisposalRejected() {
+        acquireStandardAsset("FA-060");
+        fixedAssetService.disposeAsset("FA-060", "2026-04-01", 10_000L, "Amy");
+
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                fixedAssetService.disposeAsset("FA-060", "2026-05-01", 10_000L, "Amy"));
+        assertTrue(be.getMessage().contains("DISPOSED"), be.getMessage());
+
+        BusinessException be2 = assertThrows(BusinessException.class, () ->
+                fixedAssetService.retireAsset("FA-060", "2026-05-01", "Amy"));
+        assertTrue(be2.getMessage().contains("DISPOSED"), be2.getMessage());
+    }
+
+    @Test
+    @DisplayName("F14: 已處分資產不得再提折舊；已報廢資產不得變更耐用年限")
+    void testF14_DepreciateDisposedAndChangeLifeRetiredRejected() {
+        acquireStandardAsset("FA-061");
+        fixedAssetService.disposeAsset("FA-061", "2026-04-01", 10_000L, "Amy");
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                fixedAssetService.depreciateAsset("2026-05-01", "Amy", "FA-061"));
+        assertTrue(be.getMessage().contains("FA-061"), be.getMessage());
+
+        acquireStandardAsset("FA-062");
+        fixedAssetService.retireAsset("FA-062", "2026-04-01", "Amy");
+        BusinessException be2 = assertThrows(BusinessException.class, () ->
+                fixedAssetService.changeUsefulLife("FA-062", 24, "2026-04-01", "Amy"));
+        assertTrue(be2.getMessage().contains("RETIRED"), be2.getMessage());
+    }
+
+    @Test
+    @DisplayName("F15: 無效輸入——負價金、年限 <= 0、處分日早於啟用日、查無資產皆拒絕")
+    void testF15_InvalidInputs() {
+        acquireStandardAsset("FA-070");
+
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.disposeAsset("FA-070", "2026-04-01", -1L, "Amy"));
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.changeUsefulLife("FA-070", 0, "2026-04-01", "Amy"));
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.changeUsefulLife("FA-070", -6, "2026-04-01", "Amy"));
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.disposeAsset("FA-070", "2025-12-31", 10_000L, "Amy"));
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.disposeAsset("FA-NOT-EXIST", "2026-04-01", 10_000L, "Amy"));
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.retireAsset("FA-NOT-EXIST", "2026-04-01", "Amy"));
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.bookValueAt("FA-NOT-EXIST", "2026-04-01"));
+        assertThrows(BusinessException.class, () -> fixedAssetService.listAssets("BOGUS"));
+    }
+
+    // =========================================================================
+    // F16：查詢與帳面價值
+    // =========================================================================
+
+    @Test
+    @DisplayName("F16: listAssets／findByCode／bookValueAt 正確性（含提足上限與處分日凍結）")
+    void testF16_ListQueryAndBookValue() {
+        acquireStandardAsset("FA-080");
+        acquireStandardAsset("FA-081");
+        acquireStandardAsset("FA-082");
+        fixedAssetService.disposeAsset("FA-081", "2026-04-01", 90_000L, "Amy");
+        fixedAssetService.retireAsset("FA-082", "2026-04-01", "Amy");
+
+        assertEquals(3, fixedAssetService.listAssets(null).size());
+        assertEquals(3, fixedAssetService.listAssets("").size());
+        assertEquals(1, fixedAssetService.listAssets("ACTIVE").size());
+        assertEquals("FA-080", fixedAssetService.listAssets("ACTIVE").get(0).assetCode());
+        assertEquals(1, fixedAssetService.listAssets("DISPOSED").size());
+        assertEquals(1, fixedAssetService.listAssets("RETIRED").size());
+
+        Optional<FixedAsset> found = fixedAssetService.findByCode("FA-080");
+        assertTrue(found.isPresent());
+        assertEquals("ACTIVE", found.get().status());
+        assertTrue(fixedAssetService.findByCode("FA-NOT-EXIST").isEmpty());
+        assertTrue(fixedAssetService.findByCode(null).isEmpty());
+
+        FixedAssetService.BookValue atStart = fixedAssetService.bookValueAt("FA-080", "2026-01-01");
+        assertEquals(0, atStart.elapsedMonths());
+        assertEquals(0L, atStart.accumulatedDepreciationMinor());
+        assertEquals(120_000L, atStart.bookValueMinor());
+        assertEquals(10_000L, atStart.monthlyMinor());
+
+        FixedAssetService.BookValue atApr = fixedAssetService.bookValueAt("FA-080", "2026-04-01");
+        assertEquals(3, atApr.elapsedMonths());
+        assertEquals(30_000L, atApr.accumulatedDepreciationMinor());
+        assertEquals(90_000L, atApr.bookValueMinor());
+
+        FixedAssetService.BookValue capped = fixedAssetService.bookValueAt("FA-080", "2027-06-01");
+        assertEquals(120_000L, capped.accumulatedDepreciationMinor(), "累計折舊以成本為上限");
+        assertEquals(0L, capped.bookValueMinor());
+
+        // 已處分資產以處分日凍結：2026-04-01 後的帳面價值不再變動
+        FixedAssetService.BookValue frozen = fixedAssetService.bookValueAt("FA-081", "2026-12-01");
+        assertEquals(30_000L, frozen.accumulatedDepreciationMinor());
+        assertEquals(90_000L, frozen.bookValueMinor());
+    }
+}

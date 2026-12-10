@@ -20,7 +20,15 @@ import java.time.format.DateTimeFormatter;
 
 public class BackupService {
 
-    private final AuditDao auditDao = new AuditDao();
+    private final AuditDao auditDao;
+
+    public BackupService() {
+        this(new AuditDao());
+    }
+
+    public BackupService(AuditDao auditDao) {
+        this.auditDao = auditDao;
+    }
 
     public boolean checkIntegrity() {
         try (Connection conn = DbManager.get();

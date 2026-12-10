@@ -6,6 +6,7 @@ import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.FiscalPeriod;
 import com.ledger.model.OperatorRole;
+import com.ledger.policy.RetentionPolicy;
 import java.sql.*;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -72,8 +73,17 @@ public class RetentionPolicyService {
 
     private static final Pattern LEADING_YEAR = Pattern.compile("^(\\d{4})\\b");
 
-    private final AuditDao auditDao = new AuditDao();
-    private final FiscalPeriodDao periodDao = new FiscalPeriodDao();
+    private final AuditDao auditDao;
+    private final FiscalPeriodDao periodDao;
+
+    public RetentionPolicyService() {
+        this(new AuditDao(), new FiscalPeriodDao());
+    }
+
+    public RetentionPolicyService(AuditDao auditDao, FiscalPeriodDao periodDao) {
+        this.auditDao = auditDao;
+        this.periodDao = periodDao;
+    }
 
     public void ensureTables(Connection conn) throws SQLException {
         try (Statement st = conn.createStatement()) {
@@ -137,32 +147,21 @@ public class RetentionPolicyService {
         }
     }
 
-    /** 會計年度終了日：該年 12 月 31 日（保存年限起算日，商業會計法第 38 條）。 */
+    /** 會計年度終了日：該年 12 月 31 日（保存年限起算日，商業會計法第 38 條；值由 {@link RetentionPolicy} 承載）。 */
     public static LocalDate fiscalYearEnd(int fiscalYear) {
-        return LocalDate.of(fiscalYear, 12, 31);
+        return RetentionPolicy.fiscalYearEnd(fiscalYear);
     }
 
-    /** 該資料類型的法定保存年數；未知類型拋錯（fail-closed，不預設 5 年）。 */
+    /**
+     * 該資料類型的法定保存年數；未知類型拋錯（fail-closed，不預設 5 年）。
+     * 年數值由 {@link RetentionPolicy} 承載（與 retention_policy 種子資料一致）。
+     */
     public int retentionYears(String dataType) {
-        try (Connection conn = DbManager.get()) {
-            return retentionYears(conn, dataType);
-        } catch (SQLException e) {
-            throw new BusinessException("查詢保存年限失敗: " + e.getMessage(), e);
+        try {
+            return RetentionPolicy.DEFAULT.retentionYears(dataType);
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
         }
-    }
-
-    private int retentionYears(Connection conn, String dataType) throws SQLException {
-        ensureTables(conn);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT retain_years FROM retention_policy WHERE data_type=?")) {
-            ps.setString(1, dataType);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    return rs.getInt(1);
-                }
-            }
-        }
-        throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
     }
 
     /**
@@ -174,9 +173,11 @@ public class RetentionPolicyService {
         if (asOf == null) {
             throw new BusinessException("asOf 不可為空");
         }
-        int years = retentionYears(dataType);
-        LocalDate expiry = fiscalYearEnd(fiscalYear).plusYears(years);
-        return asOf.isAfter(expiry);
+        try {
+            return RetentionPolicy.DEFAULT.isEligible(dataType, fiscalYear, asOf);
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
+        }
     }
 
     /**
@@ -193,7 +194,11 @@ public class RetentionPolicyService {
 
     /** 屆滿日（fiscalYearEnd + 保存年數）；asOf 須嚴格晚於此日才合格。 */
     public LocalDate retentionExpiryDate(String dataType, int fiscalYear) {
-        return fiscalYearEnd(fiscalYear).plusYears(retentionYears(dataType));
+        try {
+            return RetentionPolicy.DEFAULT.expiryDate(dataType, fiscalYear);
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("未知資料類型，無法判定保存年限: " + dataType);
+        }
     }
 
     /**

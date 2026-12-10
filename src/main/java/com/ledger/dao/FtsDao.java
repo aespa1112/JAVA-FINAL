@@ -9,7 +9,15 @@ import java.util.List;
 
 public class FtsDao {
 
-    private final VoucherDao voucherDao = new VoucherDao();
+    private final VoucherDao voucherDao;
+
+    public FtsDao() {
+        this(new VoucherDao());
+    }
+
+    public FtsDao(VoucherDao voucherDao) {
+        this.voucherDao = voucherDao;
+    }
 
     public List<Voucher> search(String query) throws SQLException {
         try (Connection conn = DbManager.get()) {

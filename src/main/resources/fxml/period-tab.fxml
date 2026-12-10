@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.period.PeriodTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Button text="🔒 執行期末結帳（鎖定）" onAction="#onClosePeriod" styleClass="button-warning"/>
+        <Button text="🔓 反結帳（重新開啟）" onAction="#onReopenPeriod" styleClass="button-secondary"/>
+        <Button text="📅 年度結帳分錄" onAction="#onYearEndClose" styleClass="button-warning"/>
+        <Button text="年度反結帳" onAction="#onYearEndReopen" styleClass="button-secondary"/>
+        <Button text="期初餘額匯入" onAction="#onImportOpening" styleClass="button-secondary"/>
+        <Button text="重新整理" onAction="#loadPeriods" styleClass="button-secondary"/>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Label text="結帳鎖定後該期間將嚴格禁止新增或更動憑證（資料庫觸發器自動保護）" style="-fx-text-fill: #b45309; -fx-font-weight: bold;"/>
+    </HBox>
+    <TableView fx:id="periodTable" VBox.vgrow="ALWAYS">
+        <columns>
+            <TableColumn fx:id="colPeriodYear" text="年度" prefWidth="120"/>
+            <TableColumn fx:id="colPeriodMonth" text="月份" prefWidth="150"/>
+            <TableColumn fx:id="colPeriodStatus" text="期間狀態" prefWidth="200"/>
+        </columns>
+    </TableView>
+</VBox>

@@ -86,8 +86,17 @@ public class AttachmentService {
         }
     }
 
-    private final AuditDao auditDao = new AuditDao();
-    private final RetentionPolicyService retentionService = new RetentionPolicyService();
+    private final AuditDao auditDao;
+    private final RetentionPolicyService retentionService;
+
+    public AttachmentService() {
+        this(new AuditDao(), new RetentionPolicyService());
+    }
+
+    public AttachmentService(AuditDao auditDao, RetentionPolicyService retentionService) {
+        this.auditDao = auditDao;
+        this.retentionService = retentionService;
+    }
 
     public void ensureTable(Connection conn) throws SQLException {
         try (Statement st = conn.createStatement()) {

@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.report.ReportTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="查詢區間:"/>
+        <DatePicker fx:id="reportStartDatePicker" promptText="開始日期" prefWidth="130"/>
+        <Label text="至"/>
+        <DatePicker fx:id="reportEndDatePicker" promptText="結束日期" prefWidth="130"/>
+        <Button text="產生報表" onAction="#loadReports" styleClass="button"/>
+        <Button text="匯出試算表 CSV" onAction="#onExportReportCsv" styleClass="button-success"/>
+        <Button text="匯出試算表 Excel" onAction="#onExportReportXlsx" styleClass="button-success"/>
+        <Button text="報表勾稽檢查" onAction="#onReconcileReports" styleClass="button-secondary"/>
+    </HBox>
+
+    <TabPane VBox.vgrow="ALWAYS" tabClosingPolicy="UNAVAILABLE">
+        <Tab text="試算表">
+            <TableView fx:id="tbTable">
+                <columns>
+                    <TableColumn fx:id="colTbCode" text="科目代碼" prefWidth="110"/>
+                    <TableColumn fx:id="colTbName" text="科目名稱" prefWidth="220"/>
+                    <TableColumn fx:id="colTbType" text="類別" prefWidth="120"/>
+                    <TableColumn fx:id="colTbDebit" text="借方合計" prefWidth="150" styleClass="money-cell"/>
+                    <TableColumn fx:id="colTbCredit" text="貸方合計" prefWidth="150" styleClass="money-cell"/>
+                    <TableColumn fx:id="colTbNet" text="淨餘額" prefWidth="150" styleClass="money-cell"/>
+                </columns>
+            </TableView>
+        </Tab>
+        <Tab text="資產負債表">
+            <TableView fx:id="bsTable">
+                <columns>
+                    <TableColumn fx:id="colBsSection" text="報表分類" prefWidth="150"/>
+                    <TableColumn fx:id="colBsCode" text="代號" prefWidth="120"/>
+                    <TableColumn fx:id="colBsName" text="會計科目" prefWidth="280"/>
+                    <TableColumn fx:id="colBsAmount" text="金額" prefWidth="180" styleClass="money-cell"/>
+                </columns>
+            </TableView>
+        </Tab>
+        <Tab text="損益表">
+            <TableView fx:id="isTable">
+                <columns>
+                    <TableColumn fx:id="colIsSection" text="報表分類" prefWidth="180"/>
+                    <TableColumn fx:id="colIsCode" text="代號" prefWidth="120"/>
+                    <TableColumn fx:id="colIsName" text="會計項目" prefWidth="280"/>
+                    <TableColumn fx:id="colIsAmount" text="本期金額" prefWidth="180" styleClass="money-cell"/>
+                </columns>
+            </TableView>
+        </Tab>
+        <Tab text="權益變動表">
+            <TableView fx:id="eqTable">
+                <columns>
+                    <TableColumn fx:id="colEqSection" text="報表分類" prefWidth="150"/>
+                    <TableColumn fx:id="colEqCode" text="代號" prefWidth="120"/>
+                    <TableColumn fx:id="colEqName" text="項目" prefWidth="280"/>
+                    <TableColumn fx:id="colEqAmount" text="金額" prefWidth="180" styleClass="money-cell"/>
+                </columns>
+            </TableView>
+        </Tab>
+        <Tab text="現金流量表">
+            <TableView fx:id="cfTable">
+                <columns>
+                    <TableColumn fx:id="colCfSection" text="活動分類" prefWidth="150"/>
+                    <TableColumn fx:id="colCfCode" text="代號" prefWidth="120"/>
+                    <TableColumn fx:id="colCfName" text="項目" prefWidth="300"/>
+                    <TableColumn fx:id="colCfAmount" text="金額" prefWidth="180" styleClass="money-cell"/>
+                </columns>
+            </TableView>
+        </Tab>
+        <Tab text="總分類帳">
+            <VBox spacing="8" style="-fx-padding: 8px;">
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="選取科目:"/>
+                    <ComboBox fx:id="glAccountCombo" prefWidth="280" onAction="#loadReports"/>
+                </HBox>
+                <TableView fx:id="glTable" VBox.vgrow="ALWAYS">
+                    <columns>
+                        <TableColumn fx:id="colGlDate" text="憑證日期" prefWidth="110"/>
+                        <TableColumn fx:id="colGlVoucherNo" text="傳票編號" prefWidth="130"/>
+                        <TableColumn fx:id="colGlSummary" text="傳票摘要" prefWidth="240"/>
+                        <TableColumn fx:id="colGlMemo" text="分錄備註" prefWidth="180"/>
+                        <TableColumn fx:id="colGlDebit" text="借方金額" prefWidth="130" styleClass="money-cell"/>
+                        <TableColumn fx:id="colGlCredit" text="貸方金額" prefWidth="130" styleClass="money-cell"/>
+                        <TableColumn fx:id="colGlBalance" text="累積餘額" prefWidth="140" styleClass="money-cell"/>
+                    </columns>
+                </TableView>
+            </VBox>
+        </Tab>
+    </TabPane>
+</VBox>

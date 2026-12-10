@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.voucher.VoucherTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="查帳檢索:"/>
+        <TextField fx:id="ftsField" promptText="輸入摘要關鍵字（如：設備、伺服器、文具、差旅...）" onAction="#onFtsSearch" prefWidth="350"/>
+        <Button text="🔍 立即檢索" onAction="#onFtsSearch" styleClass="button"/>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Label text="技術特色：SQLite 全文索引，毫秒級中文搜尋" style="-fx-text-fill: #2563eb; -fx-font-weight: bold;"/>
+    </HBox>
+    <TableView fx:id="ftsTable" VBox.vgrow="ALWAYS">
+        <columns>
+            <TableColumn fx:id="colFtsDate" text="憑證日期" prefWidth="110"/>
+            <TableColumn fx:id="colFtsNo" text="傳票編號" prefWidth="140"/>
+            <TableColumn fx:id="colFtsSummary" text="摘要內容" prefWidth="420"/>
+            <TableColumn fx:id="colFtsStatus" text="過帳狀態" prefWidth="100"/>
+            <TableColumn fx:id="colFtsAmount" text="傳票金額" prefWidth="140" styleClass="money-cell"/>
+        </columns>
+    </TableView>
+</VBox>

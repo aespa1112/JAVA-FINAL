@@ -2,6 +2,7 @@ package com.ledger.service;
 
 import com.ledger.config.DbManager;
 import com.ledger.dao.AccountDao;
+import com.ledger.dao.AccountQueryService;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.Account;
 import com.ledger.model.Voucher;
@@ -75,14 +76,14 @@ public static final String DEFAULT_PAYABLE_CODE = "2122";
 /** 應收帳款（種子科目表已有），預設應計收入借方。 */
 public static final String DEFAULT_RECEIVABLE_CODE = "1122";
 
-private final VoucherService voucherService;
-private final AccountDao accountDao;
+private final VoucherCommandService voucherService;
+private final AccountQueryService accountDao;
 
 public AdjustmentService() {
 this(new VoucherService(), new AccountDao());
 }
 
-public AdjustmentService(VoucherService voucherService, AccountDao accountDao) {
+public AdjustmentService(VoucherCommandService voucherService, AccountQueryService accountDao) {
 this.voucherService = voucherService;
 this.accountDao = accountDao;
 }
@@ -386,6 +387,66 @@ long amount = BigDecimal.valueOf(receivableBalanceMinor)
 return createBadDebtAllowanceDraft(voucherDate, maker, amount, badDebtExpenseCode, allowanceCode);
 }
 
+/**
+* 以指定金額建立折舊／折舊迴轉調整分錄草稿（兩行分錄，借／貸科目由呼叫端指定）。
+*
+* <p>供 {@code FixedAssetService.changeUsefulLife} 的追補／迴轉分錄使用：
+* 追補提列時借 折舊費用、貸 累計折舊；迴轉時借 累計折舊、貸 折舊費用。
+* 與 {@link #createDepreciationDraft} 不同，本方法不重算直線法月折舊、
+* 不做「已提足」上限檢查——金額由呼叫端依新耐用年限重算後傳入。
+* 摘要含資產編號，故過帳後會計入
+* {@link #accumulatedDepreciationPosted} 的已提列累計數，後續每月折舊的
+* 上限控管保持一致。</p>
+*
+* @param amountMinor 分錄金額（分），須 &gt; 0
+* @param description 分錄說明（寫入摘要）
+*/
+public Voucher createDepreciationAmountDraft(String voucherDate, String maker,
+String assetCode, long amountMinor,
+String debitCode, String creditCode, String description) {
+try (Connection conn = DbManager.get()) {
+boolean originAutoCommit = conn.getAutoCommit();
+conn.setAutoCommit(false);
+try {
+Voucher created = createDepreciationAmountDraft(conn, voucherDate, maker,
+assetCode, amountMinor, debitCode, creditCode, description);
+conn.commit();
+return created;
+} catch (Exception e) {
+conn.rollback();
+if (e instanceof BusinessException be) {
+throw be;
+}
+throw new BusinessException("建立折舊調整分錄草稿失敗: " + e.getMessage(), e);
+} finally {
+conn.setAutoCommit(originAutoCommit);
+}
+} catch (SQLException e) {
+throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+}
+}
+
+/**
+* {@link #createDepreciationAmountDraft(String, String, String, long, String, String, String)}
+* 的共用 Connection 版本：不管理交易，供需在同一交易內同時異動資產主檔的
+* 流程（如耐用年限變更）使用，交易邊界由呼叫端負責。
+*/
+public Voucher createDepreciationAmountDraft(Connection conn, String voucherDate, String maker,
+String assetCode, long amountMinor,
+String debitCode, String creditCode, String description) {
+requirePositiveAmount(amountMinor);
+Account debit = requireAccount(debitCode, "借方科目");
+Account credit = requireAccount(creditCode, "貸方科目");
+String assetLabel = (assetCode == null || assetCode.isBlank())? "": "（資產編號：" + assetCode.trim() + "）";
+String summary = ADJUSTMENT_SUMMARY_PREFIX + nullSafe(description) + assetLabel
++ " " + MoneyUtil.format(amountMinor) + " 元";
+List<VoucherEntry> entries = List.of(
+new VoucherEntry(1, debit.id(), "調整：借 " + debit.code(), amountMinor, 0),
+new VoucherEntry(2, credit.id(), "調整：貸 " + credit.code(), 0, amountMinor)
+);
+return voucherService.createDraft(conn, requireDate(voucherDate), summary, maker, entries);
+}
+
 // =========================================================================
 // 最小固定資產登記簿（主檔；供折舊按資產編號提列與上限控管）
 // =========================================================================
@@ -456,7 +517,13 @@ throw new BusinessException("查詢固定資產登記簿失敗: " + e.getMessage
 }
 }
 
-/** 建表（若不存在）：與 MIGRATION-v4-adjust-eas.sql 相同定義，冪等。 */
+/** 建表（若不存在）：與 MIGRATION-v5-fixed-assets.sql／schema.sql 相同定義，冪等。
+* 既有表不因 CREATE TABLE IF NOT EXISTS 而改變，故再以 safeAddColumn
+* 逐一補上 v5 新增欄位（disposal_date／disposal_proceeds_minor／
+* retired_date／disposal_voucher_id）。注意：status CHECK 擴充為
+* ('ACTIVE','DISPOSED','RETIRED') 無法以 ADD COLUMN 完成，舊表須經
+* DbManager.migrateToV5 重建；本方法不重建表（新建庫由 schema.sql 直接
+* 建立正確定義；舊庫升級走 migrateSchema 的 v5 分支）。 */
 public static void ensureFixedAssetTable(Connection conn) throws SQLException {
 try (PreparedStatement ps = conn.prepareStatement(
 "CREATE TABLE IF NOT EXISTS fixed_assets ("
@@ -469,9 +536,44 @@ try (PreparedStatement ps = conn.prepareStatement(
 + "accumulated_depreciation_account_code TEXT NOT NULL, "
 + "depreciation_expense_account_code TEXT NOT NULL, "
 + "start_date TEXT NOT NULL, "
-+ "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED'))"
++ "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISPOSED','RETIRED')), "
++ "disposal_date TEXT, "
++ "disposal_proceeds_minor INTEGER, "
++ "retired_date TEXT, "
++ "disposal_voucher_id INTEGER REFERENCES vouchers(id)"
 + ")")) {
 ps.execute();
+}
+safeAddColumn(conn, "fixed_assets", "disposal_date", "TEXT");
+safeAddColumn(conn, "fixed_assets", "disposal_proceeds_minor", "INTEGER");
+safeAddColumn(conn, "fixed_assets", "retired_date", "TEXT");
+safeAddColumn(conn, "fixed_assets", "disposal_voucher_id", "INTEGER REFERENCES vouchers(id)");
+}
+
+/** 與 YearEndSchema.safeAddColumn 相同模式：欄位不存在時才 ALTER TABLE 補欄。 */
+private static void safeAddColumn(Connection conn, String table, String column, String definition) throws SQLException {
+java.util.Set<String> cols = new java.util.HashSet<>();
+try (java.sql.Statement st = conn.createStatement();
+java.sql.ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+while (rs.next()) {
+cols.add(rs.getString("name").toLowerCase());
+}
+}
+if (!cols.contains(column.toLowerCase())) {
+try (java.sql.Statement st = conn.createStatement()) {
+st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+} catch (SQLException e) {
+java.util.Set<String> recheck = new java.util.HashSet<>();
+try (java.sql.Statement st = conn.createStatement();
+java.sql.ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+while (rs.next()) {
+recheck.add(rs.getString("name").toLowerCase());
+}
+}
+if (!recheck.contains(column.toLowerCase())) {
+throw new SQLException("資料表 [" + table + "] 結構升級失敗，無法新增欄位 [" + column + "]: " + e.getMessage(), e);
+}
+}
 }
 }
 }

@@ -2,12 +2,14 @@ package com.ledger.service;
 
 import com.ledger.config.DbManager;
 import com.ledger.dao.AccountDao;
+import com.ledger.dao.AccountQueryService;
 import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.Account;
 import com.ledger.model.FiscalPeriod;
 import com.ledger.model.Voucher;
 import com.ledger.model.VoucherEntry;
+import com.ledger.policy.TaxPolicy;
 import com.ledger.util.MoneyUtil;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -25,7 +27,8 @@ import java.util.Optional;
  * 本系統採「含稅價內含」制：對外報價／收款金額為含稅總額，入帳時必須拆分
  * 為未稅淨額與營業稅額，銷貨收入絕對不得以含稅總額入帳。</p>
  *
- * <p>拆分公式（四捨五入至分，HALF_UP，與 {@link MoneyUtil} 一致）：</p>
+ * <p>拆分公式（四捨五入至分，HALF_UP，與 {@link MoneyUtil} 一致）由
+ * {@link TaxPolicy} 承載，本服務僅委派計算：</p>
  * <pre>
  *   營業稅額 = 含稅總額 × 5 / 105（四捨五入至分）
  *   未稅淨額 = 含稅總額 − 營業稅額
@@ -46,12 +49,10 @@ import java.util.Optional;
  */
 public class TaxService {
 
-    /** 營業稅稅率 5%（營業稅法第 10 條）。 */
-    public static final BigDecimal VAT_RATE = new BigDecimal("0.05");
-    /** 含稅價拆分分母：100 + 5 = 105。 */
-    private static final BigDecimal GROSS_DIVISOR = new BigDecimal("105");
-    private static final BigDecimal VAT_NUMERATOR = new BigDecimal("5");
-    private static final int SCALE = 2;
+    /** 營業稅稅率 5%（營業稅法第 10 條；值由 {@link TaxPolicy} 承載）。 */
+    public static final BigDecimal VAT_RATE = TaxPolicy.VAT_RATE;
+    /** 金額小數位數：分（值由 {@link TaxPolicy} 承載）。 */
+    private static final int SCALE = TaxPolicy.SCALE;
 
     /** 預設銷貨收入科目。 */
     public static final String DEFAULT_REVENUE_CODE = "4101";
@@ -66,15 +67,15 @@ public class TaxService {
     /** 應付營業稅科目（申報後淨應納稅額）。 */
     public static final String VAT_PAYABLE_CODE = "2127";
 
-    private final AccountDao accountDao;
+    private final AccountQueryService accountDao;
     private final FiscalPeriodDao periodDao;
-    private final VoucherService voucherService;
+    private final VoucherCommandService voucherService;
 
     public TaxService() {
         this(new AccountDao(), new FiscalPeriodDao(), new VoucherService());
     }
 
-    public TaxService(AccountDao accountDao, FiscalPeriodDao periodDao, VoucherService voucherService) {
+    public TaxService(AccountQueryService accountDao, FiscalPeriodDao periodDao, VoucherCommandService voucherService) {
         this.accountDao = accountDao;
         this.periodDao = periodDao;
         this.voucherService = voucherService;
@@ -108,11 +109,10 @@ public class TaxService {
         if (gross.compareTo(BigDecimal.ZERO) <= 0) {
             throw new BusinessException(label + "必須大於零，實際為: " + grossAmount);
         }
-        // 稅額 = 含稅總額 × 5 / 105，四捨五入至分；淨額 = 總額 − 稅額（保證加總無差）。
-        BigDecimal vat = gross.multiply(VAT_NUMERATOR)
-                .divide(GROSS_DIVISOR, SCALE, RoundingMode.HALF_UP);
-        BigDecimal net = gross.subtract(vat);
-        return new TaxSplit(gross, net, vat);
+        // 拆分計算委派 TaxPolicy（稅額 = 含稅總額 × 5 / 105，HALF_UP 至分；
+        // 淨額 = 總額 − 稅額，保證加總無差）。
+        TaxPolicy.Split s = TaxPolicy.DEFAULT.split(gross);
+        return new TaxSplit(s.grossAmount(), s.netAmount(), s.vatAmount());
     }
 
     /**
