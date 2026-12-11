@@ -9,18 +9,23 @@ import com.ledger.model.FiscalPeriod;
 import com.ledger.model.OperatorRole;
 import com.ledger.service.ClosingService;
 import com.ledger.service.OpeningBalanceService;
+import com.ledger.service.RetentionPolicyService;
 import com.ledger.service.YearEndClosingService;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.scene.control.Alert;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.DatePicker;
+import javafx.scene.control.Dialog;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextInputDialog;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
 
 /** 會計期間與結帳分頁。 */
 public class PeriodTabController {
@@ -37,6 +42,7 @@ private AuditDao auditDao;
 private ClosingService closingService;
 private YearEndClosingService yearEndClosingService;
 private OpeningBalanceService openingBalanceService;
+private RetentionPolicyService retentionService;
 
 public void setHost(TabHost host) {
 this.host = host;
@@ -49,6 +55,7 @@ auditDao = new AuditDao();
 closingService = new ClosingService(periodDao, auditDao);
 yearEndClosingService = new YearEndClosingService();
 openingBalanceService = new OpeningBalanceService();
+retentionService = new RetentionPolicyService();
 initPeriodColumns();
 }
 
@@ -250,4 +257,141 @@ host.showError("期初失敗", ex.getMessage());
 });
 });
 }
+
+    // ------------------------------------------------------------------
+    // 年度決算程序完成日（RetentionPolicyService.record/correct，寫入
+    // retention_closing；更正歷程留存於 annual_closing_completion_history）。
+    //
+    // 權限：UI 不另設角色檢查，直接把目前登入操作人傳給服務層，由服務層
+    // 以 SessionContext.resolveOperator + OperatorRole 強制 CHECKER；
+    // 非 CHECKER 時服務層拋 BusinessException，UI 以錯誤對話框呈現，
+    // 避免 UI 自訂檢查與服務層規則漂移。
+    // ------------------------------------------------------------------
+
+    /** 目前登入操作人（與 onYearEndClose 相同取法：登入者優先，否則取殼層操作人）。 */
+    private String currentOperator() {
+        return SessionContext.isLoggedIn() ? SessionContext.getUser() : host.getOperator();
+    }
+
+    /** 以對話框詢問會計年度；取消或非數字時回傳 empty。 */
+    private Optional<Integer> askFiscalYear(String title, String header) {
+        TextInputDialog yearDlg = new TextInputDialog(String.valueOf(LocalDate.now().getYear()));
+        yearDlg.setTitle(title);
+        yearDlg.setHeaderText(header);
+        yearDlg.setContentText("會計年度：");
+        Optional<String> input = yearDlg.showAndWait();
+        if (input.isEmpty() || input.get().trim().isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Integer.parseInt(input.get().trim()));
+        } catch (NumberFormatException e) {
+            host.showError("輸入錯誤", "會計年度須為數字，例如 2026");
+            return Optional.empty();
+        }
+    }
+
+    /** 以 DatePicker 對話框詢問日期；取消或未選時回傳 empty。 */
+    private Optional<LocalDate> askDate(String title, String header, LocalDate defaultDate) {
+        Dialog<LocalDate> dlg = new Dialog<>();
+        dlg.setTitle(title);
+        dlg.setHeaderText(header);
+        dlg.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+        DatePicker picker = new DatePicker(defaultDate);
+        dlg.getDialogPane().setContent(picker);
+        dlg.setResultConverter(b -> b == ButtonType.OK ? picker.getValue() : null);
+        return dlg.showAndWait();
+    }
+
+    /** 查詢某年度已登錄的決算程序完成日（未登錄者提示預設起算日）。 */
+    @FXML
+    public void onQueryClosingCompletion() {
+        askFiscalYear("查詢決算完成日", "查詢某會計年度已登錄的決算程序辦理終了日").ifPresent(year -> {
+            try {
+                LocalDate recorded = retentionService.getAnnualClosingCompletionDate(year);
+                if (recorded != null) {
+                    host.showInfo("決算完成日",
+                            String.format("%d 年度決算程序辦理終了日：%s\n（保存年限自該日起算）", year, recorded));
+                } else {
+                    host.showInfo("決算完成日",
+                            String.format("%d 年度尚未登錄決算完成日。\n未登錄時保存起算預設為次年 6 月 30 日（%d-06-30）。",
+                                    year, year + 1));
+                }
+            } catch (Exception e) {
+                host.showError("查詢失敗", e.getMessage());
+            }
+        });
+    }
+
+    /** 登記某年度的決算程序完成日（CHECKER-only，由服務層強制）。 */
+    @FXML
+    public void onRecordClosingCompletion() {
+        askFiscalYear("登記決算完成日", "登記年度決算程序辦理終了日（僅會計師 CHECKER）").ifPresent(year -> {
+            askDate("登記決算完成日", year + " 年度決算程序辦理終了日（不得早於 " + year + "-12-31）",
+                    LocalDate.of(year + 1, 6, 30)).ifPresent(date -> {
+                try {
+                    retentionService.recordAnnualClosingCompletion(year, date, currentOperator());
+                    host.showInfo("登記完成",
+                            String.format("%d 年度決算程序辦理終了日已登錄：%s\n保存年限自該日起算。", year, date));
+                    host.refreshAudits();
+                } catch (Exception e) {
+                    host.showError("登記失敗", e.getMessage());
+                }
+            });
+        });
+    }
+
+    /** 更正已登錄的決算完成日（僅能往後、須附理由；CHECKER-only，由服務層強制）。 */
+    @FXML
+    public void onCorrectClosingCompletion() {
+        askFiscalYear("更正決算完成日", "更正已登錄的決算完成日（僅會計師 CHECKER，僅能往後延、須附理由）").ifPresent(year -> {
+            askDate("更正決算完成日", year + " 年度更正後決算程序辦理終了日（不得早於原登錄日）",
+                    LocalDate.of(year + 1, 6, 30)).ifPresent(newDate -> {
+                TextInputDialog reasonDlg = new TextInputDialog();
+                reasonDlg.setTitle("更正決算完成日");
+                reasonDlg.setHeaderText("更正原因（必填，將留存於更正歷程）");
+                reasonDlg.setContentText("原因：");
+                reasonDlg.showAndWait().ifPresent(reason -> {
+                    if (reason.trim().isEmpty()) {
+                        host.showWarn("已取消", "更正決算完成日必須填寫原因");
+                        return;
+                    }
+                    try {
+                        var corrected = retentionService.correctAnnualClosingCompletion(
+                                year, newDate, reason.trim(), currentOperator());
+                        host.showInfo("更正完成",
+                                String.format("%d 年度決算完成日已更正：%s → %s\n原因：%s\n（歷程已留存）",
+                                        year, corrected.oldCompletionDate(), corrected.newCompletionDate(),
+                                        corrected.reason()));
+                        host.refreshAudits();
+                    } catch (Exception e) {
+                        host.showError("更正失敗", e.getMessage());
+                    }
+                });
+            });
+        });
+    }
+
+    /** 查看某年度決算完成日的更正歷程。 */
+    @FXML
+    public void onListClosingCorrections() {
+        askFiscalYear("決算完成日更正歷程", "查看某會計年度決算完成日的更正歷程").ifPresent(year -> {
+            try {
+                var history = retentionService.listClosingCorrections(year);
+                if (history.isEmpty()) {
+                    host.showInfo("更正歷程", year + " 年度無決算完成日更正紀錄。");
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                for (var c : history) {
+                    sb.append(String.format("#%d　%s → %s\n　原因：%s\n　更正人：%s　時間：%s\n",
+                            c.id(), c.oldCompletionDate(), c.newCompletionDate(),
+                            c.reason(), c.correctedBy(), c.correctedAt()));
+                }
+                host.showInfo("更正歷程", year + " 年度決算完成日更正歷程（共 " + history.size() + " 筆）：\n\n" + sb);
+            } catch (Exception e) {
+                host.showError("查詢失敗", e.getMessage());
+            }
+        });
+    }
 }

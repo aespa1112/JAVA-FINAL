@@ -717,4 +717,124 @@ public class FixedAssetTest {
                 "殘值為負應拒絕");
         assertTrue(fixedAssetService.findByCode("FA-104").isEmpty(), "驗證失敗不得留下主檔");
     }
+
+    // =========================================================================
+    // F24–F28：Batch B（正確性）——資產編號 LIKE 誤計與重複提列防線
+    // =========================================================================
+
+    @Test
+    @DisplayName("F24: 資產編號前綴不得誤計——FA-001 不計 FA-0010 的折舊；萬用字元須跳脫")
+    void testF24_AssetCodePrefixNoCrossCount() {
+        // 第一組：FA-001／FA-0010，僅提列 FA-0010
+        acquireStandardAsset("FA-001");
+        acquireStandardAsset("FA-0010");
+        postMonthlyDepreciation("FA-0010", "2026-02-01");
+        assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA-001", ACC_DEP_ACCOUNT),
+                "FA-001 未提列，FA-0010 的折舊不得誤計入 FA-001");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-0010", ACC_DEP_ACCOUNT),
+                "FA-0010 的折舊應正確計入");
+
+        // 第二組：FA-002／FA-0020，僅提列 FA-0020
+        acquireStandardAsset("FA-002");
+        acquireStandardAsset("FA-0020");
+        postMonthlyDepreciation("FA-0020", "2026-02-01");
+        assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA-002", ACC_DEP_ACCOUNT),
+                "FA-002 未提列，FA-0020 的折舊不得誤計入 FA-002");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-0020", ACC_DEP_ACCOUNT));
+
+        // 萬用字元跳脫：FA_005 的底線在 LIKE 為萬用字元，未跳脫會誤 match FA-005
+        acquireStandardAsset("FA-005");
+        acquireStandardAsset("FA_005");
+        postMonthlyDepreciation("FA-005", "2026-02-01");
+        assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA_005", ACC_DEP_ACCOUNT),
+                "FA_005 未提列，FA-005 的折舊不得因底線萬用字元誤計入 FA_005");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-005", ACC_DEP_ACCOUNT));
+        postMonthlyDepreciation("FA_005", "2026-03-01");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA_005", ACC_DEP_ACCOUNT),
+                "FA_005 三月折舊應正確計入");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-005", ACC_DEP_ACCOUNT),
+                "FA-005 的累計數不應被 FA_005 的提列影響");
+    }
+
+    @Test
+    @DisplayName("F25: 處分 true-up 仍正確——處分 FA-0010 不影響 FA-001 的累計數，處分後 FA-0010 累計歸零")
+    void testF25_DisposalTrueUpNoCrossCount() {
+        acquireStandardAsset("FA-001");
+        acquireStandardAsset("FA-0010");
+        postMonthlyDepreciation("FA-001", "2026-02-01");
+        postMonthlyDepreciation("FA-0010", "2026-02-01");
+
+        // 2026-04-01 處分 FA-0010：理論累計 30,000（3 個月），已過帳 10,000，
+        // 補提 20,000；價金 100,000＋理論累計 30,000－成本 120,000＝利益 10,000
+        Voucher draft = fixedAssetService.disposeAsset("FA-0010", "2026-04-01", 100_000L, "Amy");
+        assertTrue(draft.isBalanced());
+        assertEquals(100_000L, entryOf(draft, CASH_ACCOUNT).debitMinor());
+        assertEquals(10_000L, entryOf(draft, ACC_DEP_ACCOUNT).debitMinor());
+        assertEquals(20_000L, entryOf(draft, DEP_EXP_ACCOUNT).debitMinor(),
+                "漏提的 20,000 應以折舊費用補提");
+        assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
+        assertEquals(10_000L, entryOf(draft, GAIN_ACCOUNT).creditMinor());
+
+        voucherService.post(draft.id(), "Bob");
+        assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA-0010", ACC_DEP_ACCOUNT),
+                "處分過帳後 FA-0010 的累計折舊應歸零（處分分錄沖銷已提列數）");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-001", ACC_DEP_ACCOUNT),
+                "處分 FA-0010 不得影響 FA-001 的累計數");
+    }
+
+    @Test
+    @DisplayName("F26: 同一資產同月重複提列應拒絕——草稿建立與過帳兩道防線皆攔截")
+    void testF26_DuplicateMonthlyDepreciationRejected() {
+        // 草稿防線：二月已過帳後，同月再建草稿即拒絕
+        acquireStandardAsset("FA-110");
+        postMonthlyDepreciation("FA-110", "2026-02-01");
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                fixedAssetService.depreciateAsset("2026-02-15", "Amy", "FA-110"));
+        assertTrue(be.getMessage().contains("重複提列"), "拒絕訊息應指明重複提列，實際訊息: " + be.getMessage());
+
+        // 過帳防線：兩張三月草稿皆在未過帳狀態下建立，過帳第一張後第二張須被攔截
+        acquireStandardAsset("FA-111");
+        Voucher first = fixedAssetService.depreciateAsset("2026-03-01", "Amy", "FA-111");
+        Voucher second = fixedAssetService.depreciateAsset("2026-03-05", "Amy", "FA-111");
+        voucherService.post(first.id(), "Bob");
+        BusinessException be2 = assertThrows(BusinessException.class, () ->
+                voucherService.post(second.id(), "Bob"));
+        assertTrue(be2.getMessage().contains("重複提列"), "過帳時拒絕訊息應指明重複提列，實際訊息: " + be2.getMessage());
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-111", ACC_DEP_ACCOUNT),
+                "第二張被攔截後累計數應仍為第一張的 10,000");
+    }
+
+    @Test
+    @DisplayName("F27: 不同月份提列應放行——二月、三月各一張皆可過帳")
+    void testF27_DifferentMonthDepreciationAllowed() {
+        acquireStandardAsset("FA-112");
+        postMonthlyDepreciation("FA-112", "2026-02-01", "2026-03-01");
+        assertEquals(20_000L, adjustmentService.accumulatedDepreciationPosted("FA-112", ACC_DEP_ACCOUNT));
+    }
+
+    @Test
+    @DisplayName("F28: 作廢或沖銷後的同月折舊不阻擋重提——VOID 草稿與已沖銷原分錄皆不計入")
+    void testF28_VoidedOrReversedDepreciationDoesNotBlock() {
+        // VOID：草稿作廢後從未過帳，同月重建草稿應放行
+        acquireStandardAsset("FA-113");
+        Voucher draft = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-113");
+        voucherService.voidDraft(draft.id(), "作廢測試", "Bob");
+        Voucher rebuilt = fixedAssetService.depreciateAsset("2026-02-15", "Amy", "FA-113");
+        voucherService.post(rebuilt.id(), "Bob");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-113", ACC_DEP_ACCOUNT));
+
+        // 沖銷：二月折舊過帳後以紅字沖銷（Bob 發起、David 過帳），同月重提應放行
+        acquireStandardAsset("FA-114");
+        Voucher feb = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-114");
+        voucherService.post(feb.id(), "Bob");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT));
+        Voucher reversal = voucherService.reverse(feb.id(), "二月折舊更正重提", "Bob");
+        voucherService.post(reversal.id(), "David");
+        assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT),
+                "已沖銷的折舊不應再計入已提列累計數");
+        Voucher retried = fixedAssetService.depreciateAsset("2026-02-20", "Amy", "FA-114");
+        voucherService.post(retried.id(), "Bob");
+        assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT),
+                "沖銷後重提的二月折舊應正確計入");
+    }
 }

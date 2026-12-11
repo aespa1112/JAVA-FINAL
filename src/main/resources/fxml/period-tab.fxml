@@ -16,6 +16,14 @@
         <Region HBox.hgrow="ALWAYS"/>
         <Label text="結帳鎖定後該期間將嚴格禁止新增或更動憑證（資料庫觸發器自動保護）" style="-fx-text-fill: #b45309; -fx-font-weight: bold;"/>
     </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="決算完成日（保存起算日）:"/>
+        <Button text="查詢決算完成日" onAction="#onQueryClosingCompletion" styleClass="button-secondary"/>
+        <Button text="登記決算完成日" onAction="#onRecordClosingCompletion" styleClass="button-warning"/>
+        <Button text="更正決算完成日" onAction="#onCorrectClosingCompletion" styleClass="button-warning"/>
+        <Button text="決算完成日更正歷程" onAction="#onListClosingCorrections" styleClass="button-secondary"/>
+        <Label text="登記／更正僅會計師（CHECKER）；未登錄時保存起算預設為次年 6 月 30 日" style="-fx-text-fill: #6b7280;"/>
+    </HBox>
     <TableView fx:id="periodTable" VBox.vgrow="ALWAYS">
         <columns>
             <TableColumn fx:id="colPeriodYear" text="年度" prefWidth="120"/>

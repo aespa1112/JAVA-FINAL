@@ -37,7 +37,9 @@ import java.util.Optional;
 * <li>這是「應計基礎的理論累計數」，假設每月折舊皆已按月提列；它不直接等於
 * 已過帳折舊傳票的合計（後者見
 * {@link AdjustmentService#accumulatedDepreciationPosted}，以傳票摘要含
-* 資產編號者為準）。兩者在每月折舊皆按時建立並過帳時一致；若有月份漏提
+* 資產編號「完整分隔標籤」（資產編號：FA-001）者為準，前綴相同編號不互相
+* 誤計；已被已過帳紅字沖銷沖銷的原分錄不計入）。兩者在每月折舊皆按時建立
+* 並過帳時一致；若有月份漏提
 * 或多提，處分／報廢分錄會在同一張傳票內先做差額 true-up：漏提時借記
 * 折舊費用（理論累計數 − 已過帳累計數）、累計折舊僅借記已過帳數；
 * 多提時貸記折舊費用迴轉超提數、累計折舊借記已過帳全數。如此處分後
@@ -226,6 +228,12 @@ continue;
 long posted = adjustmentService.accumulatedDepreciationPosted(
 asset.assetCode(), asset.accumulatedDepreciationAccountCode());
 if (depreciableBaseMinor(asset) - posted <= 0) {
+continue;
+}
+// 該資產本月已有已過帳折舊時跳過（與已提足者同列；否則批次會因單一資產
+// 的重複提列拒絕而整批失敗）。作廢或已沖銷的原分錄不計入，故不影響重提。
+if (adjustmentService.hasPostedMonthlyDepreciation(asset.assetCode(),
+requireDate(voucherDate, "折舊日期").substring(0, 7))) {
 continue;
 }
 created.add(adjustmentService.createDepreciationForAssetDraft(

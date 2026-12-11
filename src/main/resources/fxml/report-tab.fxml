@@ -16,6 +16,26 @@
         <Button text="匯出試算表 Excel" onAction="#onExportReportXlsx" styleClass="button-success"/>
         <Button text="報表勾稽檢查" onAction="#onReconcileReports" styleClass="button-secondary"/>
     </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="Excel 匯出:"/>
+        <Button text="匯出資產負債表 Excel" onAction="#onExportBalanceSheetXlsx" styleClass="button-success"/>
+        <Button text="匯出損益表 Excel" onAction="#onExportIncomeStatementXlsx" styleClass="button-success"/>
+        <Button text="匯出權益變動表 Excel" onAction="#onExportEquityChangesXlsx" styleClass="button-success"/>
+        <Button text="匯出現金流量表 Excel" onAction="#onExportCashFlowXlsx" styleClass="button-success"/>
+        <Button text="匯出總分類帳 Excel" onAction="#onExportGeneralLedgerXlsx" styleClass="button-success"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="比較期（上期）區間:"/>
+        <DatePicker fx:id="priorStartDatePicker" promptText="上期開始日期" prefWidth="130"/>
+        <Label text="至"/>
+        <DatePicker fx:id="priorEndDatePicker" promptText="上期結束日期" prefWidth="130"/>
+        <Label text="預設為去年同期，可自行調整；資產負債表僅用截止日"/>
+        <Button text="試算表比較期 Excel" onAction="#onExportTrialBalanceComparisonXlsx" styleClass="button-success"/>
+        <Button text="資負表比較期 Excel" onAction="#onExportBalanceSheetComparisonXlsx" styleClass="button-success"/>
+        <Button text="損益表比較期 Excel" onAction="#onExportIncomeStatementComparisonXlsx" styleClass="button-success"/>
+        <Button text="權益變動表比較期 Excel" onAction="#onExportEquityChangesComparisonXlsx" styleClass="button-success"/>
+        <Button text="現金流量表比較期 Excel" onAction="#onExportCashFlowComparisonXlsx" styleClass="button-success"/>
+    </HBox>
 
     <TabPane VBox.vgrow="ALWAYS" tabClosingPolicy="UNAVAILABLE">
         <Tab text="試算表">

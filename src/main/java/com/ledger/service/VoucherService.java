@@ -269,6 +269,14 @@ public class VoucherService implements VoucherCommandService {
                 }
             }
 
+            // 每月折舊重複提列防線（過帳時點的權威檢查）：同一資產同一月份已有
+            // 已過帳折舊時拒絕過帳，補上「先建兩張草稿、再逐張過帳」的缺口（草稿建立
+            // 時另一張尚未過帳，草稿檢查看不到它）。折舊專屬邏輯委派
+            // AdjustmentService.assertNoDuplicateMonthlyDepreciation，本方法本身
+            // 保持通用（非每月折舊分錄、未登記資產、追補／迴轉／處分分錄皆直接放行；
+            // 作廢或已被已過帳沖銷沖銷的原分錄不計入）。
+            AdjustmentService.assertNoDuplicateMonthlyDepreciation(conn, voucher);
+
             validateBalance(voucher.entries());
             validateAccountsUsable(conn, voucher.entries());
 
