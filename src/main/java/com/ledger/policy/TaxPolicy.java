@@ -62,15 +62,42 @@ public final class TaxPolicy {
     public static final TaxPolicy DEFAULT =
             new TaxPolicy(VAT_RATE, GROSS_DIVISOR, VAT_NUMERATOR, SCALE, ROUNDING);
 
+    /** 現行已查證規則的法規版本（regulation_versions 登記為 v1）。 */
+    public static final String DEFAULT_REGULATION_VERSION = "v1";
+
     private final BigDecimal vatRate;
     private final BigDecimal grossDivisor;
     private final BigDecimal vatNumerator;
     private final int scale;
     private final RoundingMode rounding;
+    /** 本政策所依據的法規版本（不可變；預設 "v1"，見 regulation_versions）。 */
+    private final String regulationVersion;
 
-    /** 以稅率／拆分分母／分子／小數位數／捨入模式建立政策。 */
+    /** 以稅率／拆分分母／分子／小數位數／捨入模式建立政策（法規版本預設 "v1"）。 */
     public TaxPolicy(BigDecimal vatRate, BigDecimal grossDivisor, BigDecimal vatNumerator,
                      int scale, RoundingMode rounding) {
+        this(vatRate, grossDivisor, vatNumerator, scale, rounding, DEFAULT_REGULATION_VERSION);
+    }
+
+    /**
+     * 以指定稅率建立政策（供稅率版本查詢使用：拆分分母＝100×(1+稅率)、
+     * 分子＝100×稅率；例如稅率 0.05 → 分母 105、分子 5）。
+     * 法規版本預設 "v1"。
+     */
+    public static TaxPolicy forRate(BigDecimal rate) {
+        if (rate == null) {
+            throw new IllegalArgumentException("稅率不可為空");
+        }
+        BigDecimal hundred = new BigDecimal("100");
+        return new TaxPolicy(rate,
+                hundred.multiply(BigDecimal.ONE.add(rate)),
+                hundred.multiply(rate),
+                SCALE, ROUNDING);
+    }
+
+    /** 以稅率／拆分分母／分子／小數位數／捨入模式／法規版本建立政策。 */
+    public TaxPolicy(BigDecimal vatRate, BigDecimal grossDivisor, BigDecimal vatNumerator,
+                     int scale, RoundingMode rounding, String regulationVersion) {
         if (vatRate == null || vatRate.compareTo(BigDecimal.ZERO) <= 0
                 || vatRate.compareTo(BigDecimal.ONE) >= 0) {
             throw new IllegalArgumentException("營業稅稅率必須介於 0 與 1 之間");
@@ -87,15 +114,24 @@ public final class TaxPolicy {
         if (rounding == null) {
             throw new IllegalArgumentException("捨入模式不可為空");
         }
+        if (regulationVersion == null || regulationVersion.isBlank()) {
+            throw new IllegalArgumentException("法規版本不可為空");
+        }
         this.vatRate = vatRate;
         this.grossDivisor = grossDivisor;
         this.vatNumerator = vatNumerator;
         this.scale = scale;
         this.rounding = rounding;
+        this.regulationVersion = regulationVersion.trim();
     }
 
     public BigDecimal vatRate() {
         return vatRate;
+    }
+
+    /** 本政策所依據的法規版本（預設 "v1"）。 */
+    public String regulationVersion() {
+        return regulationVersion;
     }
 
     public BigDecimal grossDivisor() {

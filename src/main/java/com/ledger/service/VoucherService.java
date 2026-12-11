@@ -12,6 +12,7 @@ import com.ledger.model.Account;
 import com.ledger.model.FiscalPeriod;
 import com.ledger.model.OperatorRole;
 import com.ledger.model.Voucher;
+import com.ledger.model.Voucher.VoucherKind;
 import com.ledger.model.VoucherEntry;
 import java.math.BigDecimal;
 import java.sql.Connection;
@@ -19,8 +20,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 public class VoucherService implements VoucherCommandService {
 
@@ -28,6 +32,343 @@ public class VoucherService implements VoucherCommandService {
     private final FiscalPeriodDao periodDao;
     private final AuditDao auditDao;
     private final AccountQueryService accountDao;
+
+    private static final DateTimeFormatter SIGNED_AT_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    /** 傳票簽核紀錄（voucher_signatures 表一列；role 為 PREPARER／REVIEWER／APPROVER）。 */
+    public record Signature(long id, long voucherId, String signerName, String role, String signedAt) {}
+
+    /** 必要附件規則（system_meta：attachment_rule_mode／types／threshold_minor）。 */
+    public record AttachmentRule(String mode, List<String> types, long thresholdMinor) {}
+
+    // ---- system_meta 通用讀寫（company_name、attachment_rule_* 共用） ----
+
+    private static String getMetaValue(Connection conn, String key, String defaultValue) throws SQLException {
+        DbManager.ensureSystemTables(conn);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT meta_value FROM system_meta WHERE meta_key = ?")) {
+            ps.setString(1, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getString(1);
+                }
+            }
+        }
+        return defaultValue;
+    }
+
+    private static void setMetaValue(Connection conn, String key, String value) throws SQLException {
+        DbManager.ensureSystemTables(conn);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT INTO system_meta (meta_key, meta_value) VALUES (?, ?) " +
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value")) {
+            ps.setString(1, key);
+            ps.setString(2, value == null ? "" : value);
+            ps.executeUpdate();
+        }
+    }
+
+    // ---- 公司名稱（商業會計處理準則第 6 條：記帳憑證應載明商業名稱） ----
+
+    /** 商業名稱（system_meta 鍵 company_name；未設定時為空字串）。 */
+    public String getCompanyName() {
+        try (Connection conn = DbManager.get()) {
+            return getMetaValue(conn, "company_name", "");
+        } catch (SQLException e) {
+            throw new BusinessException("讀取公司名稱設定失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 設定商業名稱。僅 CHECKER 可改；其餘角色唯讀（UI 亦將欄位設為唯讀）。
+     * 空字串表示清除設定。
+     */
+    public void setCompanyName(String companyName, String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        String norm = companyName == null ? "" : companyName.trim();
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                setMetaValue(conn, "company_name", norm);
+                auditDao.log(conn, "COMPANY_NAME_SET", "system_meta", null, normOp,
+                        null, "company_name=" + norm);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("設定公司名稱失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
+    }
+
+    // ---- 必要附件規則（商業會計處理準則第 7 條；設定見 docs/voucher-fields-note.md） ----
+
+    /** 讀取目前附件規則。預設：WARN 模式、適用種類為空（規則未啟用）、門檻 0 分。 */
+    public AttachmentRule getAttachmentRule() {
+        try (Connection conn = DbManager.get()) {
+            return getAttachmentRule(conn);
+        } catch (SQLException e) {
+            throw new BusinessException("讀取附件規則失敗: " + e.getMessage(), e);
+        }
+    }
+
+    public AttachmentRule getAttachmentRule(Connection conn) throws SQLException {
+        String mode = getMetaValue(conn, "attachment_rule_mode", "WARN");
+        if (!"WARN".equalsIgnoreCase(mode) && !"ENFORCE".equalsIgnoreCase(mode)) {
+            mode = "WARN";
+        }
+        String typesRaw = getMetaValue(conn, "attachment_rule_types", "");
+        List<String> types = new ArrayList<>();
+        if (typesRaw != null && !typesRaw.isBlank()) {
+            for (String t : typesRaw.split(",")) {
+                String trimmed = t.trim();
+                if (!trimmed.isEmpty()) {
+                    types.add(VoucherKind.fromName(trimmed).displayName());
+                }
+            }
+        }
+        long threshold = 0;
+        try {
+            threshold = Long.parseLong(getMetaValue(conn, "attachment_rule_threshold_minor", "0").trim());
+        } catch (NumberFormatException ignored) {
+            threshold = 0;
+        }
+        if (threshold < 0) {
+            threshold = 0;
+        }
+        return new AttachmentRule(mode.toUpperCase(), List.copyOf(types), threshold);
+    }
+
+    /**
+     * 設定必要附件規則。僅 CHECKER 可改。
+     * @param mode WARN（警告＋例外理由可過帳）或 ENFORCE（無附件一律拒絕過帳）
+     * @param types 適用傳票名稱清單（須為轉帳／收款／付款傳票之一；空清單表示規則未啟用）
+     * @param thresholdMinor 金額門檻（分；傳票借方總額達門檻才適用，預設 0）
+     */
+    public void setAttachmentRule(String mode, List<String> types, long thresholdMinor, String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        String normMode = (mode == null ? "WARN" : mode.trim().toUpperCase());
+        if (!"WARN".equals(normMode) && !"ENFORCE".equals(normMode)) {
+            throw new BusinessException("附件規則模式須為 WARN 或 ENFORCE: " + mode);
+        }
+        if (thresholdMinor < 0) {
+            throw new BusinessException("附件規則金額門檻不可為負數");
+        }
+        List<String> normTypes = new ArrayList<>();
+        if (types != null) {
+            for (String t : types) {
+                if (t == null || t.isBlank()) {
+                    continue;
+                }
+                VoucherKind kind = VoucherKind.fromName(t.trim());
+                // 拒絕無法對應三種法定種類的名稱，避免規則寫入後永遠比對不到。
+                if (!kind.displayName().equals(t.trim())) {
+                    throw new BusinessException("附件規則適用種類須為轉帳傳票、收款傳票或付款傳票之一: " + t);
+                }
+                if (!normTypes.contains(kind.displayName())) {
+                    normTypes.add(kind.displayName());
+                }
+            }
+        }
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                setMetaValue(conn, "attachment_rule_mode", normMode);
+                setMetaValue(conn, "attachment_rule_types", String.join(",", normTypes));
+                setMetaValue(conn, "attachment_rule_threshold_minor", String.valueOf(thresholdMinor));
+                auditDao.log(conn, "ATTACH_RULE_SET", "system_meta", null, normOp,
+                        null, "mode=" + normMode + "; types=" + String.join(",", normTypes)
+                                + "; thresholdMinor=" + thresholdMinor);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("設定附件規則失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
+    }
+
+    // ---- 登帳期限（商業會計法第 34 條：逐日登帳，最遲不得超過兩個月） ----
+
+    /**
+     * 登帳期限檢查適用起始日：2026 年 1 月 1 日（本期期初）。
+     * 此日之前的傳票日期視為歷史資料移轉，不溯及適用期限檢查——
+     * 否則 2026 年以前的歷史傳票（例如測試與移轉資料的 2020 年傳票）
+     * 將永遠無法過帳。2026 年 1 月 1 日之後的傳票一律受兩個月期限約束。
+     */
+    public static final LocalDate POSTING_DEADLINE_EFFECTIVE_DATE = LocalDate.of(2026, 1, 1);
+
+    /**
+     * 傳票日期是否已逾兩個月登帳期限（僅計「過去」逾期的情形）。
+     * 判定：voucherDate 早於 asOf 往前推兩個月之日（嚴格小於 asOf.minusMonths(2)）。
+     * 未來日期不視為逾期（法條針對「遲延登帳」，非未來日期）；恰滿兩個月當日不逾期。
+     * 生效日（2026-01-01）之前的傳票日期不溯及檢查。
+     */
+    public static boolean isOverdueForPosting(String voucherDate, LocalDate asOf) {
+        if (voucherDate == null || voucherDate.isBlank() || asOf == null) {
+            return false;
+        }
+        LocalDate date = LocalDate.parse(voucherDate.trim());
+        if (date.isBefore(POSTING_DEADLINE_EFFECTIVE_DATE)) {
+            return false;
+        }
+        return date.isBefore(asOf.minusMonths(2));
+    }
+
+    /** 以今天為基準日的逾期警告訊息；未逾期時回傳空 Optional。 */
+    public static Optional<String> postingDeadlineWarning(String voucherDate) {
+        return postingDeadlineWarning(voucherDate, LocalDate.now());
+    }
+
+    /** 供測試指定基準日的逾期警告訊息；未逾期時回傳空 Optional。 */
+    public static Optional<String> postingDeadlineWarning(String voucherDate, LocalDate asOf) {
+        if (!isOverdueForPosting(voucherDate, asOf)) {
+            return Optional.empty();
+        }
+        LocalDate date = LocalDate.parse(voucherDate.trim());
+        return Optional.of(String.format(
+                "傳票日期 %s 距今已超過兩個月（商會法第 34 條：最遲兩個月內登帳；期限 %s），"
+                        + "過帳時須由 CHECKER 填寫例外理由。",
+                voucherDate.trim(), date.plusMonths(2)));
+    }
+
+    // ---- 簽核紀錄（voucher_signatures；不做影像簽名） ----
+
+    private void ensureSignatureTable(Connection conn) throws SQLException {
+        try (java.sql.Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS voucher_signatures (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "voucher_id INTEGER NOT NULL REFERENCES vouchers(id), " +
+                    "signer_name TEXT NOT NULL, " +
+                    "role TEXT NOT NULL, " +
+                    "signed_at TEXT NOT NULL, " +
+                    "UNIQUE(voucher_id, role))");
+        }
+    }
+
+    private void recordSignature(Connection conn, long voucherId, String signerName, String role) throws SQLException {
+        ensureSignatureTable(conn);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT OR IGNORE INTO voucher_signatures (voucher_id, signer_name, role, signed_at) " +
+                "VALUES (?, ?, ?, ?)")) {
+            ps.setLong(1, voucherId);
+            ps.setString(2, signerName);
+            ps.setString(3, role);
+            ps.setString(4, LocalDateTime.now().format(SIGNED_AT_FMT));
+            ps.executeUpdate();
+        }
+    }
+
+    /** 查詢一張傳票的簽核歷程（依簽核順序：制單 PREPARER、審核 REVIEWER、核准 APPROVER）。 */
+    public List<Signature> listSignatures(long voucherId) {
+        try (Connection conn = DbManager.get()) {
+            ensureSignatureTable(conn);
+            List<Signature> list = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT id, voucher_id, signer_name, role, signed_at FROM voucher_signatures " +
+                    "WHERE voucher_id = ? ORDER BY id")) {
+                ps.setLong(1, voucherId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        list.add(new Signature(
+                                rs.getLong("id"), rs.getLong("voucher_id"),
+                                rs.getString("signer_name"), rs.getString("role"),
+                                rs.getString("signed_at")));
+                    }
+                }
+            }
+            return list;
+        } catch (SQLException e) {
+            throw new BusinessException("查詢簽核歷程失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 由 CHECKER 記錄第三簽核人（APPROVER）。僅已過帳傳票可核准；
+     * 核准人不得為制單人或審核人（職責分離），每張傳票每種角色僅一筆簽核。
+     */
+    public void recordApproval(long voucherId, String approverName, String operator) {
+        if (approverName == null || approverName.isBlank()) {
+            throw new BusinessException("核准人姓名不可為空");
+        }
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        String normApprover = approverName.trim();
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                ensureSignatureTable(conn);
+                Voucher voucher = voucherDao.findById(conn, voucherId)
+                        .orElseThrow(() -> new BusinessException("傳票不存在: ID " + voucherId));
+                if (!voucher.isPosted()) {
+                    throw new BusinessException("僅已過帳傳票可記錄核准人，目前狀態: " + voucher.status());
+                }
+                if (normApprover.equalsIgnoreCase(voucher.preparer())) {
+                    throw new BusinessException("職責分離原則：核准人不得為制單人（" + voucher.preparer() + "）");
+                }
+                if (voucher.reviewer() != null && normApprover.equalsIgnoreCase(voucher.reviewer())) {
+                    throw new BusinessException("職責分離原則：核准人不得為審核人（" + voucher.reviewer() + "）");
+                }
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO voucher_signatures (voucher_id, signer_name, role, signed_at) " +
+                        "VALUES (?, ?, 'APPROVER', ?)")) {
+                    ps.setLong(1, voucherId);
+                    ps.setString(2, normApprover);
+                    ps.setString(3, LocalDateTime.now().format(SIGNED_AT_FMT));
+                    ps.executeUpdate();
+                } catch (SQLException e) {
+                    if (e.getMessage() != null && e.getMessage().contains("UNIQUE")) {
+                        throw new BusinessException("此傳票已記錄核准人，不可重複核准");
+                    }
+                    throw e;
+                }
+                auditDao.log(conn, "APPROVAL_RECORDED", "vouchers", voucherId, normOp,
+                        null, "APPROVER=" + normApprover);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("記錄核准人失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
+    }
+
+    /** 該傳票是否有狀態為 ACTIVE 的原始憑證附件（VOID 附件不計）。附件表缺失時視為無附件。 */
+    private boolean hasActiveAttachment(Connection conn, long voucherId) {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT COUNT(*) FROM voucher_attachments WHERE voucher_id = ? AND status = 'ACTIVE'")) {
+            ps.setLong(1, voucherId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getLong(1) > 0;
+            }
+        } catch (SQLException e) {
+            return false;
+        }
+    }
 
     public VoucherService() {
         this(new VoucherDao(), new FiscalPeriodDao(), new AuditDao(), new AccountDao());
@@ -81,15 +422,24 @@ public class VoucherService implements VoucherCommandService {
     }
 
     public Voucher createDraft(String voucherDate, String summary, String preparer, List<VoucherEntry> entries) {
-        return createDraft(voucherDate, summary, null, preparer, entries);
+        return createDraft(voucherDate, summary, (Long) null, preparer, entries);
+    }
+
+    /** 指定傳票種類（轉帳／收款／付款傳票；未指定時預設轉帳傳票）。 */
+    public Voucher createDraft(String voucherDate, String summary, VoucherKind kind, String preparer, List<VoucherEntry> entries) {
+        return createDraft(voucherDate, summary, null, kind, preparer, entries);
     }
 
     public Voucher createDraft(String voucherDate, String summary, Long reversedId, String preparer, List<VoucherEntry> entries) {
+        return createDraft(voucherDate, summary, reversedId, VoucherKind.TRANSFER, preparer, entries);
+    }
+
+    public Voucher createDraft(String voucherDate, String summary, Long reversedId, VoucherKind kind, String preparer, List<VoucherEntry> entries) {
         try (Connection conn = DbManager.get()) {
             boolean originAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                Voucher created = createDraft(conn, voucherDate, summary, reversedId, preparer, entries);
+                Voucher created = createDraft(conn, voucherDate, summary, reversedId, kind, preparer, entries);
                 conn.commit();
                 return created;
             } catch (Exception e) {
@@ -108,10 +458,18 @@ public class VoucherService implements VoucherCommandService {
     }
 
     public Voucher createDraft(Connection conn, String voucherDate, String summary, String preparer, List<VoucherEntry> entries) {
-        return createDraft(conn, voucherDate, summary, null, preparer, entries);
+        return createDraft(conn, voucherDate, summary, (Long) null, preparer, entries);
+    }
+
+    public Voucher createDraft(Connection conn, String voucherDate, String summary, VoucherKind kind, String preparer, List<VoucherEntry> entries) {
+        return createDraft(conn, voucherDate, summary, null, kind, preparer, entries);
     }
 
     public Voucher createDraft(Connection conn, String voucherDate, String summary, Long reversedId, String preparer, List<VoucherEntry> entries) {
+        return createDraft(conn, voucherDate, summary, reversedId, VoucherKind.TRANSFER, preparer, entries);
+    }
+
+    public Voucher createDraft(Connection conn, String voucherDate, String summary, Long reversedId, VoucherKind kind, String preparer, List<VoucherEntry> entries) {
         // 職責分離白名單：僅 MAKER（記帳員）可建立傳票草稿。ADMIN（僅人員管理）、
         // CHECKER（審核人不得兼任制單）與 AUDITOR（唯讀）一律拒絕。
         // 紅字沖銷草稿不經此公開方法，改由 reverse() 直接呼叫 createDraftInternal，
@@ -120,7 +478,7 @@ public class VoucherService implements VoucherCommandService {
         SessionContext.requireOperatorRole(normPreparer, OperatorRole.MAKER);
 
         try {
-            return createDraftInternal(conn, voucherDate, summary, reversedId, normPreparer, entries, null, null);
+            return createDraftInternal(conn, voucherDate, summary, reversedId, kind, normPreparer, entries, null, null);
         } catch (SQLException e) {
             throw new BusinessException("建立傳票草稿資料庫異常: " + e.getMessage(), e);
         }
@@ -128,11 +486,12 @@ public class VoucherService implements VoucherCommandService {
 
     /**
      * 內部建立草稿（支援共用 Connection 交易）。
+     * @param kind 傳票種類（未指定時預設轉帳傳票）
      * @param reverseInitiator 若為紅字沖銷，傳入發起人標準名稱，會在同一交易中寫入 REVERSE_INITIATED 日誌。
      * @param originVoucherNo  原傳票編號（僅用於審計日誌說明）。
      */
     private Voucher createDraftInternal(Connection conn, String voucherDate, String summary, Long reversedId,
-                                        String preparer, List<VoucherEntry> entries,
+                                        VoucherKind kind, String preparer, List<VoucherEntry> entries,
                                         String reverseInitiator, String originVoucherNo) throws SQLException {
         if (preparer == null || preparer.trim().isEmpty()) {
             throw new BusinessException("制單人不可為空");
@@ -164,6 +523,7 @@ public class VoucherService implements VoucherCommandService {
                 voucherNo,
                 voucherDate.trim(),
                 summary.trim(),
+                kind == null ? VoucherKind.TRANSFER.displayName() : kind.displayName(),
                 "DRAFT",
                 preparer.trim(),
                 null,
@@ -175,6 +535,13 @@ public class VoucherService implements VoucherCommandService {
 
         Voucher created = voucherDao.create(conn, draft, entries);
         auditDao.log(conn, "CREATE_DRAFT", "vouchers", created.id(), preparer, null, "VoucherNo: " + voucherNo);
+
+        // P1-04 登帳期限：建草稿時只警告、不阻擋（阻擋只發生在過帳當下）。
+        Optional<String> deadlineWarning = postingDeadlineWarning(voucherDate.trim());
+        if (deadlineWarning.isPresent()) {
+            auditDao.log(conn, "POSTING_DEADLINE_WARNING", "vouchers", created.id(), preparer,
+                    null, deadlineWarning.get());
+        }
 
         // 紅字沖銷：在同一交易中寫入發起紀錄，確保草稿與審計日誌原子性
         if (reversedId != null && reverseInitiator != null && !reverseInitiator.isBlank()) {
@@ -190,6 +557,16 @@ public class VoucherService implements VoucherCommandService {
     }
 
     public void post(long voucherId, String reviewer) {
+        post(voucherId, reviewer, null);
+    }
+
+    /**
+     * 過帳（含例外理由）。
+     * @param exceptionReason CHECKER 例外核准理由：傳票逾兩個月登帳期限，或
+     *                        觸發必要附件規則（WARN 模式）而無附件時必填；理由寫入審計紀錄。
+     *                        ENFORCE 模式下即使有理由亦拒絕過帳。
+     */
+    public void post(long voucherId, String reviewer, String exceptionReason) {
         if (reviewer == null || reviewer.trim().isEmpty()) {
             throw new BusinessException("審核人不可為空");
         }
@@ -198,7 +575,7 @@ public class VoucherService implements VoucherCommandService {
             boolean originAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                post(conn, voucherId, reviewer);
+                post(conn, voucherId, reviewer, exceptionReason);
                 conn.commit();
             } catch (Exception e) {
                 conn.rollback();
@@ -216,6 +593,10 @@ public class VoucherService implements VoucherCommandService {
     }
 
     public void post(Connection conn, long voucherId, String reviewer) {
+        post(conn, voucherId, reviewer, null);
+    }
+
+    public void post(Connection conn, long voucherId, String reviewer, String exceptionReason) {
         if (reviewer == null || reviewer.trim().isEmpty()) {
             throw new BusinessException("審核人不可為空");
         }
@@ -280,9 +661,53 @@ public class VoucherService implements VoucherCommandService {
             validateBalance(voucher.entries());
             validateAccountsUsable(conn, voucher.entries());
 
+            String normExceptionReason = exceptionReason == null ? null : exceptionReason.trim();
+
+            // P0-02 必要附件規則（準則第 7 條）：種類在清單內且金額達門檻、又無有效附件時，
+            // WARN 模式須由 CHECKER 填寫例外理由方可過帳（理由寫入審計紀錄）；
+            // ENFORCE 模式一律拒絕過帳。規則未設定（種類清單為空）時不啟用。
+            AttachmentRule rule = getAttachmentRule(conn);
+            if (!rule.types().isEmpty()
+                    && rule.types().contains(voucher.voucherKind().displayName())
+                    && voucher.totalDebitMinor() >= rule.thresholdMinor()
+                    && !hasActiveAttachment(conn, voucherId)) {
+                if ("ENFORCE".equals(rule.mode())) {
+                    throw new BusinessException(
+                            "拒絕過帳：傳票 " + voucher.voucherNo() + "（" + voucher.voucherKind().displayName()
+                            + "）依必要附件規則須附原始憑證（金額 "
+                            + voucher.totalDebitMinor() + " 分達門檻 " + rule.thresholdMinor()
+                            + " 分），目前無有效附件；ENFORCE 模式不接受例外過帳。");
+                }
+                if (normExceptionReason == null || normExceptionReason.isEmpty()) {
+                    throw new BusinessException(
+                            "傳票 " + voucher.voucherNo() + "（" + voucher.voucherKind().displayName()
+                            + "）依必要附件規則須附原始憑證，目前無有效附件；"
+                            + "WARN 模式下請由 CHECKER 填寫例外理由後再過帳。");
+                }
+                auditDao.log(conn, "ATTACH_RULE_WARN_EXCEPTION", "vouchers", voucherId, normReviewer,
+                        null, "ruleMode=WARN; reason=" + normExceptionReason);
+            }
+
+            // P1-04 登帳期限（商會法第 34 條）：傳票日期距今天超過兩個月者阻擋過帳；
+            // CHECKER 填寫例外理由可核准（理由寫入審計紀錄）。不回溯既有已過帳傳票。
+            if (isOverdueForPosting(voucher.voucherDate(), LocalDate.now())) {
+                if (normExceptionReason == null || normExceptionReason.isEmpty()) {
+                    throw new BusinessException(
+                            "拒絕過帳：傳票 " + voucher.voucherNo() + " 日期 " + voucher.voucherDate()
+                            + " 已超過兩個月登帳期限（商會法第 34 條，最遲兩個月內登帳）；"
+                            + "請由 CHECKER 填寫例外理由後再過帳。");
+                }
+                auditDao.log(conn, "POST_DEADLINE_EXCEPTION", "vouchers", voucherId, normReviewer,
+                        null, "voucherDate=" + voucher.voucherDate() + "; reason=" + normExceptionReason);
+            }
+
             voucherDao.lockAndCheckDraft(conn, voucherId);
             voucherDao.markPosted(conn, voucherId, normReviewer);
             auditDao.log(conn, "POST", "vouchers", voucherId, normReviewer, "DRAFT", "POSTED");
+
+            // P0-01 簽核紀錄：過帳時自動記錄制單人（PREPARER）與審核人（REVIEWER）。
+            recordSignature(conn, voucherId, voucher.preparer(), "PREPARER");
+            recordSignature(conn, voucherId, normReviewer, "REVIEWER");
         } catch (SQLException e) {
             throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
         }
@@ -378,8 +803,9 @@ public class VoucherService implements VoucherCommandService {
                     ? OperatorRole.normalize(origin.preparer())
                     : "Amy";
 
-            // 在同一交易中建立草稿並寫入 REVERSE_INITIATED，確保原子性
-            return createDraftInternal(conn, draftDate, summary, originId, preparer, reversedEntries,
+            // 在同一交易中建立草稿並寫入 REVERSE_INITIATED，確保原子性。
+            // 沖銷傳票沿用原傳票種類（傳票名稱不因沖銷而改變）。
+            return createDraftInternal(conn, draftDate, summary, originId, origin.voucherKind(), preparer, reversedEntries,
                     normOp, origin.voucherNo());
         } catch (SQLException e) {
             throw new BusinessException("沖銷操作異常: " + e.getMessage(), e);
@@ -427,6 +853,7 @@ public class VoucherService implements VoucherCommandService {
                         updatedVoucherNo,
                         voucherDate.trim(),
                         summary.trim(),
+                        origin.voucherName(),
                         "DRAFT",
                         origin.preparer(),
                         null,

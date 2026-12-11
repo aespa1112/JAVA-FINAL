@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
     -- （EAS 第 8 號、所得稅法第 54 條）。預設 0 時與舊版全額攤提完全一致。
     salvage_value_minor                INTEGER NOT NULL DEFAULT 0
                                         CHECK (salvage_value_minor >= 0 AND salvage_value_minor < cost_minor),
+    -- v9：折舊方法（預設直線法；方法變更歷程見 depreciation_method_history）
+    depreciation_method                 TEXT    NOT NULL DEFAULT 'STRAIGHT_LINE',
     accumulated_depreciation_account_code TEXT  NOT NULL,
     depreciation_expense_account_code   TEXT    NOT NULL,
     start_date                          TEXT    NOT NULL,
@@ -65,6 +67,11 @@ CREATE TABLE IF NOT EXISTS vouchers (
     voucher_no   TEXT    NOT NULL,
     voucher_date TEXT    NOT NULL,
     summary      TEXT    NOT NULL,
+    -- v9：傳票名稱／種類（如轉帳傳票、收款傳票等；與內部 voucher_type 不同，兩者保留）
+    voucher_name TEXT,
+    -- v6 之後由 YearEndSchema.safeAddColumn 執行期追加，v9 正式收進 schema.sql
+    --（定義逐字抄自 YearEndSchema；safeAddColumn 保留不動，冪等，不會衝突）
+    voucher_type TEXT    NOT NULL DEFAULT 'NORMAL',
     status       TEXT    NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','POSTED','VOID')),
     preparer     TEXT    NOT NULL,
     reviewer     TEXT,
@@ -241,6 +248,206 @@ BEGIN
     SELECT RAISE(ABORT, '審計日誌為唯讀，禁止修改或刪除');
 END;
 
+-- ========== 7a. 服務層延遲建表收納（v9：schema.sql 為單一事實來源） ==========
+-- 下列定義逐字抄自各 Service 的 ensure* 建表語句／遷移檔，新鮮資料庫不再依賴
+-- Service 啟動順序補表；各 Service 的 ensure* 保留不動（IF NOT EXISTS，冪等）。
+
+-- 傳票附件（AttachmentService.ensureTable，含 v4 sha256_hex、v7 HMAC／作廢欄位）
+CREATE TABLE IF NOT EXISTS voucher_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id INTEGER NOT NULL REFERENCES vouchers(id) ON DELETE CASCADE,
+    file_name TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    content_type TEXT,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    uploaded_by TEXT,
+    uploaded_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    remark TEXT,
+    sha256_hex TEXT,
+    doc_no TEXT,
+    doc_date TEXT,
+    digital_signature TEXT,
+    key_version TEXT NOT NULL DEFAULT 'v1',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    void_reason TEXT,
+    voided_by TEXT,
+    voided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_attach_voucher ON voucher_attachments(voucher_id);
+
+-- 每會計年度之決算程序辦理終了日（RetentionPolicyService.ensureTables／MIGRATION-v6；
+-- 商業會計法第 38 條起算日，未登記者以次年 6 月 30 日為預設值）
+CREATE TABLE IF NOT EXISTS retention_closing (
+    fiscal_year INTEGER PRIMARY KEY,
+    closing_completed_date TEXT NOT NULL
+);
+
+-- 年度決算終了日更正歷程（RetentionPolicyService.ensureTables／MIGRATION-v7，P7）
+CREATE TABLE IF NOT EXISTS annual_closing_completion_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fiscal_year INTEGER NOT NULL,
+    old_completion_date TEXT NOT NULL,
+    new_completion_date TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    corrected_by TEXT NOT NULL,
+    corrected_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- 租戶授權表（TenantSecurityService，逐字抄出）。
+-- 注意：授權的權威儲存位置是 data/system/tenant_auth.db（TenantSecurityService
+-- 以獨立連線讀寫該庫）；此處收納僅使新鮮帳套資料庫結構完整，不影響授權判斷。
+CREATE TABLE IF NOT EXISTS tenant_acl (
+    tenant_id TEXT PRIMARY KEY NOT NULL,
+    enabled   INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_tenants (
+    username   TEXT NOT NULL,
+    tenant_id  TEXT NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    granted_by TEXT NOT NULL,
+    granted_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (username, tenant_id)
+);
+
+-- ========== 7b. v9 驗收改善新物件（與 MIGRATION-v9-acceptance.sql 相同定義） ==========
+-- 傳票簽核紀錄（第三簽核人為 APPROVER）
+CREATE TABLE IF NOT EXISTS voucher_signatures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id INTEGER NOT NULL REFERENCES vouchers(id),
+    signer_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    signed_at TEXT NOT NULL,
+    UNIQUE(voucher_id, role)
+);
+
+-- 憑證保管紀錄與調閱紀錄
+CREATE TABLE IF NOT EXISTS custody_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id INTEGER REFERENCES vouchers(id),
+    attachment_id INTEGER REFERENCES voucher_attachments(id),
+    custodian TEXT NOT NULL,
+    storage_location TEXT NOT NULL,
+    custody_date TEXT NOT NULL,
+    custody_no TEXT NOT NULL UNIQUE,
+    notes TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custody_access_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    custody_id INTEGER NOT NULL REFERENCES custody_records(id),
+    accessed_by TEXT NOT NULL,
+    accessed_at TEXT NOT NULL,
+    purpose TEXT
+);
+
+-- 備份紀錄與還原演練紀錄
+CREATE TABLE IF NOT EXISTS backup_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    file_size_bytes INTEGER,
+    sha256_hex TEXT NOT NULL,
+    encrypted INTEGER NOT NULL DEFAULT 1,
+    offsite_path TEXT,
+    offsite_verified INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS restore_drill_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    drill_at TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    backup_id INTEGER REFERENCES backup_records(id),
+    result TEXT NOT NULL,
+    notes TEXT
+);
+
+-- 遷移版本稽核表（DbManager 每次執行 schema 遷移時寫入一筆）
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL,
+    operator TEXT
+);
+
+-- 折舊方法變更歷程
+CREATE TABLE IF NOT EXISTS depreciation_method_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_code TEXT NOT NULL,
+    old_method TEXT,
+    new_method TEXT NOT NULL,
+    effective_date TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- 財務報表附註
+CREATE TABLE IF NOT EXISTS report_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fiscal_year INTEGER NOT NULL,
+    note_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(fiscal_year, note_type, version)
+);
+
+-- 版本化稅率
+CREATE TABLE IF NOT EXISTS tax_rate_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tax_type TEXT NOT NULL,
+    rate REAL NOT NULL,
+    effective_date TEXT NOT NULL,
+    fiscal_year INTEGER,
+    note TEXT,
+    UNIQUE(tax_type, rate, effective_date)
+);
+
+-- 法規版本登記（現行已查證規則登記為 v1；絕對不要發明條文內容）
+CREATE TABLE IF NOT EXISTS regulation_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    regulation_name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    effective_date TEXT NOT NULL,
+    applicable_year INTEGER,
+    policy_version TEXT,
+    transition_note TEXT,
+    UNIQUE(regulation_name, version)
+);
+
+-- v9 種子資料：版本化稅率（INSERT ... WHERE NOT EXISTS，冪等）
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'VAT', 0.05, '1986-04-01', NULL, '營業稅 5%'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'VAT' AND rate = 0.05 AND effective_date = '1986-04-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'CIT', 0.17, '2010-01-01', NULL, '營所稅 17%'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'CIT' AND rate = 0.17 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'CIT', 0.20, '2018-01-01', NULL, '營所稅 20%'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'CIT' AND rate = 0.20 AND effective_date = '2018-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'DIV_NONRES', 0.20, '2010-01-01', NULL, '非居住者股利扣繳 20%'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'DIV_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'DIV_NONRES', 0.21, '2018-01-01', NULL, '非居住者股利扣繳 21%'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'DIV_NONRES' AND rate = 0.21 AND effective_date = '2018-01-01');
+
+-- v9 種子資料：法規版本登記（INSERT OR IGNORE，UNIQUE(regulation_name, version)）
+INSERT OR IGNORE INTO regulation_versions (regulation_name, version, effective_date, applicable_year, policy_version, transition_note) VALUES
+('商業會計法', 'v1', '2026-01-01', 2026, 'v1', '現行已查證規則登記為 v1；2026-07-03 商業會計處理準則修正內容待取得官方公告本文後再登記'),
+('商業會計處理準則', 'v1', '2026-01-01', 2026, 'v1', '現行已查證規則登記為 v1；2026-07-03 商業會計處理準則修正內容待取得官方公告本文後再登記'),
+('營業稅法', 'v1', '2026-01-01', 2026, 'v1', '現行已查證規則登記為 v1；2026-07-03 商業會計處理準則修正內容待取得官方公告本文後再登記'),
+('電子會計資料處理辦法', 'v1', '2026-01-01', 2026, 'v1', '現行已查證規則登記為 v1；2026-07-03 商業會計處理準則修正內容待取得官方公告本文後再登記');
+
 -- ========== 8. 預設標準會計科目種子資料 ==========
 -- v8 新增（port 自 r13）：1103 零用金、1104 約當現金（CURRENT）、
 -- 2123 應付設備款（CURRENT）、2201 長期借款（NON_CURRENT；22xx 依 v4 回填規則為非流動）。
@@ -319,7 +526,11 @@ INSERT OR IGNORE INTO accounts (code, name, type, normal_side, is_leaf, enabled,
 -- 720 處分不動產、廠房及設備損益 → 7201 利益（REVENUE）、7202 損失（EXPENSE）。
 -- 損益表已將 7xxx 歸類為營業外收支（ReportDao.isNonOperatingCode）。
 ('7201', '處分不動產、廠房及設備利益', 'REVENUE', 'CREDIT', 1, 1, NULL),
-('7202', '處分不動產、廠房及設備損失', 'EXPENSE', 'DEBIT', 1, 1, NULL);
+('7202', '處分不動產、廠房及設備損失', 'EXPENSE', 'DEBIT', 1, 1, NULL),
+-- ========== v9（其他綜合損益）新增科目：OCI 權益類科目 ==========
+('3401', '未實現評價損益', 'EQUITY', 'CREDIT', 1, 1, NULL),
+('3402', '國外營運機構財務報表換算之兌換差額', 'EQUITY', 'CREDIT', 1, 1, NULL),
+('3403', '確定福利計畫再衡量數', 'EQUITY', 'CREDIT', 1, 1, NULL);
 
 -- ========== v4 階層連結：將新增末級科目掛入統制科目 ==========
 -- 注意：原有 28 筆科目之 parent_id 刻意保持 NULL（不重新掛接），以免改變既有

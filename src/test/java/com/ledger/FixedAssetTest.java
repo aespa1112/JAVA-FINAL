@@ -92,7 +92,7 @@ public class FixedAssetTest {
         Voucher draft = fixedAssetService.acquireAsset(code, "測試資產 " + code,
                 ASSET_ACCOUNT, 120_000L, 12,
                 ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         return fixedAssetService.findByCode(code).orElseThrow();
     }
 
@@ -100,7 +100,7 @@ public class FixedAssetTest {
     private void postMonthlyDepreciation(String assetCode, String... voucherDates) {
         for (String date : voucherDates) {
             Voucher draft = fixedAssetService.depreciateAsset(date, "Amy", assetCode);
-            voucherService.post(draft.id(), "Bob");
+            voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         }
     }
 
@@ -141,7 +141,7 @@ public class FixedAssetTest {
     @DisplayName("F00: v8 遷移後 schema_version 為 8，fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
     void testF00_SchemaV5() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(8, DbManager.getSchemaVersion(conn));
+            assertEquals(9, DbManager.getSchemaVersion(conn));
             boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
             boolean hasSalvage = false;
             try (Statement st = conn.createStatement();
@@ -225,7 +225,7 @@ public class FixedAssetTest {
         assertEquals(10_000L, entryOf(draft, ACC_DEP_ACCOUNT).creditMinor());
         assertTrue(draft.summary().contains("FA-010"));
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-010", ACC_DEP_ACCOUNT));
     }
 
@@ -241,7 +241,7 @@ public class FixedAssetTest {
 
         Voucher last = fixedAssetService.depreciateAsset("2026-05-01", "Amy", "FA-011");
         assertEquals(1L, entryOf(last, DEP_EXP_ACCOUNT).debitMinor());
-        voucherService.post(last.id(), "Bob");
+        voucherService.post(last.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-011", ACC_DEP_ACCOUNT));
 
         BusinessException be = assertThrows(BusinessException.class, () ->
@@ -295,7 +295,7 @@ public class FixedAssetTest {
         assertEquals(draft.id(), asset.disposalVoucherId());
         assertNull(asset.retiredDate());
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "資產科目過帳後應歸零");
         assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "累計折舊科目過帳後應歸零");
     }
@@ -320,7 +320,7 @@ public class FixedAssetTest {
         assertEquals("DISPOSED", asset.status());
         assertEquals(50_000L, asset.disposalProceedsMinor());
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "資產科目過帳後應歸零");
     }
 
@@ -366,7 +366,7 @@ public class FixedAssetTest {
         assertEquals(draft.id(), asset.disposalVoucherId());
         assertNull(asset.disposalDate());
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "資產科目過帳後應歸零");
     }
 
@@ -390,7 +390,7 @@ public class FixedAssetTest {
 
         assertEquals(6, fixedAssetService.findByCode("FA-050").orElseThrow().usefulLifeMonths());
 
-        voucherService.post(catchUp.id(), "Bob");
+        voucherService.post(catchUp.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(60_000L, adjustmentService.accumulatedDepreciationPosted("FA-050", ACC_DEP_ACCOUNT));
 
         FixedAssetService.BookValue bv = fixedAssetService.bookValueAt("FA-050", "2026-04-01");
@@ -414,7 +414,7 @@ public class FixedAssetTest {
 
         assertEquals(24, fixedAssetService.findByCode("FA-051").orElseThrow().usefulLifeMonths());
 
-        voucherService.post(reversal.id(), "Bob");
+        voucherService.post(reversal.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(15_000L, adjustmentService.accumulatedDepreciationPosted("FA-051", ACC_DEP_ACCOUNT));
 
         FixedAssetService.BookValue bv = fixedAssetService.bookValueAt("FA-051", "2026-04-01");
@@ -562,7 +562,7 @@ public class FixedAssetTest {
         assertNoEntry(draft, LOSS_ACCOUNT);
         assertTrue(draft.summary().contains("補提漏提折舊"));
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "處分過帳後累計折舊科目應歸零");
         assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "處分過帳後資產科目應歸零");
         assertEquals(30_000L, postedNetMinor(DEP_EXP_ACCOUNT),
@@ -587,7 +587,7 @@ public class FixedAssetTest {
         assertNoEntry(draft, CASH_ACCOUNT);
         assertNoEntry(draft, GAIN_ACCOUNT);
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "報廢過帳後累計折舊科目應歸零");
         assertEquals(0L, postedNetMinor(ASSET_ACCOUNT), "報廢過帳後資產科目應歸零");
         assertEquals(30_000L, postedNetMinor(DEP_EXP_ACCOUNT), "折舊費用合計應等於理論累計折舊 30,000");
@@ -608,7 +608,7 @@ public class FixedAssetTest {
         assertEquals(50_000L, entryOf(catchUp, DEP_EXP_ACCOUNT).debitMinor());
         assertEquals(50_000L, entryOf(catchUp, ACC_DEP_ACCOUNT).creditMinor());
 
-        voucherService.post(catchUp.id(), "Bob");
+        voucherService.post(catchUp.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(60_000L, adjustmentService.accumulatedDepreciationPosted("FA-092", ACC_DEP_ACCOUNT),
                 "過帳後累計折舊應等於新年限應有數 60,000");
     }
@@ -622,7 +622,7 @@ public class FixedAssetTest {
         Voucher draft = fixedAssetService.acquireAsset(code, "含殘值資產 " + code,
                 ASSET_ACCOUNT, 120_000L, 20_000L, 10,
                 ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT, "2026-01-01", "Amy");
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         return fixedAssetService.findByCode(code).orElseThrow();
     }
 
@@ -682,7 +682,7 @@ public class FixedAssetTest {
         assertNoEntry(draft, LOSS_ACCOUNT);
         assertNoEntry(draft, "4201");
         assertNoEntry(draft, "5301");
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
 
         // 報廢：提足可折舊總額後帳面價值停在殘值 20,000，報廢損失即為殘值，入 7202
         acquireSalvageAsset("FA-103");
@@ -693,7 +693,7 @@ public class FixedAssetTest {
         assertEquals(20_000L, entryOf(retired, LOSS_ACCOUNT).debitMinor(),
                 "提足後帳面價值為殘值 20,000，報廢損失即為 20,000（無殘值時損失為 0），應入 7202");
         assertNoEntry(retired, "5301");
-        voucherService.post(retired.id(), "Bob");
+        voucherService.post(retired.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, postedNetMinor(ACC_DEP_ACCOUNT), "報廢過帳後累計折舊科目應歸零");
     }
 
@@ -775,7 +775,7 @@ public class FixedAssetTest {
         assertEquals(120_000L, entryOf(draft, ASSET_ACCOUNT).creditMinor());
         assertEquals(10_000L, entryOf(draft, GAIN_ACCOUNT).creditMinor());
 
-        voucherService.post(draft.id(), "Bob");
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA-0010", ACC_DEP_ACCOUNT),
                 "處分過帳後 FA-0010 的累計折舊應歸零（處分分錄沖銷已提列數）");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-001", ACC_DEP_ACCOUNT),
@@ -796,9 +796,9 @@ public class FixedAssetTest {
         acquireStandardAsset("FA-111");
         Voucher first = fixedAssetService.depreciateAsset("2026-03-01", "Amy", "FA-111");
         Voucher second = fixedAssetService.depreciateAsset("2026-03-05", "Amy", "FA-111");
-        voucherService.post(first.id(), "Bob");
+        voucherService.post(first.id(), "Bob", "測試治具歷史日期例外核准");
         BusinessException be2 = assertThrows(BusinessException.class, () ->
-                voucherService.post(second.id(), "Bob"));
+                voucherService.post(second.id(), "Bob", "測試治具歷史日期例外核准"));
         assertTrue(be2.getMessage().contains("重複提列"), "過帳時拒絕訊息應指明重複提列，實際訊息: " + be2.getMessage());
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-111", ACC_DEP_ACCOUNT),
                 "第二張被攔截後累計數應仍為第一張的 10,000");
@@ -820,20 +820,20 @@ public class FixedAssetTest {
         Voucher draft = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-113");
         voucherService.voidDraft(draft.id(), "作廢測試", "Bob");
         Voucher rebuilt = fixedAssetService.depreciateAsset("2026-02-15", "Amy", "FA-113");
-        voucherService.post(rebuilt.id(), "Bob");
+        voucherService.post(rebuilt.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-113", ACC_DEP_ACCOUNT));
 
         // 沖銷：二月折舊過帳後以紅字沖銷（Bob 發起、David 過帳），同月重提應放行
         acquireStandardAsset("FA-114");
         Voucher feb = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-114");
-        voucherService.post(feb.id(), "Bob");
+        voucherService.post(feb.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT));
         Voucher reversal = voucherService.reverse(feb.id(), "二月折舊更正重提", "Bob");
-        voucherService.post(reversal.id(), "David");
+        voucherService.post(reversal.id(), "David", "測試治具歷史日期例外核准");
         assertEquals(0L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT),
                 "已沖銷的折舊不應再計入已提列累計數");
         Voucher retried = fixedAssetService.depreciateAsset("2026-02-20", "Amy", "FA-114");
-        voucherService.post(retried.id(), "Bob");
+        voucherService.post(retried.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT),
                 "沖銷後重提的二月折舊應正確計入");
     }

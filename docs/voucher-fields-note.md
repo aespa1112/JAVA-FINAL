@@ -1,0 +1,92 @@
+# 傳票名稱、簽核、保管、期限規則說明（P0-01／P0-02／P1-04）
+
+法源：商業會計處理準則第 6 條（記帳憑證欄位）、第 7 條（原始憑證管理）；
+商業會計法第 34 條（逐日登帳，最遲兩個月）、第 38 條（保存年限）。
+本文件只說明本系統的用法與設定，不新增法條解釋。
+
+## 1. 傳票名稱（種類）
+
+- 傳票名稱指傳票種類名稱，三種：**轉帳傳票、收款傳票、付款傳票**，預設轉帳傳票。
+- 儲存於 `vouchers.voucher_name`（schema v9）。與內部 `voucher_type`
+ （`NORMAL`／`YEAR_END_CLOSE`／`YEAR_END_REVERSE`，年結識別用）不同，兩者並存。
+- 建立草稿時在傳票編輯對話框選種類；修改草稿不更動種類；紅字沖銷沿用原傳票種類。
+- 程式：`Voucher.VoucherKind`、`VoucherService.createDraft(..., VoucherKind, ...)`。
+
+## 2. 公司名稱（商業名稱）
+
+- 存於 `system_meta`，鍵 `company_name`，未設定時為空字串。
+- 設定位置：系統分頁「商業名稱」欄位；僅 **CHECKER** 可改，其餘角色唯讀。
+- 用途：傳票 CSV／xlsx 匯出表頭帶出商業名稱。
+- 程式：`VoucherService.getCompanyName()`／`setCompanyName(name, operator)`。
+- 注意：系統分頁控制器 `SystemTabController`／`system-tab.fxml` 已建好，
+  但尚未接進 `MainController`／`main.fxml`（接線在總協調員手上）；
+  在接線完成前，可由程式呼叫上述方法設定。
+
+## 3. 簽名／蓋章（簽核歷程，不做影像簽名）
+
+- 簽核紀錄存於 `voucher_signatures`（`voucher_id`、`signer_name`、`role`、`signed_at`，
+  `UNIQUE(voucher_id, role)`；role 為 `PREPARER`／`REVIEWER`／`APPROVER`）。
+- 過帳時自動記錄制單人（PREPARER）與審核人（REVIEWER）。
+- 第三簽核人由 CHECKER 以 `VoucherService.recordApproval(voucherId, approverName, operator)`
+  記錄；僅已過帳傳票可核准，核准人不得為制單人或審核人，每張傳票限一位核准人。
+- 查詢：`VoucherService.listSignatures(voucherId)`；傳票分頁有「簽核歷程」「記錄核准」按鈕。
+
+## 4. 傳票列印／匯出
+
+- `VoucherExportService.exportVoucherCsv(voucherId, target)`／`exportVoucherXlsx(voucherId, target)`。
+- 表頭帶出商業名稱、傳票名稱、日期、傳票號碼、會計項目、摘要、金額、
+  制單／審核／核准人；每筆分錄一列。
+- 公式注入防護沿用 `ReportService` 模式：CSV 以 tab 前綴中和 `=`、`+`、`-`、`@`
+  開頭文字並加引號；xlsx 一律 STRING 儲存格、危險開頭加單引號，永不建立公式儲存格。
+- 傳票分頁「匯出傳票」按鈕可選 CSV 或 xlsx。
+
+## 5. 必要附件規則（原始憑證）
+
+- 設定存於 `system_meta`：
+  - `attachment_rule_mode`：`WARN`（預設）／`ENFORCE`；
+  - `attachment_rule_types`：適用傳票名稱清單，以逗號分隔
+    （如 `收款傳票,付款傳票`；預設為空＝規則未啟用）；
+  - `attachment_rule_threshold_minor`：金額門檻（分，傳票借方總額達門檻才適用；預設 0）。
+- 設定方法：`VoucherService.setAttachmentRule(mode, types, thresholdMinor, operator)`，
+  僅 CHECKER 可改；讀取：`getAttachmentRule()`。
+- 過帳檢查（`VoucherService.post`）：種類在清單內、金額達門檻、且無狀態為
+  `ACTIVE` 的附件時——
+  - `WARN`：須由 CHECKER 填寫例外理由方可過帳（`post(id, reviewer, reason)`），
+    理由寫入審計紀錄（`ATTACH_RULE_WARN_EXCEPTION`）；未填理由即拒絕並提示。
+  - `ENFORCE`：一律拒絕過帳，即使有例外理由。
+- 預設 `WARN`＋種類清單為空，規則未啟用，不會一上線就擋住既有流程；
+  啟用前請先由 CHECKER 設定適用種類。
+
+## 6. 另行保管索引
+
+- 原始憑證未能隨傳票裝訂時，另行保管並編製索引備查。
+- 程式：`CustodyService.registerCustody(voucherId, attachmentId, custodian,
+  storageLocation, custodyDate, custodyNo, notes, operator)`，
+  至少須對應一張傳票或一個附件；保管人、處所、日期、編號必填；
+  保管編號 `custody_no` 全庫唯一，重複登記報錯。
+- 調閱登記：`CustodyService.recordAccess(custodyId, accessedBy, purpose, operator)`，
+  調閱人、時間（系統時間）、事由寫入 `custody_access_log`。
+- 權限：登記保管僅 MAKER／CHECKER；調閱登記 MAKER／CHECKER／AUDITOR 可；
+  ADMIN 不可操作。
+- UI：傳票分頁「保管登記」按鈕開啟對話框（登記＋既有紀錄清單＋調閱登記）。
+
+## 7. 已過帳附件作廢閘門
+
+- `AttachmentService.voidAttachment`：所屬傳票已過帳時，須走與核准銷毀
+  （`deleteAttachment` 三參數）一致的檢查——僅 CHECKER、理由必填，
+  並通過保存年限閘門（商業會計法第 38 條：年限屆滿且未了結＝否），
+  未通過即拒絕。草稿傳票附件維持原規則（MAKER／CHECKER、理由必填）。
+
+## 8. 登帳期限（最遲兩個月）
+
+- 規則：傳票日期早於過帳日往前推兩個月之日（嚴格小於 `今天 − 2 個月`），
+  `post` 阻擋；恰滿兩個月當日不逾期；未來日期不視為逾期（法條針對遲延登帳）。
+- 適用起始日：2026-01-01（本期期初）。此日之前的傳票日期視為歷史資料移轉，
+  不溯及期限檢查，否則 2026 年以前的歷史傳票將永遠無法過帳；
+  2026-01-01 之後的傳票一律受兩個月期限約束（見 PD-06）。
+- 檢查放在 `VoucherService.createDraft`／`post`（Java 層），未用 DB 觸發器取今天日期。
+- `createDraft` 只警告：寫入審計紀錄 `POSTING_DEADLINE_WARNING`，
+  並可由 `VoucherService.postingDeadlineWarning(voucherDate)` 取得警告文字供 UI 顯示。
+- `post` 阻擋時，CHECKER 可以例外核准：`post(id, reviewer, exceptionReason)`，
+  例外理由必填，寫入審計紀錄（`POST_DEADLINE_EXCEPTION`）。
+- 不回溯阻擋既有已過帳傳票（只在 `post` 當下檢查）。

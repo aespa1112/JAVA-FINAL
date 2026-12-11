@@ -15,6 +15,13 @@ import java.util.Map;
  * 屆滿日為起算日＋保存年數，須嚴格晚於屆滿日才合格（例如 2025 年度憑證、
  * 決算終了日 2026-06-30：2031-06-30 不合格，2031-07-01 合格）。</p>
  *
+ * <p><b>P0-05 預設值政策（2026-12-11）</b>：次年 6 月 30 日預設值僅為顯示／試算用
+ * fallback，保留不刪除，但不得在銷毀閘門上實質等同實際完成日。銷毀核准若以此
+ * 預設值起算，須依方案 (b) 明確標示「以預設日起算」並寫入審計紀錄
+ * （{@code RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE}，見
+ * {@code RetentionPolicyService} 類別說明與 docs/retention-gate-note.md）；
+ * 正確做法是儘速登記實際決算完成日。本類別只做純計算，標示責任在服務層。</p>
+ *
  * <p>注意：本系統會計年度為歷年制（1 月 1 日至 12 月 31 日）。商業會計法第 6 條
  * 雖允許經核准採用非歷年制會計年度，但本系統期間模型（fiscal_periods 以
  * 歷年月份為單位、年結以歷年為單位）未支援非歷年制；此為已知限制，見 README
@@ -42,10 +49,20 @@ public final class RetentionPolicy {
             "REPORT", REPORT_YEARS,
             "AUDIT_LOG", AUDIT_LOG_YEARS));
 
-    private final Map<String, Integer> yearsByType;
+    /** 現行已查證規則的法規版本（regulation_versions 登記為 v1）。 */
+    public static final String DEFAULT_REGULATION_VERSION = "v1";
 
-    /** 以「資料類型 → 保存年數」建立政策；傳入 map 會被防禦性複製為不可變。 */
+    private final Map<String, Integer> yearsByType;
+    /** 本政策所依據的法規版本（不可變；預設 "v1"，見 regulation_versions）。 */
+    private final String regulationVersion;
+
+    /** 以「資料類型 → 保存年數」建立政策；傳入 map 會被防禦性複製為不可變（法規版本預設 "v1"）。 */
     public RetentionPolicy(Map<String, Integer> yearsByType) {
+        this(yearsByType, DEFAULT_REGULATION_VERSION);
+    }
+
+    /** 以「資料類型 → 保存年數」與法規版本建立政策；傳入 map 會被防禦性複製為不可變。 */
+    public RetentionPolicy(Map<String, Integer> yearsByType, String regulationVersion) {
         if (yearsByType == null || yearsByType.isEmpty()) {
             throw new IllegalArgumentException("保存年限政策不可為空");
         }
@@ -57,7 +74,16 @@ public final class RetentionPolicy {
                 throw new IllegalArgumentException("保存年數必須大於零: " + e.getKey());
             }
         }
+        if (regulationVersion == null || regulationVersion.isBlank()) {
+            throw new IllegalArgumentException("法規版本不可為空");
+        }
         this.yearsByType = Map.copyOf(yearsByType);
+        this.regulationVersion = regulationVersion.trim();
+    }
+
+    /** 本政策所依據的法規版本（預設 "v1"）。 */
+    public String regulationVersion() {
+        return regulationVersion;
     }
 
     /** 該資料類型的法定保存年數；未知類型拋錯（fail-closed，不預設 5 年）。 */
@@ -78,6 +104,10 @@ public final class RetentionPolicy {
      * 預設決算程序終了日：次年 6 月 30 日（商業會計法第 38 條「年度決算程序
      * 辦理終了之日」；公司組織股東常會承認財務報表之期限為次年 6 月 30 日前）。
      * 實際承認日較早或較晚時，應由使用者依實際日期另行設定。
+     *
+     * <p>P0-05：本預設值僅為顯示／試算用 fallback；銷毀核准以此起算時，
+     * 服務層必須以 {@code DESTROY_APPROVED_WITH_DEFAULT_DATE} 明確標示，
+     * 不得將其視為實際完成日。</p>
      */
     public static LocalDate closingCompletionDateDefault(int fiscalYear) {
         return LocalDate.of(fiscalYear + 1, 6, 30);

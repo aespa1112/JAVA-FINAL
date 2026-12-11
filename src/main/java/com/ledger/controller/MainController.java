@@ -7,6 +7,7 @@ import com.ledger.controller.audit.AuditTabController;
 import com.ledger.controller.period.PeriodTabController;
 import com.ledger.controller.report.ReportTabController;
 import com.ledger.controller.system.BackupController;
+import com.ledger.controller.system.SystemTabController;
 import com.ledger.controller.voucher.VoucherTabController;
 import com.ledger.model.Account;
 import javafx.collections.FXCollections;
@@ -37,6 +38,7 @@ public class MainController implements TabHost {
     @FXML private PeriodTabController periodTabController;
     @FXML private ReportTabController reportTabController;
     @FXML private AuditTabController auditTabController;
+    @FXML private SystemTabController systemTabController;
 
     private BackupController backupController;
 

@@ -520,7 +520,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(8, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 8");
+                assertEquals(9, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 9");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='trg_entry_no_update_on_posted'")) {
                 assertTrue(rs.next());
@@ -554,7 +554,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(8, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 8");
+                assertEquals(9, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 9");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {
                 assertTrue(rs.next());
@@ -873,12 +873,12 @@ public class LedgerSystemTest {
                 voucherService.createDraft("2026-02-01", "收入1000", "Amy", List.of(
                         entry("1101", "1000.00", "0"),
                         entry("4101", "0", "1000.00")
-                )).id(), "Bob");
+                )).id(), "Bob", "測試治具歷史日期例外核准");
         voucherService.post(
                 voucherService.createDraft("2026-02-02", "費用400", "Amy", List.of(
                         entry("5101", "400.00", "0"),
                         entry("1101", "0", "400.00")
-                )).id(), "Bob");
+                )).id(), "Bob", "測試治具歷史日期例外核准");
         var is = reportService.getIncomeStatement("2026-02-01", "2026-02-28");
         long rev = 0, exp = 0, ni = 0;
         for (var i : is) {
@@ -913,7 +913,7 @@ public class LedgerSystemTest {
                 voucherService.createDraft("2026-05-01", "勾稽用", "Amy", List.of(
                         entry("1101", "500.00", "0"),
                         entry("4101", "0", "500.00")
-                )).id(), "Bob");
+                )).id(), "Bob", "測試治具歷史日期例外核准");
         var svc = new ReportReconciliationService();
         var results = svc.reconcile("2026-05-01", "2026-05-31");
         assertFalse(results.isEmpty());
@@ -929,7 +929,7 @@ public class LedgerSystemTest {
                 voucherService.createDraft("2026-01-15", "年結測試收入", "Amy", List.of(
                         entry("1101", "2000.00", "0"),
                         entry("4101", "0", "2000.00")
-                )).id(), "Bob");
+                )).id(), "Bob", "測試治具歷史日期例外核准");
         YearEndClosingService ye = new YearEndClosingService();
         // 未月結十二個月應拒絕
         assertThrows(BusinessException.class, () -> ye.closeYear(2026, "Amy", "Bob"));
@@ -1318,7 +1318,7 @@ public class LedgerSystemTest {
                 voucherService.createDraft("2026-06-15", "現金收入", "Amy", List.of(
                         entry("1101", "5000.00", "0"),
                         entry("4101", "0", "5000.00")
-                )).id(), "Bob");
+                )).id(), "Bob", "測試治具歷史日期例外核准");
 
         ReportReconciliationService recon = new ReportReconciliationService();
         List<ReportReconciliationService.CheckResult> results = recon.reconcile("2026-01-01", "2026-12-31");

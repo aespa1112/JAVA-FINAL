@@ -13,6 +13,10 @@
         <Button text="↩ 紅字沖銷" onAction="#onReverseVoucher" styleClass="button-warning"/>
         <Button text="✖ 刪除草稿" onAction="#onDeleteVoucher" styleClass="button-danger"/>
         <Button text="📎 原始憑證" onAction="#onManageAttachments" styleClass="button-secondary"/>
+        <Button text="⇩ 匯出傳票" onAction="#onExportVoucher" styleClass="button-secondary"/>
+        <Button text="✎ 簽核歷程" onAction="#onShowSignatures" styleClass="button-secondary"/>
+        <Button text="✔ 記錄核准" onAction="#onRecordApproval" styleClass="button-secondary"/>
+        <Button text="🗄 保管登記" onAction="#onRegisterCustody" styleClass="button-secondary"/>
         <Region HBox.hgrow="ALWAYS"/>
         <Label text="狀態:"/>
         <ComboBox fx:id="voucherStatusFilter" prefWidth="110"/>
@@ -25,6 +29,7 @@
         <columns>
             <TableColumn fx:id="colVoucherNo" text="傳票號碼" prefWidth="130"/>
             <TableColumn fx:id="colVoucherDate" text="憑證日期" prefWidth="100"/>
+            <TableColumn fx:id="colVoucherName" text="傳票名稱" prefWidth="90"/>
             <TableColumn fx:id="colSummary" text="傳票摘要" prefWidth="260"/>
             <TableColumn fx:id="colStatus" text="狀態" prefWidth="90"/>
             <TableColumn fx:id="colPreparer" text="制單人" prefWidth="90"/>

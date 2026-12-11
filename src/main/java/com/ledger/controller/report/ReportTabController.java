@@ -1,10 +1,14 @@
 package com.ledger.controller.report;
 
+import com.ledger.config.SessionContext;
 import com.ledger.controller.TabHost;
+import com.ledger.dao.ReportNoteDao.NoteType;
+import com.ledger.dao.ReportNoteDao.ReportNote;
 import com.ledger.model.Account;
 import com.ledger.model.FinancialStatementItem;
 import com.ledger.model.GeneralLedgerItem;
 import com.ledger.model.TrialBalanceItem;
+import com.ledger.service.ReportNoteService;
 import com.ledger.service.ReportReconciliationService;
 import com.ledger.service.ReportService;
 import com.ledger.util.MoneyUtil;
@@ -13,12 +17,17 @@ import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.DatePicker;
+import javafx.scene.control.Label;
+import javafx.scene.control.ListView;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextArea;
+import javafx.scene.control.TextField;
 import javafx.stage.FileChooser;
 
 import java.io.File;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 
 /** 帳簿與財務報表分頁（含試算表／資產負債表／損益表／權益變動表／現金流量表／總分類帳子分頁）。 */
@@ -73,10 +82,21 @@ public class ReportTabController {
 @FXML private DatePicker priorStartDatePicker;
 @FXML private DatePicker priorEndDatePicker;
 
+/** 財務報表附註編輯區（P1-03：依年度與類型編輯，儲存即產生新版本）。 */
+@FXML private TextField noteYearField;
+@FXML private ComboBox<NoteType> noteTypeCombo;
+@FXML private TextField noteTitleField;
+@FXML private TextArea noteContentArea;
+@FXML private Label noteVersionLabel;
+@FXML private ListView<String> noteHistoryList;
+
 private TabHost host;
 
 private ReportService reportService;
 private ReportReconciliationService reconciliationService;
+private ReportNoteService noteService;
+/** 版本歷史列對應的附註版本（與 noteHistoryList 逐列對齊）。 */
+private final List<ReportNote> noteHistoryNotes = new ArrayList<>();
 
 public void setHost(TabHost host) {
 this.host = host;
@@ -86,7 +106,9 @@ this.host = host;
 public void initialize() {
 reportService = new ReportService();
 reconciliationService = new ReportReconciliationService();
+noteService = new ReportNoteService();
 initReportColumns();
+initNoteEditor();
 
 // 預設報表查詢區間為當月 1 日 ~ 今天，提升使用體驗
 LocalDate today = LocalDate.now();
@@ -95,6 +117,150 @@ reportEndDatePicker.setValue(today);
 // 比較期預設為本期區間往前推一年（去年同期）
 priorStartDatePicker.setValue(reportStartDatePicker.getValue().minusYears(1));
 priorEndDatePicker.setValue(reportEndDatePicker.getValue().minusYears(1));
+}
+
+/** 附註編輯區初始化：年度預設今年、類型下拉顯示中文名稱、切換類型即載入該類型最新版。 */
+private void initNoteEditor() {
+noteYearField.setText(String.valueOf(LocalDate.now().getYear()));
+noteTypeCombo.setItems(FXCollections.observableArrayList(NoteType.values()));
+noteTypeCombo.setConverter(new javafx.util.StringConverter<>() {
+@Override
+public String toString(NoteType type) {
+return type == null ? "" : type.label();
+}
+@Override
+public NoteType fromString(String text) {
+return null;
+}
+});
+noteTypeCombo.setCellFactory(list -> new javafx.scene.control.ListCell<>() {
+@Override
+protected void updateItem(NoteType type, boolean empty) {
+super.updateItem(type, empty);
+setText(empty || type == null ? "" : type.label());
+}
+});
+noteTypeCombo.setValue(NoteType.GENERAL);
+noteTypeCombo.setOnAction(event -> onLoadNote());
+noteHistoryList.getSelectionModel().selectedIndexProperty().addListener((obs, oldIdx, newIdx) -> {
+int i = newIdx == null ? -1 : newIdx.intValue();
+if (i >= 0 && i < noteHistoryNotes.size()) {
+ReportNote selected = noteHistoryNotes.get(i);
+noteTitleField.setText(selected.title());
+noteContentArea.setText(selected.content());
+noteVersionLabel.setText("檢視 v" + selected.version() + "（舊版，儲存將產生 v"
++ (noteHistoryNotes.stream().mapToInt(ReportNote::version).max().orElse(0) + 1) + "）");
+}
+});
+// 首次載入失敗（如資料庫尚未就緒）不阻擋分頁開啟，留待使用者按「載入」重試。
+try {
+onLoadNote();
+} catch (Exception ignored) {
+noteVersionLabel.setText("尚未儲存（儲存後為 v1）");
+}
+}
+
+/** 附註編輯區輸入的年度；格式錯誤時回傳 -1。 */
+private int noteFiscalYear() {
+try {
+return Integer.parseInt(noteYearField.getText().trim());
+} catch (NumberFormatException e) {
+return -1;
+}
+}
+
+/** 載入所選（年度、類型）的最新版附註並刷新版本歷史。 */
+@FXML
+public void onLoadNote() {
+int year = noteFiscalYear();
+NoteType type = noteTypeCombo.getValue();
+if (year < 0 || type == null) {
+if (host != null) host.showWarn("提示", "請輸入正確的年度（例如 2026）並選取附註類型");
+return;
+}
+try {
+var latest = noteService.getLatest(year, type.code());
+if (latest.isPresent()) {
+noteTitleField.setText(latest.get().title());
+noteContentArea.setText(latest.get().content());
+noteVersionLabel.setText("目前最新版：v" + latest.get().version()
++ "（" + latest.get().updatedAt() + "，建立者：" + latest.get().createdBy() + "）");
+} else {
+noteTitleField.setText(type.label());
+noteContentArea.setText("");
+noteVersionLabel.setText("尚未儲存（儲存後為 v1）");
+}
+List<ReportNote> history = noteService.getHistory(year, type.code());
+noteHistoryNotes.clear();
+noteHistoryNotes.addAll(history);
+List<String> historyLabels = new ArrayList<>();
+for (ReportNote note : history) {
+historyLabels.add("v" + note.version() + " — " + note.updatedAt()
++ "（" + note.createdBy() + "）" + "　" + note.title());
+}
+noteHistoryList.setItems(FXCollections.observableArrayList(historyLabels));
+} catch (Exception e) {
+if (host != null) host.showError("載入附註失敗", e.getMessage());
+}
+}
+
+/**
+ * 儲存附註為新版本（舊版保留可查）。寫入限 MAKER／CHECKER，
+ * 操作人身分以目前登入 Session 為準（正式環境未登入時拒絕）。
+ */
+@FXML
+public void onSaveNote() {
+int year = noteFiscalYear();
+NoteType type = noteTypeCombo.getValue();
+if (year < 0 || type == null) {
+if (host != null) host.showWarn("提示", "請輸入正確的年度（例如 2026）並選取附註類型");
+return;
+}
+try {
+ReportNote saved = noteService.saveNote(year, type.code(),
+noteTitleField.getText(), noteContentArea.getText(), SessionContext.getUser());
+noteVersionLabel.setText("已儲存為 v" + saved.version()
++ "（" + saved.updatedAt() + "，建立者：" + saved.createdBy() + "）");
+onLoadNote();
+host.showInfo("儲存成功", type.label() + "（" + year + " 年度）已儲存為 v" + saved.version() + "，舊版保留可查。");
+} catch (Exception e) {
+host.showError("儲存附註失敗", e.getMessage());
+}
+}
+
+/** 匯出本年度附註 CSV（最新版，各類型一列）。 */
+@FXML
+public void onExportNotesCsv() {
+int year = noteFiscalYear();
+if (year < 0) {
+host.showWarn("提示", "請輸入正確的年度（例如 2026）");
+return;
+}
+FileChooser chooser = new FileChooser();
+chooser.setTitle("匯出財務報表附註 CSV");
+chooser.setInitialFileName("Report_Notes_" + year + ".csv");
+chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV 檔案 (*.csv)", "*.csv"));
+File file = chooser.showSaveDialog(null);
+if (file != null) {
+try {
+reportService.exportNotesCsv(year, file.toPath());
+host.showInfo("匯出成功", year + " 年度附註已成功匯出至:\n" + file.getAbsolutePath());
+} catch (Exception e) {
+host.showError("匯出失敗", e.getMessage());
+}
+}
+}
+
+/** 匯出本年度附註 Excel（最新版，各類型一列）。 */
+@FXML
+public void onExportNotesXlsx() {
+int year = noteFiscalYear();
+if (year < 0) {
+host.showWarn("提示", "請輸入正確的年度（例如 2026）");
+return;
+}
+exportXlsx("匯出財務報表附註 Excel", "Report_Notes_" + year + ".xlsx", year + " 年度附註",
+target -> reportService.exportNotesXlsx(year, target));
 }
 
 private void initReportColumns() {
