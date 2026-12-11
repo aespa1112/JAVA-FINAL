@@ -128,7 +128,7 @@
    與更正歷程查看；登記／更正僅 CHECKER，由 `RetentionPolicyService` 強制，
    UI 僅傳遞目前登入操作人並呈現服務層的權限錯誤，不另設角色檢查；
    未屆滿、未了結事項（期間未結帳、傳票非 POSTED、沖銷未完成、查無紀錄）、
-   無 CHECKER 核准或無理由者，`RetentionPolicyService` 一律拒絕銷毀核准，
+   未登記實際決算完成日、無 CHECKER 核准或無理由者，`RetentionPolicyService` 一律拒絕銷毀核准，
    並寫入 `destruction_log` 與審計日誌。年度決算終了日可由 CHECKER 更正
    （須附理由、僅能往後，歷次更正留存於 `annual_closing_completion_history`）；
    銷毀核准以批次管理，同一資料＋標的不重複核准。

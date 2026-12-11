@@ -1321,7 +1321,7 @@ public class AttachmentService {
             }
             if ("POSTED".equalsIgnoreCase(status)) {
                 // 保留連動：附件不得早於其傳票保存年限屆滿前銷毀。
-                // recordDestructionApproval 內含完整閘門（CHECKER＋理由＋年限＋未了結），
+                // recordDestructionApproval 內含完整閘門（CHECKER＋理由＋年限＋未了結＋實際完成日登記），
                 // 未通過時拋錯並寫 DESTROY_DENIED，不另行預檢以免重複。
                 int fiscalYear = Integer.parseInt(voucherDate.substring(0, 4));
                 boolean unsettled = retentionService.isUnsettled("VOUCHER", String.valueOf(voucherId));

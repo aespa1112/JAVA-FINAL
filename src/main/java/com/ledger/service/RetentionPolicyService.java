@@ -43,7 +43,7 @@ import java.util.regex.Pattern;
  *       此定義未窮盡所有實務上的「未了結」（如訴訟、稅務查核、主管機關調查等
  *       外部事項無系統內狀態可查）；外部未了結事項須由人工在銷毀核准時另行確認，
  *       本服務不宣稱能自動偵測。</li>
- *   <li><b>銷毀核准三要件</b>：年限屆滿、未了結＝否、核准人為 CHECKER（會計師／審核人）
+ *   <li><b>銷毀核准四要件</b>：年限屆滿、未了結＝否、該年度已登記實際決算完成日、核准人為 CHECKER（會計師／審核人）
  *       且理由非空。任一要件不符即拒絕，不寫入 destruction_log；
  *       拒絕時另寫一筆 {@code DESTROY_DENIED} 審計日誌（盡力而為，失敗不掩蓋原錯誤）。</li>
  *   <li><b>銷毀本身</b>：本服務只做「核准紀錄」，不實際刪除任何業務資料。
@@ -63,18 +63,17 @@ import java.util.regex.Pattern;
  *       voucher_entries 重建），非紀錄銷毀。</li>
  * </ul>
  *
- * <p><b>P0-05 銷毀閘門預設值政策（2026-12-11，決定：允許但標示，方案 b）</b>：
- * 未登錄實際決算完成日之年度，保存起算預設值（次年 6 月 30 日）僅為「顯示用
- * fallback」，不得在銷毀閘門上實質等同實際完成日。經檢查既有測試對預設日起算
- * 銷毀核准的依賴程度（見 docs/retention-gate-note.md），本服務採方案 (b)：
- * 未登錄年度的銷毀核准仍可通過，但必須明確標示為「以預設日起算」——核准時除
- * {@code DESTROY_APPROVE} 外，另寫一筆 {@code DESTROY_APPROVED_WITH_DEFAULT_DATE}
- * 審計紀錄（同一交易內），且 {@code DESTROY_APPROVE} 內文明確註記
- * {@code closingBasis=DEFAULT}；已登錄實際完成日者註記 {@code closingBasis=REGISTERED}，
- * 不寫標示紀錄。純時間查詢（{@link #isEligibleForDestruction}、
+ * <p><b>P0-05 銷毀閘門政策（2026-12-11，決定：未登錄實際完成日者直接拒絕）</b>：
+ * 未登錄實際決算完成日之年度，保存起算預設值（次年 6 月 30 日）僅為「顯示／試算用
+ * fallback」，不得在銷毀閘門上實質等同實際完成日。銷毀核准時，若該年度尚未登記
+ * 實際決算完成日，一律拒絕（不寫入 destruction_log），錯誤訊息須明確指出該年度
+ * 尚未登記實際決算完成日、須先登記後再申請銷毀；正確做法是以
+ * {@link #recordAnnualClosingCompletion} 登記實際決算完成日後再申請銷毀。
+ * 純時間查詢（{@link #isEligibleForDestruction}、
  * {@link #retentionExpiryDate}）仍以預設值計算供顯示與試算，惟其結果不得單獨作為
- * 銷毀依據；實際銷毀前必須走核准流程並接受上述標示。正確做法是儘速以
- * {@link #recordAnnualClosingCompletion} 登記實際決算完成日。</p>
+ * 銷毀依據。2026-12-11 之前曾短暫採方案 (b)「允許但標示」並寫入
+ * {@code DESTROY_APPROVED_WITH_DEFAULT_DATE} 審計紀錄者，為歷史紀錄，不再產生；
+ * 決算完成日事後登錄不改變已核准銷毀的效力，須另以人工覆核。</p>
  */
 public class RetentionPolicyService {
 
@@ -82,12 +81,6 @@ public class RetentionPolicyService {
      * 核准紀錄僅代表法定保存期限已滿且完成銷毀核准，不等同於實體檔案／資料列已實際執行銷毀。
      */
     public static final String STATUS_APPROVED_PENDING_EXECUTION = "APPROVED_PENDING_EXECUTION";
-
-    /**
-     * P0-05：未登錄實際決算完成日、銷毀核准以預設起算日核准時寫入的審計動作。
-     * 寫入此紀錄的核准為「以預設日起算」，不等同以實際決算完成日起算（見類別說明）。
-     */
-    public static final String DESTROY_APPROVED_WITH_DEFAULT_DATE = "DESTROY_APPROVED_WITH_DEFAULT_DATE";
 
     private static final Object CLOSING_LOCK = new Object();
     private static final Object DESTRUCTION_LOCK = new Object();
@@ -240,9 +233,8 @@ public class RetentionPolicyService {
      * 已登記者回傳登記值；未登記者回傳預設值次年 6 月 30 日
      * （股東常會承認財務報表期限）。
      *
-     * <p>P0-05：此預設值僅為顯示／試算用的 fallback；銷毀核准若以此預設值起算，
-     * 必須依 {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 標示（見類別說明）。
-     * 呼叫端如需區分「已登記實際完成日」與「未登錄（顯示預設值）」，請用
+     * <p>P0-05：此預設值僅為顯示／試算用的 fallback；銷毀核准時未登錄年度一律拒絕，
+     * 不以此預設值起算核准。呼叫端如需區分「已登記實際完成日」與「未登錄（顯示預設值）」，請用
      * {@link #getAnnualClosingCompletionDate(int)}（未登錄回傳 null）或
      * {@link #isClosingCompletionDateRegistered(int)}。</p>
      */
@@ -588,8 +580,7 @@ public class RetentionPolicyService {
      *
      * <p>P0-05：本方法為純計算／顯示用，未登錄年度以預設值次年 6 月 30 日起算；
      * 其結果不得單獨作為銷毀依據。銷毀核准必須走
-     * {@link #recordDestructionApproval}，未登錄年度的核准會以
-     * {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 明確標示。</p>
+     * {@link #recordDestructionApproval}，未登錄實際決算完成日的年度一律拒絕核准。</p>
      */
     public boolean isEligibleForDestruction(String dataType, int fiscalYear, LocalDate asOf) {
         if (asOf == null) {
@@ -651,7 +642,7 @@ public class RetentionPolicyService {
 
     /** 屆滿日（決算程序終了日＋保存年數）；asOf 須嚴格晚於此日才合格。
      * P0-05：未登錄年度以預設值次年 6 月 30 日起算，僅供顯示／試算；
-     * 銷毀核准若以此預設值起算，會以 {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 標示。 */
+     * 銷毀核准時未登錄年度一律拒絕，不以此預設值起算核准。 */
     public LocalDate retentionExpiryDate(String dataType, int fiscalYear) {
         try {
             LocalDate closingDate = getClosingCompletionDate(fiscalYear);
@@ -764,11 +755,12 @@ public class RetentionPolicyService {
 
     /**
      * 銷毀閘門（呼叫端在實際刪除前必須呼叫）。不符任一條件即拋 BusinessException：
-     * 未了結、未屆滿保存年限。
+     * 未了結、未屆滿保存年限、該年度尚未登記實際決算完成日。
      *
-     * <p>P0-05：本方法為事前檢查，不寫審計紀錄；未登錄年度以預設值起算，通過者
-     * 仍須經 {@link #recordDestructionApproval} 核准，該核准會以
-     * {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 明確標示「以預設日起算」。</p>
+     * <p>P0-05：本方法為事前檢查，不寫審計紀錄。檢查順序為未了結、年限屆滿、
+     * 實際完成日登記：未屆滿者先以「未達法定保存年限」拒絕；已屆滿（以預設值
+     * 計亦屆滿）但未登錄實際完成日者，以「尚未登記實際決算完成日」拒絕，
+     * 不得以預設次年 6 月 30 日起算核准銷毀，須先登記後再申請。</p>
      */
     public void requireEligibleForDestruction(String dataType, int fiscalYear, LocalDate asOf, boolean unsettled) {
         if (unsettled) {
@@ -781,6 +773,13 @@ public class RetentionPolicyService {
                     + retentionExpiryDate(dataType, fiscalYear) + "，須於 "
                     + retentionExpiryDate(dataType, fiscalYear).plusDays(1) + "（含）之後方可銷毀");
         }
+        // P0-05（2026-12-11 改為拒絕制）：該年度尚未登記實際決算完成日時，
+        // 不得以預設次年 6 月 30 日起算核准銷毀，須先登記後再申請。
+        if (!isClosingCompletionDateRegistered(fiscalYear)) {
+            throw new BusinessException("拒絕銷毀：會計年度 " + fiscalYear
+                    + " 尚未登記實際決算完成日，須先登記實際決算完成日後再申請銷毀"
+                    + "（商業會計法第 38 條：保存年限自年度決算程序辦理終了之日起算）");
+        }
     }
 
     /** 便利 overload：以今日為 asOf、由 DB 判定未了結。 */
@@ -789,35 +788,15 @@ public class RetentionPolicyService {
     }
 
     /**
-     * P0-05：未登錄實際決算完成日、核准以預設起算日時，在同一交易內另寫一筆
-     * {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 審計紀錄，明確標示「以預設日起算」。
-     * 已登錄實際完成日者不寫此紀錄。須在交易內、於 DESTROY_APPROVE 寫入後呼叫。
-     */
-    private void logDefaultDateApproval(Connection conn, String dataType, String targetRef,
-                                        int fiscalYear, LocalDate closingCompletionDate,
-                                        String normOperator) throws SQLException {
-        auditDao.log(conn, DESTROY_APPROVED_WITH_DEFAULT_DATE, dataType, null, normOperator, null,
-                targetRef + "; fiscalYear=" + fiscalYear
-                        + "; closingCompletion=" + closingCompletionDate
-                        + " (DEFAULT: 未登錄實際決算完成日，以預設次年 6 月 30 日起算)"
-                        + "; 請儘速登記實際決算完成日");
-    }
-
-    /** P0-05：DESTROY_APPROVE 內文的起算依據註記（REGISTERED／DEFAULT）。 */
-    private static String closingBasisNote(boolean registered) {
-        return registered ? "; closingBasis=REGISTERED"
-                : "; closingBasis=DEFAULT(未登錄實際決算完成日，以預設次年 6 月 30 日起算)";
-    }
-
-    /**
      * 銷毀核准（核心 overload，呼叫端明確給定會計年度、基準日與未了結旗標）。
-     * 三要件：CHECKER 核准、理由非空、通過 {@link #requireEligibleForDestruction}。
+     * 四要件：CHECKER 核准、理由非空、通過 {@link #requireEligibleForDestruction}
+     * （含該年度已登記實際決算完成日）。
      * 通過後在同一交易內寫入 destruction_log 與 audit_log（DESTROY_APPROVE）。
      * 注意：本方法僅記錄核准，不實際刪除資料。
      *
-     * <p>P0-05：未登錄實際決算完成日之年度，核准仍可通過，但除 DESTROY_APPROVE 外，
-     * 另寫一筆 {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 審計紀錄並於內文註記
-     * {@code closingBasis=DEFAULT}，明確標示「以預設日起算」。</p>
+     * <p>P0-05：未登錄實際決算完成日之年度，{@link #requireEligibleForDestruction}
+     * 直接拒絕核准；通過核准者必已登錄實際完成日，故 DESTROY_APPROVE 內文一律註記
+     * {@code closingBasis=REGISTERED}。</p>
      */
     public void recordDestructionApproval(String dataType, String targetRef, String reason,
                                           String operator, int fiscalYear, LocalDate asOf, boolean unsettled) {
@@ -848,15 +827,9 @@ public class RetentionPolicyService {
                     ps.setInt(6, years);
                     ps.executeUpdate();
                 }
-                // P0-05：判定本次核准是否以預設起算日計算（未登錄實際決算完成日）。
-                boolean registered = getAnnualClosingCompletionDate(conn, fiscalYear) != null;
-                LocalDate closingUsed = getClosingCompletionDate(conn, fiscalYear);
                 auditDao.log(conn, "DESTROY_APPROVE", dataType, null, norm, null,
                         targetRef + "; fiscalYear=" + fiscalYear + "; retainYears=" + years + "; " + reasonText
-                                + closingBasisNote(registered));
-                if (!registered) {
-                    logDefaultDateApproval(conn, dataType, targetRef, fiscalYear, closingUsed, norm);
-                }
+                                + "; closingBasis=REGISTERED");
                 conn.commit();
             } catch (Exception e) {
                 conn.rollback();
@@ -892,13 +865,13 @@ public class RetentionPolicyService {
      * 檢核法定保存期間與未結事項、防止併發重複核准。
      * 資格判定採 main 的決算終了日模型（未登記者以次年 6 月 30 日為預設值，
      * asOf 須嚴格晚於終了日＋年數之「翌日」起）＋ r13 式草稿檢查
-     * （紀錄日期之前尚有未過帳草稿者不可銷毀）。
+     * （紀錄日期之前尚有未過帳草稿者不可銷毀）；年限屆滿後另檢查該年度是否已登記
+     * 實際決算完成日，未登錄者直接拒絕（P0-05 拒絕制）。
      * 本方法僅建立「核准待執行（APPROVED_PENDING_EXECUTION）」核准紀錄，
      * 並不代表已完成實體檔案銷毀。
      *
-     * <p>P0-05：未登錄實際決算完成日之年度，核准仍可通過，但除 DESTROY_APPROVE 外，
-     * 另寫一筆 {@link #DESTROY_APPROVED_WITH_DEFAULT_DATE} 審計紀錄並於內文註記
-     * {@code closingBasis=DEFAULT}，明確標示「以預設日起算」。</p>
+     * <p>P0-05：未登錄實際決算完成日之年度，本方法直接拒絕核准；通過核准者必已登錄
+     * 實際完成日，故 DESTROY_APPROVE 內文一律註記 {@code closingBasis=REGISTERED}。</p>
      */
     public DestructionRecord recordDestructionApproval(String batchId, String dataType, String targetRef,
                                                        LocalDate recordDate, LocalDate asOfDate,
@@ -944,8 +917,14 @@ public class RetentionPolicyService {
                             + "]（年度 " + recordDate.getYear() + "）尚未達法定保存期限（應自年度決算完成日起算）、年度未完成決算或仍有未結會計事項");
                 }
 
-                // P0-05：判定本次核准是否以預設起算日計算（未登錄實際決算完成日）。
-                boolean registered = getAnnualClosingCompletionDate(conn, recordDate.getYear()) != null;
+                // P0-05（2026-12-11 改為拒絕制）：該年度尚未登記實際決算完成日時，
+                // 不得以預設次年 6 月 30 日起算核准銷毀，須先登記後再申請。
+                // 檢查順序在年限屆滿之後：未屆滿者先以「不符銷毀資格」拒絕。
+                if (getAnnualClosingCompletionDate(conn, recordDate.getYear()) == null) {
+                    throw new BusinessException("拒絕銷毀：會計年度 " + recordDate.getYear()
+                            + " 尚未登記實際決算完成日，須先登記實際決算完成日後再申請銷毀"
+                            + "（商業會計法第 38 條：保存年限自年度決算程序辦理終了之日起算）");
+                }
 
                 boolean originAutoCommit = conn.getAutoCommit();
                 conn.setAutoCommit(false);
@@ -976,11 +955,7 @@ public class RetentionPolicyService {
                                     + "; closingCompletion=" + closingCompletion
                                     + "; status=" + STATUS_APPROVED_PENDING_EXECUTION
                                     + "; reason=" + reason.trim()
-                                    + closingBasisNote(registered));
-                    if (!registered) {
-                        logDefaultDateApproval(conn, normType, normTarget, recordDate.getYear(),
-                                closingCompletion, norm);
-                    }
+                                    + "; closingBasis=REGISTERED");
                     conn.commit();
 
                     return new DestructionRecord(id, normType, normTarget, reason.trim(), norm,
