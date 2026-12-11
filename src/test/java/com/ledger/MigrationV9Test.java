@@ -23,10 +23,13 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Schema v9（v8 → v9）遷移測試。
  *
- * <p>v8 基準庫以 {@code git show origin/main:src/main/resources/sql/schema.sql}
+ * <p>v8 基準庫以 {@code git show 3124c1d:src/main/resources/sql/schema.sql}
  * 取得 v8 版 schema.sql 建出（非工作目錄的 v9 版），寫入樣本資料後以
  * {@code DbManager.switchDatabase} 觸發遷移，再斷言版本、新表／新欄位、
- * 樣本資料完整無損與種子資料。本測試不刪除或弱化任何既有測試。</p>
+ * 樣本資料完整無損與種子資料。本測試不刪除或弱化任何既有測試。
+ * 注意：基準必須釘選在最後一個 v8 版 main 提交 3124c1d，不可取
+ * origin/main——合併 PR #7 後 origin/main 已是 v9，取它建出的就不是
+ * v8 基準庫，v9-01／v9-02 會誤判失敗。</p>
  */
 @TestMethodOrder(MethodOrderer.DisplayName.class)
 public class MigrationV9Test {
@@ -193,7 +196,7 @@ public class MigrationV9Test {
 
     // ---------- v8 基準庫建立 ----------
 
-    /** 以 git show 取得 origin/main 的 v8 版 schema.sql 建出 v8 資料庫並寫入樣本資料。 */
+    /** 以 git show 取得釘選提交 3124c1d（最後一個 v8 版 main）的 schema.sql 建出 v8 資料庫並寫入樣本資料。 */
     private static void buildV8Database(Path dbPath) throws Exception {
         deleteDbFiles(dbPath.toString());
         String v8Schema = loadV8SchemaSql();
@@ -244,16 +247,20 @@ public class MigrationV9Test {
         }
     }
 
-    /** 執行 {@code git show origin/main:src/main/resources/sql/schema.sql} 取得 v8 版 schema。 */
+    /**
+     * 執行 {@code git show 3124c1d:src/main/resources/sql/schema.sql} 取得 v8 版 schema。
+     * 基準提交釘選為 3124c1d（PR #6 合併後的 main，最後一個 v8 版）；不可用
+     * origin/main，因為合併 PR #7 後它已指向 v9，取回的將是 v9 schema。
+     */
     private static String loadV8SchemaSql() throws Exception {
         Path repoRoot = findRepoRoot();
         ProcessBuilder pb = new ProcessBuilder("git", "-C", repoRoot.toString(),
-                "show", "origin/main:src/main/resources/sql/schema.sql");
+                "show", "3124c1d4630402a3ede73641f2c4ca02dd769e5a:src/main/resources/sql/schema.sql");
         pb.redirectErrorStream(true);
         Process proc = pb.start();
         String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int exit = proc.waitFor();
-        assertEquals(0, exit, "git show origin/main schema.sql 應成功（repo=" + repoRoot + "），輸出：" + output);
+        assertEquals(0, exit, "git show 3124c1d schema.sql 應成功（repo=" + repoRoot + "），輸出：" + output);
         assertFalse(output.isBlank(), "v8 schema.sql 不可為空");
         return output;
     }
