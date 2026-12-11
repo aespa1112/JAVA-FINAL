@@ -15,12 +15,11 @@ import java.util.Map;
  * 屆滿日為起算日＋保存年數，須嚴格晚於屆滿日才合格（例如 2025 年度憑證、
  * 決算終了日 2026-06-30：2031-06-30 不合格，2031-07-01 合格）。</p>
  *
- * <p><b>P0-05 預設值政策（2026-12-11）</b>：次年 6 月 30 日預設值僅為顯示／試算用
- * fallback，保留不刪除，但不得在銷毀閘門上實質等同實際完成日。銷毀核准若以此
- * 預設值起算，須依方案 (b) 明確標示「以預設日起算」並寫入審計紀錄
- * （{@code RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE}，見
- * {@code RetentionPolicyService} 類別說明與 docs/retention-gate-note.md）；
- * 正確做法是儘速登記實際決算完成日。本類別只做純計算，標示責任在服務層。</p>
+ * <p><b>P0-05 預設值政策（2026-12-11，改為拒絕制）</b>：次年 6 月 30 日預設值僅為顯示／試算用
+ * fallback，保留不刪除，但不得在銷毀閘門上實質等同實際完成日。銷毀核准時，若該年度
+ * 尚未登記實際決算完成日，服務層直接拒絕（見 {@code RetentionPolicyService} 類別說明
+ * 與 docs/retention-gate-note.md）；正確做法是儘速登記實際決算完成日。本類別只做純計算，
+ * 拒絕責任在服務層。</p>
  *
  * <p>注意：本系統會計年度為歷年制（1 月 1 日至 12 月 31 日）。商業會計法第 6 條
  * 雖允許經核准採用非歷年制會計年度，但本系統期間模型（fiscal_periods 以
@@ -105,9 +104,8 @@ public final class RetentionPolicy {
      * 辦理終了之日」；公司組織股東常會承認財務報表之期限為次年 6 月 30 日前）。
      * 實際承認日較早或較晚時，應由使用者依實際日期另行設定。
      *
-     * <p>P0-05：本預設值僅為顯示／試算用 fallback；銷毀核准以此起算時，
-     * 服務層必須以 {@code DESTROY_APPROVED_WITH_DEFAULT_DATE} 明確標示，
-     * 不得將其視為實際完成日。</p>
+     * <p>P0-05：本預設值僅為顯示／試算用 fallback；銷毀核准時未登錄年度一律拒絕，
+     * 不得以此預設值起算核准，不得將其視為實際完成日。</p>
      */
     public static LocalDate closingCompletionDateDefault(int fiscalYear) {
         return LocalDate.of(fiscalYear + 1, 6, 30);

@@ -182,8 +182,10 @@ public class RetentionAuditTest {
     }
 
     @Test
-    @DisplayName("C03: 屆滿後 CHECKER＋理由核准成功，並寫入 destruction_log 與 audit_log")
+    @DisplayName("C03: 屆滿後 CHECKER＋理由核准成功（須先登記實際完成日），並寫入 destruction_log 與 audit_log")
     void testC03_ApprovedAfterExpiry() throws SQLException {
+        // P0-05 拒絕制：未登錄實際決算完成日的年度一律拒絕核准，故先登記 2020 年度實際完成日。
+        retentionService.recordAnnualClosingCompletion(2020, LocalDate.of(2021, 5, 1), "Bob");
         retentionService.recordDestructionApproval(
                 "VOUCHER", "2020-0001", "保存年限屆滿，依規定銷毀", "Bob",
                 2020, LocalDate.of(2026, 12, 10), false);
@@ -273,10 +275,12 @@ public class RetentionAuditTest {
     }
 
     @Test
-    @DisplayName("C08: 四參數舊簽章可由 DB 推導年度並核准（已過帳、已結帳、已屆滿）")
+    @DisplayName("C08: 四參數舊簽章可由 DB 推導年度並核准（已過帳、已結帳、已屆滿、已登記實際完成日）")
     void testC08_LegacySignatureDerivesFiscalYear() throws SQLException {
         Voucher v = postedVoucher("2020-06-01", "舊簽章推導用");
         closeYear(2020);
+        // P0-05 拒絕制：未登錄實際決算完成日的年度一律拒絕核准，故先登記 2020 年度實際完成日。
+        retentionService.recordAnnualClosingCompletion(2020, LocalDate.of(2021, 5, 1), "Bob");
         retentionService.recordDestructionApproval(
                 "VOUCHER", String.valueOf(v.id()), "保存年限屆滿銷毀", "Bob");
         assertEquals(1, countDestructionLogSafe());
@@ -534,11 +538,13 @@ public class RetentionAuditTest {
     // ---------- 6. 附件保留連動 ----------
 
     @Test
-    @DisplayName("C18: 已過帳附件二參數刪除被拒；屆滿後 CHECKER 核准銷毀成功，未屆滿拒絕")
+    @DisplayName("C18: 已過帳附件二參數刪除被拒；屆滿後 CHECKER 核准銷毀成功（須先登記實際完成日），未屆滿拒絕")
     void testC18_AttachmentRetentionGate() throws Exception {
-        // 2020 年度：已過帳、期間全結、已屆滿 → 核准銷毀成功。
+        // 2020 年度：已過帳、期間全結、已屆滿、已登記實際完成日 → 核准銷毀成功。
         Voucher old = postedVoucher("2020-06-01", "舊附件保留測試");
         closeYear(2020);
+        // P0-05 拒絕制：未登錄實際決算完成日的年度一律拒絕核准，故先登記 2020 年度實際完成日。
+        retentionService.recordAnnualClosingCompletion(2020, LocalDate.of(2021, 5, 1), "Bob");
         Path srcOld = tempFile(".pdf", "舊附件".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         AttachmentService.Attachment attOld;
         try {

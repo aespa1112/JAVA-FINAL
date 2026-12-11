@@ -22,17 +22,20 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * P0-05 銷毀閘門預設值政策測試（商業會計法第 38 條）。
+ * P0-05 銷毀閘門拒絕制測試（商業會計法第 38 條）。
  *
- * <p>決定：方案 (b)——未登錄實際決算完成日的年度，銷毀核准仍可通過，
- * 但必須明確標示「以預設日起算」並寫入審計紀錄
- * （{@code DESTROY_APPROVED_WITH_DEFAULT_DATE}）。另覆蓋舊 API 封堵
+ * <p>決定（2026-12-11，改為拒絕制）：未登錄實際決算完成日的年度，銷毀核准一律拒絕，
+ * 錯誤訊息須明確指出該年度尚未登記實際決算完成日、須先登記；已登錄者核准成功，
+ * DESTROY_APPROVE 內文一律註記 {@code closingBasis=REGISTERED}，不再寫入
+ * {@code DESTROY_APPROVED_WITH_DEFAULT_DATE} 標示紀錄（該動作為方案 (b) 歷史紀錄，
+ * 新行為下不再產生）。另覆蓋舊 API 封堵
  * （{@code setClosingCompletionDate} 的 CHECKER 檢查與禁止覆寫）與
  * 登記前未結檢查擴大（DRAFT 草稿傳票亦阻擋登記）。</p>
  *
@@ -115,26 +118,52 @@ public class RetentionGateTest {
         }
     }
 
-    // ---------- 1. 方案 (b)：未登錄年度核准須標示「以預設日起算」 ----------
+    private int countDestructionLog() throws SQLException {
+        try (Connection conn = DbManager.get();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM destruction_log")) {
+            return rs.next() ? rs.getInt(1) : 0;
+        }
+    }
+
+    private int countDestructionLogSafe() {
+        try {
+            return countDestructionLog();
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    // ---------- 1. 拒絕制：未登錄年度核准一律拒絕 ----------
 
     @Test
-    @DisplayName("G01: 未登錄實際完成日之年度，核心 overload 核准成功但寫入 DESTROY_APPROVED_WITH_DEFAULT_DATE")
-    void testG01_UnregisteredApprovalFlagged() throws SQLException {
+    @DisplayName("G01: 未登錄實際完成日之年度，核心 overload 拒絕銷毀並寫入 DESTROY_DENIED")
+    void testG01_UnregisteredApprovalRefused() throws SQLException {
         assertFalse(retentionService.isClosingCompletionDateRegistered(2020));
 
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                retentionService.recordDestructionApproval(
+                        "VOUCHER", "2020-0001", "保存年限屆滿，依規定銷毀", "Bob",
+                        2020, LocalDate.of(2026, 12, 10), false));
+        assertTrue(be.getMessage().contains("尚未登記實際決算完成日"), be.getMessage());
+        assertTrue(be.getMessage().contains("須先登記"), be.getMessage());
+        assertEquals(0, countDestructionLogSafe());
+        assertEquals(0, countAuditAction("DESTROY_APPROVE"));
+        assertEquals(0, countAuditAction("DESTROY_APPROVED_WITH_DEFAULT_DATE"),
+                "拒絕制下不得再寫入預設日起算標示紀錄");
+        assertEquals(1, countAuditAction("DESTROY_DENIED"), "拒絕時應寫入 DESTROY_DENIED 審計日誌");
+
+        // 登記實際完成日後，同一申請即可核准，且內文註記 REGISTERED。
+        retentionService.recordAnnualClosingCompletion(2020, LocalDate.of(2021, 5, 1), "Bob");
         retentionService.recordDestructionApproval(
                 "VOUCHER", "2020-0001", "保存年限屆滿，依規定銷毀", "Bob",
                 2020, LocalDate.of(2026, 12, 10), false);
-
         assertEquals(1, countAuditAction("DESTROY_APPROVE"));
-        assertEquals(1, countAuditAction(RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE),
-                "未登錄年度的核准必須另寫一筆預設日起算標示紀錄");
+        assertEquals(0, countAuditAction("DESTROY_APPROVED_WITH_DEFAULT_DATE"),
+                "已登錄實際完成日的核准不得寫預設日起算標示");
         String approveText = findAuditNewData("DESTROY_APPROVE");
         assertNotNull(approveText);
-        assertTrue(approveText.contains("closingBasis=DEFAULT"), approveText);
-        String flagText = findAuditNewData(RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE);
-        assertNotNull(flagText);
-        assertTrue(flagText.contains("2021-06-30"), "標示紀錄須載明採用的預設起算日（2020 年度預設 2021-06-30）：" + flagText);
+        assertTrue(approveText.contains("closingBasis=REGISTERED"), approveText);
     }
 
     @Test
@@ -148,25 +177,37 @@ public class RetentionGateTest {
                 2020, LocalDate.of(2026, 12, 10), false);
 
         assertEquals(1, countAuditAction("DESTROY_APPROVE"));
-        assertEquals(0, countAuditAction(RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE),
-                "已登錄實際完成日的核准不得寫預設日起算標示");
+        assertEquals(0, countAuditAction("DESTROY_APPROVED_WITH_DEFAULT_DATE"),
+                "已登錄實際完成日的核准不得寫預設日起算標示（拒絕制下該動作不再產生）");
         String approveText = findAuditNewData("DESTROY_APPROVE");
         assertNotNull(approveText);
         assertTrue(approveText.contains("closingBasis=REGISTERED"), approveText);
     }
 
     @Test
-    @DisplayName("G03: 批次 overload 未登錄年度核准亦須標示；已登錄者不標示")
-    void testG03_BatchApprovalFlaggedOnlyWhenUnregistered() throws SQLException {
+    @DisplayName("G03: 批次 overload 未登錄年度拒絕銷毀；已登錄者核准成功且不寫標示")
+    void testG03_BatchApprovalRefusedWhenUnregistered() throws SQLException {
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                retentionService.recordDestructionApproval("BATCH-G03", "VOUCHER", "V-2019-G03",
+                        LocalDate.of(2019, 12, 31), LocalDate.of(2035, 1, 1), "已逾法定 5 年", "Bob"));
+        assertTrue(be.getMessage().contains("尚未登記實際決算完成日"), be.getMessage());
+        assertTrue(be.getMessage().contains("須先登記"), be.getMessage());
+        assertEquals(0, countAuditAction("DESTROY_APPROVE"));
+        assertEquals(0, countAuditAction("DESTROY_APPROVED_WITH_DEFAULT_DATE"),
+                "拒絕制下不得再寫入預設日起算標示紀錄");
+
+        // 登記 2019 年度實際完成日後，同一批次申請即可核准。
+        retentionService.recordAnnualClosingCompletion(2019, LocalDate.of(2020, 5, 15), "Bob");
         var rec = retentionService.recordDestructionApproval("BATCH-G03", "VOUCHER", "V-2019-G03",
                 LocalDate.of(2019, 12, 31), LocalDate.of(2035, 1, 1), "已逾法定 5 年", "Bob");
-        assertEquals(LocalDate.of(2020, 6, 30), rec.closingCompletionDate());
-        assertEquals(1, countAuditAction(RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE));
+        assertEquals(LocalDate.of(2020, 5, 15), rec.closingCompletionDate());
+        assertEquals(0, countAuditAction("DESTROY_APPROVED_WITH_DEFAULT_DATE"),
+                "已登錄年度的批次核准不得寫標示紀錄");
 
         retentionService.recordAnnualClosingCompletion(2018, LocalDate.of(2019, 5, 15), "Bob");
         retentionService.recordDestructionApproval("BATCH-G03B", "VOUCHER", "V-2018-G03",
                 LocalDate.of(2018, 12, 31), LocalDate.of(2025, 1, 1), "已逾法定 5 年", "Bob");
-        assertEquals(1, countAuditAction(RetentionPolicyService.DESTROY_APPROVED_WITH_DEFAULT_DATE),
+        assertEquals(0, countAuditAction("DESTROY_APPROVED_WITH_DEFAULT_DATE"),
                 "已登錄年度的批次核准不得再寫標示紀錄");
     }
 
