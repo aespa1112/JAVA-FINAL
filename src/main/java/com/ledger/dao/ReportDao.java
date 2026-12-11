@@ -675,4 +675,23 @@ public class ReportDao {
         if (code.startsWith("22") || code.startsWith("23") || code.startsWith("25")) return "NON_CURRENT";
         return "OTHER";
     }
+
+    /**
+     * 流動與非流動分類標準揭露預設文字（P1-03）。
+     *
+     * <p>文字內容以程式現有規則為準（{@link #classifyAccount}），未發明新規則：
+     * 優先依 {@code accounts.classification} 欄位（CURRENT 為流動、NON_CURRENT 為
+     * 非流動）；欄位缺失或為空時依代號區間推斷——11xx／12xx 為流動資產，
+     * 14xx／15xx／16xx／17xx／18xx 為非流動資產，21xx 為流動負債，
+     * 22xx／23xx／25xx 為非流動負債；其餘科目（含權益與損益類）不分類。
+     * 當年度 report_notes 有人工登錄的 CLASSIFICATION_STANDARD 時，
+     * 匯出改用該人工文字（見 {@code ReportNoteService#getClassificationDisclosure}）。</p>
+     */
+    public static String defaultClassificationStandardText() {
+        return "流動與非流動分類標準：優先依會計科目檔 classification 欄位"
+                + "（CURRENT 為流動、NON_CURRENT 為非流動）；欄位缺失或為空時，"
+                + "依科目代號區間推斷：11xx、12xx 為流動資產，14xx、15xx、16xx、17xx、18xx"
+                + " 為非流動資產，21xx 為流動負債，22xx、23xx、25xx 為非流動負債；"
+                + "其餘科目（含權益與損益類）不分類。";
+    }
 }

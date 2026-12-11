@@ -35,6 +35,14 @@ public interface VoucherCommandService {
 
     void post(Connection conn, long voucherId, String reviewer);
 
+    /**
+     * 例外核准過帳（P1-04 登帳期限、P0-02 附件規則）：傳票日期逾登帳期限或
+     * 未達附件規則時，CHECKER 須附理由方可過帳，理由寫入審計紀錄。
+     */
+    void post(long voucherId, String reviewer, String exceptionReason);
+
+    void post(Connection conn, long voucherId, String reviewer, String exceptionReason);
+
     Voucher reverse(long originId, String reason, String operator);
 
     Voucher reverse(long originId, String targetDate, String reason, String operator);

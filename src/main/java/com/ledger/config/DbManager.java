@@ -9,17 +9,23 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 資料庫管理中心（port 自 r10–r13 鏈，依 main 現況調整）。
@@ -37,7 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *       必須共用外層傳入的同一條 {@code Connection}（conn overload／conn 傳遞，
  *       見下方約定）。診斷 API {@link #getActiveLeaseCount()} 回傳目前開啟中的
  *       租用連線數。</li>
- *   <li>遷移：schema v8；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v9；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -55,7 +61,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 8;
+    public static final int CURRENT_SCHEMA_VERSION = 9;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -477,12 +483,16 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v9，含全部
+            // v9 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
-            // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）
+            // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
+            // 內含 v7／v9 物件，此二遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
+            migrateToV9(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
+            recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
             verifyAndRepairSchemaIntegrity(conn);
             return;
@@ -526,8 +536,12 @@ public final class DbManager {
                 if (version < 8) {
                     migrateToV8(conn);
                 }
+                if (version < 9) {
+                    migrateToV9(conn);
+                }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
+                recordMigrationAudit(conn, version, CURRENT_SCHEMA_VERSION);
                 verifyAndRepairSchemaIntegrity(conn);
                 conn.commit();
             } catch (Exception e) {
@@ -1141,6 +1155,220 @@ public final class DbManager {
                 conn.setAutoCommit(originAutoCommit);
             }
         }
+    }
+
+    /**
+     * 遷移至 v9（驗收改善，MIGRATION-v9-acceptance.sql 的 Java 對等執行器，冪等）。
+     *
+     * <p>內容：vouchers.voucher_name、voucher_signatures、custody_records／
+     * custody_access_log、backup_records／restore_drill_records、
+     * schema_migrations、fixed_assets.depreciation_method＋
+     * depreciation_method_history、report_notes、tax_rate_versions（含 5 筆
+     * 種子稅率）、regulation_versions（含 4 筆法規 v1 登記）、OCI 科目
+     * 3401／3402／3403。</p>
+     *
+     * <p>執行方式：讀取 classpath 資源 {@code /sql/MIGRATION-v9-acceptance.sql}
+     * 並逐句執行。SQLite 的 ALTER TABLE ADD COLUMN 不支援 IF NOT EXISTS，
+     * 故執行器在執行 ALTER 句前以 PRAGMA table_info 檢查、欄位已存在時跳過
+     * （等效於 YearEndSchema.safeAddColumn；其餘語句本身即為 IF NOT EXISTS／
+     * INSERT OR IGNORE／NOT EXISTS，天然冪等）。由 {@link #migrateSchema}
+     * 在 v9 升級交易內呼叫；亦可單獨呼叫（自行管理交易）。</p>
+     */
+    public static void migrateToV9(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            List<String> statements = loadMigrationStatements("/sql/MIGRATION-v9-acceptance.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (isRedundantAddColumn(conn, sql)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v9 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * 讀取一支遷移 SQL 資源檔並切分為逐句清單（與 {@link #loadSchemaStatements}
+     * 相同切分規則：跳過 {@code --} 註解行與空行，以行尾 {@code ;} 為句界；
+     * 本檔不含觸發器，故不需觸發器特殊處理）。
+     */
+    private static List<String> loadMigrationStatements(String resourcePath) throws SQLException {
+        List<String> list = new ArrayList<>();
+        InputStream is = DbManager.class.getResourceAsStream(resourcePath);
+        if (is == null) {
+            Path fallback = Paths.get("src/main/resources" + resourcePath);
+            if (Files.exists(fallback)) {
+                try {
+                    is = Files.newInputStream(fallback);
+                } catch (Exception e) {
+                    throw new SQLException("無法讀取遷移檔案 " + resourcePath, e);
+                }
+            }
+        }
+        if (is == null) {
+            throw new SQLException("找不到遷移資源檔案 " + resourcePath);
+        }
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("--") || trimmed.isEmpty()) {
+                    continue;
+                }
+                sb.append(line).append("\n");
+                if (trimmed.endsWith(";")) {
+                    list.add(sb.toString().trim());
+                    sb.setLength(0);
+                }
+            }
+            if (!sb.toString().trim().isEmpty()) {
+                list.add(sb.toString().trim());
+            }
+        } catch (Exception e) {
+            throw new SQLException("解析遷移檔案失敗 " + resourcePath + ": " + e.getMessage(), e);
+        }
+        return list;
+    }
+
+    /** 冪等 ALTER 守衛：ALTER TABLE ... ADD COLUMN 句，若欄位已存在即跳過執行。 */
+    private static final Pattern ADD_COLUMN_PATTERN =
+            Pattern.compile("(?i)^ALTER\\s+TABLE\\s+(\\S+)\\s+ADD\\s+COLUMN\\s+(\\S+).*", Pattern.DOTALL);
+
+    private static boolean isRedundantAddColumn(Connection conn, String sql) throws SQLException {
+        Matcher m = ADD_COLUMN_PATTERN.matcher(sql.trim());
+        if (!m.matches()) {
+            return false;
+        }
+        String table = m.group(1).replace("\"", "").replace("`", "");
+        String column = m.group(2).replace("\"", "").replace("`", "");
+        return columnExists(conn, table, column);
+    }
+
+    /**
+     * 寫入 schema 遷移稽核紀錄（每次執行 schema 遷移時呼叫，由呼叫端交易包覆，
+     * 遷移失敗即隨事務回滾）。
+     *
+     * <ul>
+     *   <li>{@code schema_migrations}：寫入目標版本、執行時間（本地時間）與操作人
+     *       （目前登入使用者，未登入時為 SYSTEM）；同一版本重複寫入時更新時間／操作人。</li>
+     *   <li>{@code audit_log}：寫入一筆 {@code SCHEMA_MIGRATE}，target 為
+     *       {@code schema}、record_id 為目標版本、old_data／new_data 為
+     *       {@code v<舊版>}／{@code v<新版>}。雜湊鏈格式與
+     *       {@code AuditDao} 完全相同（canonical 字串以 {@code |} 連接
+     *       prevHash／action／target／recordId／operator／oldData／newData／
+     *       createdAt，SHA-256 小寫十六進位；本類別不依賴 dao 層，故在此
+     *       內聯實作，與 AuditDao.computeHash 相同格式）。</li>
+     * </ul>
+     */
+    public static void recordMigrationAudit(Connection conn, int fromVersion, int toVersion) throws SQLException {
+        String operator = SessionContext.getUser();
+        if (operator == null || operator.isBlank()) {
+            operator = "SYSTEM";
+        }
+        String appliedAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
+                    + "version INTEGER PRIMARY KEY, "
+                    + "applied_at TEXT NOT NULL, "
+                    + "operator TEXT)");
+        }
+        String upsert = "INSERT INTO schema_migrations (version, applied_at, operator) VALUES (?, ?, ?) "
+                + "ON CONFLICT(version) DO UPDATE SET applied_at = excluded.applied_at, "
+                + "operator = excluded.operator";
+        try (PreparedStatement ps = conn.prepareStatement(upsert)) {
+            ps.setInt(1, toVersion);
+            ps.setString(2, appliedAt);
+            ps.setString(3, operator);
+            ps.executeUpdate();
+        }
+        if (!tableExists(conn, "audit_log")) {
+            return;
+        }
+        ensureAuditHashColumns(conn);
+        String prevHash = "GENESIS";
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1")) {
+            if (rs.next()) {
+                String h = rs.getString(1);
+                if (h != null && !h.isBlank()) {
+                    prevHash = h;
+                }
+            }
+        }
+        String action = "SCHEMA_MIGRATE";
+        String target = "schema";
+        String oldData = "v" + fromVersion;
+        String newData = "v" + toVersion;
+        String hash = computeAuditHash(prevHash, action, target, (long) toVersion, operator, oldData, newData, appliedAt);
+        String sql = "INSERT INTO audit_log (action, target, record_id, operator, old_data, new_data, "
+                + "created_at, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, action);
+            ps.setString(2, target);
+            ps.setLong(3, toVersion);
+            ps.setString(4, operator);
+            ps.setString(5, oldData);
+            ps.setString(6, newData);
+            ps.setString(7, appliedAt);
+            ps.setString(8, prevHash);
+            ps.setString(9, hash);
+            ps.executeUpdate();
+        }
+    }
+
+    /** 冪等補欄：舊版 audit_log 若缺少 prev_hash/hash 欄位，在此補上（與 AuditDao.ensureHashColumns 相同語意）。 */
+    private static void ensureAuditHashColumns(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            if (!columnExists(conn, "audit_log", "prev_hash")) {
+                st.execute("ALTER TABLE audit_log ADD COLUMN prev_hash TEXT NOT NULL DEFAULT 'GENESIS'");
+            }
+            if (!columnExists(conn, "audit_log", "hash")) {
+                st.execute("ALTER TABLE audit_log ADD COLUMN hash TEXT NOT NULL DEFAULT ''");
+            }
+        }
+    }
+
+    /** 雜湊鏈雜湊：與 AuditDao.computeHash 相同的 canonical 格式與 SHA-256。 */
+    private static String computeAuditHash(String prevHash, String action, String target, Long recordId,
+                                           String operator, String oldData, String newData, String createdAt) throws SQLException {
+        String canonical = nullToEmpty(prevHash) + "|"
+                + nullToEmpty(action) + "|"
+                + nullToEmpty(target) + "|"
+                + (recordId == null ? "" : recordId.toString()) + "|"
+                + nullToEmpty(operator) + "|"
+                + nullToEmpty(oldData) + "|"
+                + nullToEmpty(newData) + "|"
+                + nullToEmpty(createdAt);
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception e) {
+            throw new SQLException("遷移稽核雜湊計算失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
     }
 
     private static boolean tableExists(Connection conn, String table) throws SQLException {

@@ -344,14 +344,18 @@ public class RetentionAuditTest {
         assertTrue(result.brokenIds().isEmpty());
 
         var rows = auditDao.findAll(10);
-        assertEquals(3, rows.size());
+        // 新鮮測試庫建庫時 DbManager 會寫一筆 SCHEMA_MIGRATE 遷移稽核
+        // （recordMigrationAudit，v9 起），故共 4 筆：遷移 1 筆＋測試 3 筆。
+        assertEquals(4, rows.size());
         // 依 id 升冪檢查串連：首筆 prev=GENESIS，其後 prev=前筆 hash。
         // （註：List.reversed() 為 Java 21 API，本專案為 Java 17，故以顯式反轉取代。）
         var asc = new java.util.ArrayList<>(rows);
         java.util.Collections.reverse(asc);
+        assertEquals("SCHEMA_MIGRATE", asc.get(0).action(), "首筆應為建庫遷移稽核");
         assertEquals(AuditDao.GENESIS_PREV_HASH, asc.get(0).prevHash());
         assertEquals(asc.get(0).hash(), asc.get(1).prevHash());
         assertEquals(asc.get(1).hash(), asc.get(2).prevHash());
+        assertEquals(asc.get(2).hash(), asc.get(3).prevHash());
         assertNotNull(asc.get(0).hash());
         assertEquals(64, asc.get(0).hash().length(), "SHA-256 十六進位應為 64 字元");
     }
@@ -583,7 +587,7 @@ public class RetentionAuditTest {
     @DisplayName("C20: v8 遷移後 schema_version 為 8，且新欄位存在")
     void testC20_SchemaVersion4() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(8, DbManager.getSchemaVersion(conn));
+            assertEquals(9, DbManager.getSchemaVersion(conn));
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("PRAGMA table_info(audit_log)")) {
                 boolean hasPrev = false, hasHash = false;

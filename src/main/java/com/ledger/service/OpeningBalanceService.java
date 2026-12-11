@@ -132,7 +132,8 @@ public class OpeningBalanceService {
                 if (!voucher.summary().contains("[OPENING BALANCE]")) {
                     throw new BusinessException("傳票 " + voucher.voucherNo() + " 非期初餘額傳票，不得以期初流程過帳");
                 }
-                voucherService.post(conn, voucherId, norm);
+                // 期初餘額匯入屬系統初始建置，非遲延登帳：以 CHECKER 例外理由過帳（P1-04）。
+                voucherService.post(conn, voucherId, norm, "期初餘額匯入");
                 auditDao.log(conn, "OPENING_BALANCE_POSTED", "vouchers", voucherId, norm, "DRAFT", "POSTED");
                 conn.commit();
             } catch (Exception e) {

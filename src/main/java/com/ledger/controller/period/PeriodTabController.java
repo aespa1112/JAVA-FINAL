@@ -303,7 +303,7 @@ host.showError("期初失敗", ex.getMessage());
         return dlg.showAndWait();
     }
 
-    /** 查詢某年度已登錄的決算程序完成日（未登錄者提示預設起算日）。 */
+    /** 查詢某年度已登錄的決算程序完成日（未登錄者提示預設起算日，並區分已登記／未登錄）。 */
     @FXML
     public void onQueryClosingCompletion() {
         askFiscalYear("查詢決算完成日", "查詢某會計年度已登錄的決算程序辦理終了日").ifPresent(year -> {
@@ -311,10 +311,11 @@ host.showError("期初失敗", ex.getMessage());
                 LocalDate recorded = retentionService.getAnnualClosingCompletionDate(year);
                 if (recorded != null) {
                     host.showInfo("決算完成日",
-                            String.format("%d 年度決算程序辦理終了日：%s\n（保存年限自該日起算）", year, recorded));
+                            String.format("%d 年度決算程序辦理終了日：%s\n（已登記實際完成日，保存年限自該日起算）", year, recorded));
                 } else {
                     host.showInfo("決算完成日",
-                            String.format("%d 年度尚未登錄決算完成日。\n未登錄時保存起算預設為次年 6 月 30 日（%d-06-30）。",
+                            String.format("%d 年度尚未登錄決算完成日（未登錄，顯示預設值）。\n未登錄時保存起算預設為次年 6 月 30 日（%d-06-30），僅供顯示參考。\n"
+                                            + "注意：銷毀核准若以預設日起算，將以「預設日起算」標示並寫入審計紀錄；請儘速登記實際決算完成日。",
                                     year, year + 1));
                 }
             } catch (Exception e) {

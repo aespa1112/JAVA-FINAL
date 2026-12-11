@@ -346,7 +346,7 @@ public class TaxChartTest {
     @DisplayName("CHART-01: 原有 28 筆科目全數保留（代碼、名稱皆未變動）")
     void testChart01_Legacy28AccountsPreserved() throws SQLException {
         List<Account> all = accountDao.findAll();
-        assertEquals(65, all.size(), "32 筆原有（含 v8 新增 1103／1104／2123／2201）＋31 筆 v4 新增＋2 筆 v6 營業外（7201／7202）＝65 筆科目");
+        assertEquals(68, all.size(), "32 筆原有（含 v8 新增 1103／1104／2123／2201）＋31 筆 v4 新增＋2 筆 v6 營業外（7201／7202）＋3 筆 v9 其他綜合損益（3401／3402／3403）＝68 筆科目");
         for (String code : LEGACY_28_CODES) {
             assertTrue(accountDao.findByCode(code).isPresent(), "原有科目不得消失: " + code);
         }

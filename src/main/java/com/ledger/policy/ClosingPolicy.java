@@ -30,14 +30,19 @@ public final class ClosingPolicy {
             REQUIRED_MONTHS, MONTHS_REQUIRING_PRIOR_CLOSE,
             CLOSED_STATUS, DRAFT_STATUS, POSTED_STATUS);
 
+    /** 現行已查證規則的法規版本（regulation_versions 登記為 v1）。 */
+    public static final String DEFAULT_REGULATION_VERSION = "v1";
+
     private final int requiredMonths;
     private final int monthsRequiringPriorClose;
     private final String closedStatus;
     private final String draftStatus;
     private final String postedStatus;
+    /** 本政策所依據的法規版本（不可變；預設 "v1"，見 regulation_versions）。 */
+    private final String regulationVersion;
 
     /**
-     * 以「年度月數／須事前結帳月數／狀態字串」建立政策。
+     * 以「年度月數／須事前結帳月數／狀態字串」建立政策（法規版本預設 "v1"）。
      *
      * @param requiredMonths             年度完整月數（須 &gt; 0）
      * @param monthsRequiringPriorClose  結帳前須已結帳的月數（0..requiredMonths - 1；
@@ -45,6 +50,20 @@ public final class ClosingPolicy {
      */
     public ClosingPolicy(int requiredMonths, int monthsRequiringPriorClose,
                          String closedStatus, String draftStatus, String postedStatus) {
+        this(requiredMonths, monthsRequiringPriorClose, closedStatus, draftStatus, postedStatus,
+                DEFAULT_REGULATION_VERSION);
+    }
+
+    /**
+     * 以「年度月數／須事前結帳月數／狀態字串／法規版本」建立政策。
+     *
+     * @param requiredMonths             年度完整月數（須 &gt; 0）
+     * @param monthsRequiringPriorClose  結帳前須已結帳的月數（0..requiredMonths - 1；
+     *                                   最後一個月由結帳流程自行處理，故不計入）
+     */
+    public ClosingPolicy(int requiredMonths, int monthsRequiringPriorClose,
+                         String closedStatus, String draftStatus, String postedStatus,
+                         String regulationVersion) {
         if (requiredMonths <= 0) {
             throw new IllegalArgumentException("年度完整月數必須大於零");
         }
@@ -56,11 +75,20 @@ public final class ClosingPolicy {
                 || postedStatus == null || postedStatus.isBlank()) {
             throw new IllegalArgumentException("狀態字串不可為空");
         }
+        if (regulationVersion == null || regulationVersion.isBlank()) {
+            throw new IllegalArgumentException("法規版本不可為空");
+        }
         this.requiredMonths = requiredMonths;
         this.monthsRequiringPriorClose = monthsRequiringPriorClose;
         this.closedStatus = closedStatus;
         this.draftStatus = draftStatus;
         this.postedStatus = postedStatus;
+        this.regulationVersion = regulationVersion.trim();
+    }
+
+    /** 本政策所依據的法規版本（預設 "v1"）。 */
+    public String regulationVersion() {
+        return regulationVersion;
     }
 
     /** 年度完整月數（12）。 */

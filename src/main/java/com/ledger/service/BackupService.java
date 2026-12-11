@@ -6,21 +6,107 @@ import com.ledger.exception.BusinessException;
 import com.ledger.config.SessionContext;
 import com.ledger.model.OperatorRole;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.EnumSet;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Logger;
+import javax.crypto.Cipher;
+import javax.crypto.CipherInputStream;
+import javax.crypto.CipherOutputStream;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
 
+/**
+ * 帳套備份／還原服務（P0-04 備份安全，schema v9）。
+ *
+ * <p>安全要點（操作說明見 {@code docs/backup-security-note.md}）：</p>
+ * <ul>
+ *   <li><b>備份加密</b>：新備份一律以 AES-256-GCM 加密後寫出，檔頭 magic {@code ENC1}
+ *       ＋金鑰版本＋12 位元組 IV＋密文（含 128 位元 GCM 驗證標籤），副檔名 {@code .db.enc}。
+ *       資料加密金鑰（DEK，32 位元組隨機）存於外部 keystore（預設
+ *       {@code ~/.ledger_security/backup_keys.properties}，可由
+ *       {@code ledger.backup.keystore.path} 指定，禁止與 {@code data/}、
+ *       {@code backup/}、{@code attachments/} 共置），DEK 本身再以 KEK 經
+ *       AES-256-GCM 加密（KEK 經 Windows DPAPI 或 PBKDF2 降級模式保護）——
+ *       與 {@link AttachmentService} 的 HMAC keystore 相同模式、各自獨立的金鑰域。</li>
+ *   <li><b>舊備份相容</b>：無 {@code ENC1} 檔頭者視為未加密明文舊備份，仍可還原，
+ *       還原時寫入 {@code RESTORE_LEGACY_PLAINTEXT} 審計紀錄。</li>
+ *   <li><b>檔案級完整性</b>：備份時計算 SHA-256，寫入備份檔旁的 {@code .sha256}
+ *       sidecar 檔並記入 {@code backup_records.sha256_hex}；還原／演練前比對，
+ *       不符拒絕並寫入 {@code RESTORE_CHECKSUM_MISMATCH} 審計紀錄。
+ *       無 sidecar 且無紀錄可比對的舊備份視為無參照（legacy），放行但留痕。</li>
+ *   <li><b>異地備份</b>：第二備份目錄存於 {@code system_meta.backup_offsite_dir}
+ *      （CHECKER 可改），備份時同步複製一份加密備份（含 sidecar）並比對 SHA-256，
+ *       結果寫入 {@code backup_records.offsite_path／offsite_verified}。
+ *       本系統不提供雲端上傳，異地指本機另一路徑。</li>
+ *   <li><b>紀錄表</b>：每次備份／還原寫入 {@code backup_records}；復原演練
+ *       （還原到暫存庫、執行 integrity_check、不動現行庫）結果寫入
+ *       {@code restore_drill_records}。</li>
+ *   <li><b>權限</b>：備份／還原／演練／異地目錄設定皆僅 CHECKER 可執行。</li>
+ * </ul>
+ */
 public class BackupService {
 
+    private static final Logger LOG = Logger.getLogger(BackupService.class.getName());
+
     private final AuditDao auditDao;
+
+    // ---------- 加密備份檔格式 ----------
+
+    /** 加密備份檔頭 magic（4 位元組 ASCII）。 */
+    public static final String BACKUP_FILE_MAGIC = "ENC1";
+    private static final byte[] FILE_MAGIC_BYTES = BACKUP_FILE_MAGIC.getBytes(StandardCharsets.US_ASCII);
+    private static final int GCM_IV_BYTES = 12;
+    private static final int GCM_TAG_BITS = 128;
+
+    /** 異地備份目錄設定鍵（system_meta）。 */
+    public static final String OFFSITE_DIR_META_KEY = "backup_offsite_dir";
+
+    // ---------- 外部 keystore（沿用 AttachmentService 模式，獨立金鑰域） ----------
+
+    private static final String KEYSTORE_SYS_PROP = "ledger.backup.keystore.path";
+    private static final String FORCE_FALLBACK_PROP = "ledger.backup.forceFallback";
+    private static final String ENC_PREFIX = "ENCv1:";
+    private static final Object KEYSTORE_LOCK = new Object();
+    private static final Map<Path, byte[]> KEK_CACHE = new ConcurrentHashMap<>();
+    private static volatile boolean forcePermissionFailureForTest = false;
+    /** KEK 保護模式（DPAPI 或 PBKDF2 降級），供 keystore history 記錄用。 */
+    private static volatile String lastProtectionMode;
 
     public BackupService() {
         this(new AuditDao());
@@ -55,6 +141,8 @@ public class BackupService {
         }
     }
 
+    // ---------- 備份 ----------
+
     public Path backup(Path dbFile, Path backupDir, String operator) throws IOException {
         if (!Files.exists(dbFile)) {
             throw new IOException("資料庫檔案不存在: " + dbFile);
@@ -65,6 +153,9 @@ public class BackupService {
         //（舊版僅擋 AUDITOR，ADMIN/MAKER 可備份，現收緊為白名單）。
         SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
 
+        // 異地目錄為帳套級設定（system_meta），先讀出；讀不到視為未設定，不影響主備份。
+        String offsiteDirStr = getOffsiteDir();
+
         if (!Files.exists(backupDir)) {
             Files.createDirectories(backupDir);
         }
@@ -72,7 +163,8 @@ public class BackupService {
         String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
         String baseName = dbFile.getFileName().toString().replace(".db", "");
         String backupName = baseName + "_" + timestamp + ".db";
-        Path target = backupDir.resolve(backupName);
+        Path target = backupDir.resolve(backupName + ".enc");
+        Path plainTemp = backupDir.resolve(backupName + ".plain.tmp");
 
         try (Connection conn = DbManager.get();
              Statement st = conn.createStatement()) {
@@ -83,19 +175,53 @@ public class BackupService {
                     throw new IOException("資料庫完整性校驗失敗，中止備份");
                 }
             }
-            auditDao.log(conn, "BACKUP", "database", null, normOp, null, "File: " + target.getFileName());
+            auditDao.log(conn, "BACKUP", "database", null, normOp, null,
+                    "File: " + target.getFileName() + " (AES-256-GCM)");
             st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
 
-            // 跳脫單引號防護
-            String vacuumPath = target.toAbsolutePath().toString().replace("'", "''");
-            Files.deleteIfExists(target);
+            // 跳脫單引號防護；先以 VACUUM INTO 產出一致性快照（明文暫存檔），再加密寫出。
+            String vacuumPath = plainTemp.toAbsolutePath().toString().replace("'", "''");
+            Files.deleteIfExists(plainTemp);
             st.execute("VACUUM INTO '" + vacuumPath + "';");
         } catch (SQLException e) {
             throw new IOException("資料庫備份失敗: " + e.getMessage(), e);
         }
 
+        try {
+            // 加密寫出（金鑰庫不可用時 fail-closed：不產出明文備份）。
+            Files.deleteIfExists(target);
+            encryptFile(plainTemp, target, getActiveBackupKey());
+        } catch (IOException e) {
+            Files.deleteIfExists(target);
+            throw new IOException("備份加密失敗，中止備份（未產出明文備份）: " + e.getMessage(), e);
+        } finally {
+            Files.deleteIfExists(plainTemp);
+        }
+
+        // 檔案級完整性：SHA-256（對寫出的加密檔計算）＋ sidecar。
+        String sha256Hex = computeSha256Hex(target);
+        writeChecksumSidecar(target, sha256Hex);
+
+        // 異地複製＋驗證（失敗不拖垮主備份，但留紀錄與審計）。
+        String offsitePath = null;
+        boolean offsiteVerified = false;
+        if (offsiteDirStr != null && !offsiteDirStr.isBlank()) {
+            OffsiteResult off = copyOffsite(target, checksumSidecarPath(target), offsiteDirStr, backupDir, normOp);
+            offsitePath = off.path();
+            offsiteVerified = off.verified();
+        }
+
+        // 備份紀錄表（寫入現行庫；失敗僅警告，不推翻已完成的備份檔）。
+        try (Connection conn = DbManager.get()) {
+            insertBackupRecord(conn, normOp, target, sha256Hex, true, offsitePath, offsiteVerified);
+        } catch (SQLException e) {
+            LOG.warning("寫入 backup_records 失敗（備份檔本身已完成）: " + e.getMessage());
+        }
+
         return target;
     }
+
+    // ---------- 還原 ----------
 
     public void restore(Path backupFile, Path targetDbFile, String operator) throws IOException {
         String normOp = SessionContext.resolveOperator(operator);
@@ -107,8 +233,538 @@ public class BackupService {
             throw new IOException("備份檔案不存在: " + backupFile);
         }
 
-        // 檢查客戶帳套身分匹配性，嚴防跨客戶帳套混用（優先由資料庫內載 system_meta client_id 比對，杜絕改檔名繞過）
-        String backupClientId = readClientIdFromDbFile(backupFile);
+        boolean encrypted = isEncryptedBackup(backupFile);
+        // 還原前先查出現有紀錄中的異地資訊（還原後要寫入新庫的 backup_records 列時沿用）。
+        OffsiteInfo priorOffsite = lookupBackupRecordMeta(backupFile);
+
+        // 還原來源一律為明文：未加密即原檔；加密則先解密到暫存檔。
+        Path plainSource = backupFile;
+        Path decryptedTemp = null;
+        try {
+            if (encrypted) {
+                // 1a. 先比對已存檔案的 checksum（sidecar 或 backup_records），不符拒絕。
+                verifyStoredChecksumOrThrow(backupFile, normOp);
+                // 1b. 解密到暫存檔（GCM 驗證標籤不符即拒絕）。
+                decryptedTemp = decryptBackupToTemp(backupFile);
+                plainSource = decryptedTemp;
+                // 1c. 客戶身分比對（以解密後明文內容為準；檔名比對沿用原始備份檔名）。
+                assertClientIdCompatible(plainSource, backupFile, targetDbFile);
+                // 1d. 完整性驗證（解密後明文）。
+                if (!checkFileIntegrity(plainSource)) {
+                    throw new IOException("待還原備份檔案完整性校驗未通過，中止還原！");
+                }
+            } else {
+                // 既有順序：先客戶身分比對（保留既有測試對 dummy／偽造檔名的
+                // BusinessException 行為），再 checksum、再完整性。
+                assertClientIdCompatible(backupFile, backupFile, targetDbFile);
+                verifyStoredChecksumOrThrow(backupFile, normOp);
+                if (!checkFileIntegrity(backupFile)) {
+                    throw new IOException("待還原備份檔案完整性校驗未通過，中止還原！");
+                }
+            }
+
+            // 2. 還原前先合併目標庫 WAL，並建立安全快照
+            Path safetyBackup = null;
+            if (Files.exists(targetDbFile)) {
+                try (Connection conn = DbManager.get();
+                     Statement st = conn.createStatement()) {
+                    st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
+                } catch (SQLException ignored) {
+                }
+
+                Path backupDir = backupFile.getParent() != null ? backupFile.getParent() : Paths.get("backup");
+                if (!Files.exists(backupDir)) {
+                    Files.createDirectories(backupDir);
+                }
+                safetyBackup = backupDir.resolve("safety_pre_restore_" + System.currentTimeMillis() + ".db");
+                try {
+                    Files.copy(targetDbFile, safetyBackup, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    throw new IOException("建立還原前安全快照失敗，中止還原操作以保護原資料！", e);
+                }
+            }
+
+            // 3. 關閉目前連線
+            DbManager.closeCurrent();
+
+            // 4. 清理目標庫關聯的舊 -wal 與 -shm
+            Path walFile = Paths.get(targetDbFile.toString() + "-wal");
+            Path shmFile = Paths.get(targetDbFile.toString() + "-shm");
+            Files.deleteIfExists(walFile);
+            Files.deleteIfExists(shmFile);
+
+            try {
+                // 5. 覆蓋還原（以明文來源覆蓋；加密備份還原的是解密後暫存檔）
+                Files.copy(plainSource, targetDbFile, StandardCopyOption.REPLACE_EXISTING);
+
+                // 6. 重新開啟連線並驗證
+                DbManager.switchDatabase(targetDbFile.toString());
+                if (!checkIntegrity()) {
+                    throw new IOException("還原後資料庫完整性驗證失敗！");
+                }
+
+                try (Connection conn = DbManager.get()) {
+                    auditDao.log(conn, "RESTORE", "database", null, normOp,
+                            "Source: " + backupFile.getFileName(), "Success");
+                    if (!encrypted) {
+                        auditDao.log(conn, "RESTORE_LEGACY_PLAINTEXT", "database", null, normOp,
+                                "Source: " + backupFile.getFileName(),
+                                "UNENCRYPTED_LEGACY: 未加密明文舊備份已還原，建議重新備份為加密格式");
+                    }
+                }
+                // 還原紀錄寫入 backup_records（寫入已還原的新庫；失敗僅警告，不推翻還原）。
+                try (Connection conn = DbManager.get()) {
+                    String sha = null;
+                    try {
+                        sha = computeSha256Hex(backupFile);
+                    } catch (IOException ignored) {
+                    }
+                    insertBackupRecord(conn, normOp, backupFile, sha, encrypted,
+                            priorOffsite == null ? null : priorOffsite.path(),
+                            priorOffsite != null && priorOffsite.verified());
+                } catch (Exception e) {
+                    LOG.warning("還原後寫入 backup_records 失敗（還原本身已完成）: " + e.getMessage());
+                }
+            } catch (Exception e) {
+                // 失敗時由安全快照救回
+                if (safetyBackup != null && Files.exists(safetyBackup)) {
+                    try {
+                        DbManager.closeCurrent();
+                        Files.copy(safetyBackup, targetDbFile, StandardCopyOption.REPLACE_EXISTING);
+                        DbManager.switchDatabase(targetDbFile.toString());
+                    } catch (Exception ignored) {
+                    }
+                }
+                throw new IOException("還原過程發生錯誤: " + e.getMessage(), e);
+            }
+        } finally {
+            if (decryptedTemp != null) {
+                Files.deleteIfExists(decryptedTemp);
+            }
+        }
+    }
+
+    // ---------- 復原演練 ----------
+
+    /** 復原演練結果。 */
+    public record RestoreDrillResult(boolean passed, Long backupId, String notes) {}
+
+    /**
+     * 復原演練：將備份還原到暫存資料庫、執行 {@code PRAGMA integrity_check}、
+     * 記錄結果到 {@code restore_drill_records}，刪除暫存庫。絕不動現行庫。
+     * 僅 CHECKER 可執行。驗證失敗（checksum 不符、解密失敗、完整性未通過）
+     * 時回傳 {@code passed=false} 的結果並寫入 FAIL 紀錄，不拋例外；
+     * 僅前置條件不成立（檔案不存在、權限不足）時拋例外。
+     */
+    public RestoreDrillResult runRestoreDrill(Path backupFile, String operator) throws IOException {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+
+        if (!Files.exists(backupFile)) {
+            throw new IOException("備份檔案不存在: " + backupFile);
+        }
+
+        boolean encrypted = isEncryptedBackup(backupFile);
+        Long backupId = lookupBackupId(backupFile);
+        boolean passed = false;
+        String notes;
+        Path tempPlain = null;
+        Path drillDb = null;
+        try {
+            ChecksumStatus cs = verifyStoredChecksumOrThrow(backupFile, normOp);
+            if (encrypted) {
+                tempPlain = decryptBackupToTemp(backupFile);
+                drillDb = tempPlain;
+            } else {
+                drillDb = Files.createTempFile("ledger_restore_drill_", ".db");
+                Files.copy(backupFile, drillDb, StandardCopyOption.REPLACE_EXISTING);
+            }
+            String detail;
+            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + drillDb.toAbsolutePath());
+                 Statement st = conn.createStatement()) {
+                st.execute("PRAGMA busy_timeout = 5000;");
+                boolean ok;
+                try (ResultSet rs = st.executeQuery("PRAGMA integrity_check;")) {
+                    ok = rs.next() && "ok".equalsIgnoreCase(rs.getString(1));
+                }
+                if (!ok) {
+                    throw new IOException("integrity_check 未通過");
+                }
+                String schemaVer = readMetaValue(conn, "schema_version");
+                String clientId = readClientIdFromDbFile(drillDb);
+                detail = "integrity_check=ok; schema_version=" + (schemaVer == null ? "?" : schemaVer)
+                        + "; client_id=" + (clientId == null ? "?" : clientId);
+            }
+            passed = true;
+            notes = (encrypted ? "encrypted=AES-256-GCM" : "encrypted=false(legacy plaintext)")
+                    + "; checksum=" + (cs == ChecksumStatus.NO_REFERENCE ? "no-reference" : "verified")
+                    + "; " + detail;
+        } catch (Exception e) {
+            passed = false;
+            notes = "FAIL: " + e.getMessage();
+        } finally {
+            if (tempPlain != null) {
+                Files.deleteIfExists(tempPlain);
+            } else if (drillDb != null) {
+                Files.deleteIfExists(drillDb);
+            }
+        }
+
+        recordDrill(normOp, backupId, passed, notes);
+        auditBestEffort("RESTORE_DRILL", "database", backupId, normOp,
+                "File: " + backupFile.getFileName(),
+                (passed ? "PASS" : "FAIL") + "; " + notes);
+        return new RestoreDrillResult(passed, backupId, notes);
+    }
+
+    private void recordDrill(String operator, Long backupId, boolean passed, String notes) {
+        try (Connection conn = DbManager.get()) {
+            ensureBackupTables(conn);
+            String sql = "INSERT INTO restore_drill_records (drill_at, operator, backup_id, result, notes) "
+                    + "VALUES (?, ?, ?, ?, ?)";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+                ps.setString(2, operator);
+                if (backupId != null) {
+                    ps.setLong(3, backupId);
+                } else {
+                    ps.setNull(3, Types.BIGINT);
+                }
+                ps.setString(4, passed ? "PASS" : "FAIL");
+                ps.setString(5, notes);
+                ps.executeUpdate();
+            }
+        } catch (SQLException e) {
+            LOG.warning("寫入 restore_drill_records 失敗: " + e.getMessage());
+        }
+    }
+
+    private static String readMetaValue(Connection conn, String key) {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT meta_value FROM system_meta WHERE meta_key = ?")) {
+            ps.setString(1, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (SQLException ignored) {
+            return null;
+        }
+    }
+
+    // ---------- 異地備份目錄 ----------
+
+    /** 讀取異地備份目錄（system_meta.backup_offsite_dir）；未設定或讀取失敗回傳 null。 */
+    public String getOffsiteDir() {
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT meta_value FROM system_meta WHERE meta_key = ?")) {
+            ps.setString(1, OFFSITE_DIR_META_KEY);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String v = rs.getString(1);
+                    return (v == null || v.isBlank()) ? null : v.trim();
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 設定異地備份目錄（僅 CHECKER）。目錄須為絕對路徑、不得與主備份目錄相同、
+     * 不得位於 data／attachments 目錄內；目錄不存在時建立。傳入空白即清除設定。
+     */
+    public void setOffsiteDir(String dir, String operator) throws IOException {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        if (dir == null || dir.isBlank()) {
+            try (Connection conn = DbManager.get();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "DELETE FROM system_meta WHERE meta_key = ?")) {
+                ps.setString(1, OFFSITE_DIR_META_KEY);
+                ps.executeUpdate();
+                auditDao.log(conn, "BACKUP_OFFSITE_DIR_SET", "system_meta", null, normOp, null, "cleared");
+            } catch (SQLException e) {
+                throw new IOException("清除異地備份目錄設定失敗: " + e.getMessage(), e);
+            }
+            return;
+        }
+        Path p = Paths.get(dir.trim()).toAbsolutePath().normalize();
+        Path primary = Paths.get("backup").toAbsolutePath().normalize();
+        if (p.equals(primary)) {
+            throw new BusinessException("異地備份目錄不得與主備份目錄相同");
+        }
+        Path dataDir = Paths.get("data").toAbsolutePath().normalize();
+        Path attachDir = Paths.get("attachments").toAbsolutePath().normalize();
+        if (p.startsWith(dataDir) || p.startsWith(attachDir)) {
+            throw new BusinessException("異地備份目錄不得位於資料庫（data/）或附件（attachments/）目錄內");
+        }
+        if (Files.exists(p) && !Files.isDirectory(p)) {
+            throw new BusinessException("異地備份目錄路徑已存在且不是目錄: " + p);
+        }
+        Files.createDirectories(p);
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "INSERT INTO system_meta (meta_key, meta_value) VALUES (?, ?) "
+                             + "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value")) {
+            ps.setString(1, OFFSITE_DIR_META_KEY);
+            ps.setString(2, p.toString());
+            ps.executeUpdate();
+            auditDao.log(conn, "BACKUP_OFFSITE_DIR_SET", "system_meta", null, normOp, null,
+                    "backup_offsite_dir=" + p);
+        } catch (SQLException e) {
+            throw new IOException("設定異地備份目錄失敗: " + e.getMessage(), e);
+        }
+    }
+
+    // ---------- 檔案級完整性（SHA-256 sidecar） ----------
+
+    /** 計算檔案 SHA-256（小寫 hex）。 */
+    public static String computeSha256Hex(Path file) throws IOException {
+        final MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 演算法不可用", e);
+        }
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                md.update(buf, 0, n);
+            }
+        }
+        return HexFormat.of().formatHex(md.digest());
+    }
+
+    /** 備份檔對應的 sidecar 路徑（檔名後加 {@code .sha256}）。 */
+    public static Path checksumSidecarPath(Path backupFile) {
+        return backupFile.resolveSibling(backupFile.getFileName().toString() + ".sha256");
+    }
+
+    /** 寫入 sidecar（格式與 sha256sum 相容：{@code <hex>␣␣<檔名>}）。 */
+    public void writeChecksumSidecar(Path backupFile, String sha256Hex) throws IOException {
+        String line = sha256Hex + "  " + backupFile.getFileName().toString() + System.lineSeparator();
+        Files.writeString(checksumSidecarPath(backupFile), line, StandardCharsets.UTF_8);
+    }
+
+    /** 讀取 sidecar 期望雜湊；無 sidecar 或格式無效回傳 null。 */
+    public String readChecksumSidecar(Path backupFile) {
+        Path sidecar = checksumSidecarPath(backupFile);
+        if (!Files.exists(sidecar)) {
+            return null;
+        }
+        try {
+            String content = Files.readString(sidecar, StandardCharsets.UTF_8).trim();
+            if (content.isEmpty()) {
+                return null;
+            }
+            String first = content.split("\\s+")[0];
+            return first.length() == 64 ? first.toLowerCase(Locale.ROOT) : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private enum ChecksumStatus { OK, MISMATCH, NO_REFERENCE }
+
+    private ChecksumStatus checkStoredChecksum(Path backupFile) throws IOException {
+        String actual = computeSha256Hex(backupFile);
+        String expected = readChecksumSidecar(backupFile);
+        if (expected == null) {
+            expected = lookupRecordedSha256(backupFile);
+        }
+        if (expected == null) {
+            return ChecksumStatus.NO_REFERENCE;
+        }
+        return expected.equalsIgnoreCase(actual) ? ChecksumStatus.OK : ChecksumStatus.MISMATCH;
+    }
+
+    /**
+     * 還原／演練前比對 checksum：sidecar 或 backup_records 有參照且不符時，
+     * 寫入 {@code RESTORE_CHECKSUM_MISMATCH} 審計紀錄並拒絕；無參照（舊備份）
+     * 時放行，回傳 {@link ChecksumStatus#NO_REFERENCE}。
+     */
+    private ChecksumStatus verifyStoredChecksumOrThrow(Path backupFile, String operator) throws IOException {
+        ChecksumStatus cs = checkStoredChecksum(backupFile);
+        if (cs == ChecksumStatus.MISMATCH) {
+            auditBestEffort("RESTORE_CHECKSUM_MISMATCH", "database", null, operator,
+                    "File: " + backupFile.getFileName(), "checksum mismatch：sidecar／紀錄雜湊與檔案不符，拒絕還原");
+            throw new IOException("備份檔案校驗和不符（可能已竄改或損毀），拒絕還原: " + backupFile.getFileName());
+        }
+        return cs;
+    }
+
+    private String lookupRecordedSha256(Path backupFile) {
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT sha256_hex FROM backup_records WHERE file_path = ? ORDER BY id DESC LIMIT 1")) {
+            ps.setString(1, backupFile.toAbsolutePath().toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getString(1);
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return null;
+    }
+
+    // ---------- 備份／還原紀錄表 ----------
+
+    private void ensureBackupTables(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS backup_records ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "created_at TEXT NOT NULL, "
+                    + "operator TEXT NOT NULL, "
+                    + "file_path TEXT NOT NULL, "
+                    + "file_size_bytes INTEGER, "
+                    + "sha256_hex TEXT NOT NULL, "
+                    + "encrypted INTEGER NOT NULL DEFAULT 1, "
+                    + "offsite_path TEXT, "
+                    + "offsite_verified INTEGER NOT NULL DEFAULT 0)");
+            st.execute("CREATE TABLE IF NOT EXISTS restore_drill_records ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "drill_at TEXT NOT NULL, "
+                    + "operator TEXT NOT NULL, "
+                    + "backup_id INTEGER REFERENCES backup_records(id), "
+                    + "result TEXT NOT NULL, "
+                    + "notes TEXT)");
+        }
+    }
+
+    private long insertBackupRecord(Connection conn, String operator, Path file, String sha256Hex,
+                                    boolean encrypted, String offsitePath, boolean offsiteVerified)
+            throws SQLException {
+        ensureBackupTables(conn);
+        long size = -1;
+        try {
+            size = Files.size(file);
+        } catch (IOException ignored) {
+        }
+        String sql = "INSERT INTO backup_records "
+                + "(created_at, operator, file_path, file_size_bytes, sha256_hex, encrypted, offsite_path, offsite_verified) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+            ps.setString(2, operator);
+            ps.setString(3, file.toAbsolutePath().toString());
+            if (size >= 0) {
+                ps.setLong(4, size);
+            } else {
+                ps.setNull(4, Types.BIGINT);
+            }
+            ps.setString(5, sha256Hex);
+            ps.setInt(6, encrypted ? 1 : 0);
+            if (offsitePath != null) {
+                ps.setString(7, offsitePath);
+            } else {
+                ps.setNull(7, Types.VARCHAR);
+            }
+            ps.setInt(8, offsiteVerified ? 1 : 0);
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                if (rs.next()) {
+                    return rs.getLong(1);
+                }
+            }
+        }
+        return -1;
+    }
+
+    private record OffsiteInfo(String path, boolean verified) {}
+
+    private OffsiteInfo lookupBackupRecordMeta(Path backupFile) {
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT offsite_path, offsite_verified FROM backup_records "
+                             + "WHERE file_path = ? ORDER BY id DESC LIMIT 1")) {
+            ps.setString(1, backupFile.toAbsolutePath().toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return new OffsiteInfo(rs.getString(1), rs.getInt(2) == 1);
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return null;
+    }
+
+    private Long lookupBackupId(Path backupFile) {
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT id FROM backup_records WHERE file_path = ? ORDER BY id DESC LIMIT 1")) {
+            ps.setString(1, backupFile.toAbsolutePath().toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getLong(1);
+                }
+            }
+        } catch (SQLException ignored) {
+        }
+        return null;
+    }
+
+    // ---------- 異地複製 ----------
+
+    private record OffsiteResult(String path, boolean verified) {}
+
+    /**
+     * 將加密備份（含 sidecar）複製到異地目錄並以 SHA-256 驗證複製結果。
+     * 任何失敗皆不拋例外（主備份不受影響），回傳 {@code (null, false)} 並寫審計。
+     */
+    private OffsiteResult copyOffsite(Path sourceFile, Path sidecarFile, String offsiteDirStr,
+                                      Path primaryBackupDir, String operator) {
+        Path offDir = Paths.get(offsiteDirStr).toAbsolutePath().normalize();
+        Path primary = primaryBackupDir.toAbsolutePath().normalize();
+        if (offDir.equals(primary)) {
+            auditBestEffort("BACKUP_OFFSITE_FAILED", "database", null, operator,
+                    "File: " + sourceFile.getFileName(), "異地目錄與主備份目錄相同，跳過異地複製");
+            return new OffsiteResult(null, false);
+        }
+        try {
+            if (!Files.exists(offDir)) {
+                Files.createDirectories(offDir);
+            }
+            if (!Files.isDirectory(offDir)) {
+                throw new IOException("異地目錄不是目錄: " + offDir);
+            }
+            Path dest = offDir.resolve(sourceFile.getFileName().toString());
+            Files.copy(sourceFile, dest, StandardCopyOption.REPLACE_EXISTING);
+            if (sidecarFile != null && Files.exists(sidecarFile)) {
+                Files.copy(sidecarFile, offDir.resolve(sidecarFile.getFileName().toString()),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+            String srcHash = computeSha256Hex(sourceFile);
+            String dstHash = computeSha256Hex(dest);
+            boolean verified = srcHash.equalsIgnoreCase(dstHash);
+            if (!verified) {
+                auditBestEffort("BACKUP_OFFSITE_FAILED", "database", null, operator,
+                        "File: " + sourceFile.getFileName(),
+                        "異地複製後 SHA-256 不符（來源 " + srcHash + "／異地 " + dstHash + "）");
+            }
+            return new OffsiteResult(dest.toAbsolutePath().toString(), verified);
+        } catch (IOException e) {
+            auditBestEffort("BACKUP_OFFSITE_FAILED", "database", null, operator,
+                    "File: " + sourceFile.getFileName(), "異地複製失敗: " + e.getMessage());
+            LOG.warning("異地備份複製失敗（主備份不受影響）: " + e.getMessage());
+            return new OffsiteResult(null, false);
+        }
+    }
+
+    // ---------- 客戶身分比對 ----------
+
+    /**
+     * 帳套身分比對（與舊版 restore 相同規則與措辭）：先比對資料庫內載
+     * {@code system_meta.client_id}（杜絕改檔名繞過），再比對檔名。
+     *
+     * @param contentFile 內容來源（明文庫檔；加密備份為解密後暫存檔）
+     * @param nameFile    檔名來源（原始備份檔；加密備份檔名須先去 {@code .enc} 後綴再比對，
+     *                    否則 {@code client_A_...db.enc} 會被誤判為不同帳套）
+     */
+    private void assertClientIdCompatible(Path contentFile, Path nameFile, Path targetDbFile) {
+        String backupClientId = readClientIdFromDbFile(contentFile);
         String targetClientId = readClientIdFromDbFile(targetDbFile);
 
         if (backupClientId != null && targetClientId != null && !backupClientId.equalsIgnoreCase(targetClientId)) {
@@ -116,72 +772,516 @@ public class BackupService {
         }
 
         String targetBase = DbManager.extractClientIdFromPath(targetDbFile.toString());
-        String backupBase = DbManager.extractClientIdFromPath(backupFile.toString());
+        String backupBase = DbManager.extractClientIdFromPath(stripEncryptedSuffix(nameFile).toString());
         if (targetBase != null && backupBase != null && targetBase.startsWith("client_") && backupBase.startsWith("client_")) {
             if (!targetBase.equalsIgnoreCase(backupBase)) {
                 throw new BusinessException(String.format("帳套身分不符：無法將 [%s] 的備份還原至目標帳套 [%s]，防止跨客戶資料污染！", backupBase, targetBase));
             }
         }
+    }
 
-        // 1. 先驗證待還原備份檔案完整性
-        if (!checkFileIntegrity(backupFile)) {
-            throw new IOException("待還原備份檔案完整性校驗未通過，中止還原！");
+    /** 加密備份檔名去 {@code .enc} 後綴（僅供檔名 client_id 比對用，不更動原檔）。 */
+    private static Path stripEncryptedSuffix(Path file) {
+        String name = file.getFileName().toString();
+        if (name.endsWith(".db.enc")) {
+            return file.resolveSibling(name.substring(0, name.length() - ".enc".length()));
         }
+        return file;
+    }
 
-        // 2. 還原前先合併目標庫 WAL，並建立安全快照
-        Path safetyBackup = null;
-        if (Files.exists(targetDbFile)) {
-            try (Connection conn = DbManager.get();
-                 Statement st = conn.createStatement()) {
-                st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
-            } catch (SQLException ignored) {
-            }
+    // ---------- 加密／解密 ----------
 
-            Path backupDir = backupFile.getParent() != null ? backupFile.getParent() : Paths.get("backup");
-            if (!Files.exists(backupDir)) {
-                Files.createDirectories(backupDir);
-            }
-            safetyBackup = backupDir.resolve("safety_pre_restore_" + System.currentTimeMillis() + ".db");
-            try {
-                Files.copy(targetDbFile, safetyBackup, StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException e) {
-                throw new IOException("建立還原前安全快照失敗，中止還原操作以保護原資料！", e);
-            }
+    /** 是否為加密備份（檔頭 magic {@code ENC1}）；無 magic 者視為未加密明文舊備份。 */
+    public static boolean isEncryptedBackup(Path file) {
+        if (file == null || !Files.exists(file)) {
+            return false;
         }
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] magic = in.readNBytes(FILE_MAGIC_BYTES.length);
+            return magic.length == FILE_MAGIC_BYTES.length && Arrays.equals(magic, FILE_MAGIC_BYTES);
+        } catch (IOException e) {
+            return false;
+        }
+    }
 
-        // 3. 關閉目前連線
-        DbManager.closeCurrent();
-
-        // 4. 清理目標庫關聯的舊 -wal 與 -shm
-        Path walFile = Paths.get(targetDbFile.toString() + "-wal");
-        Path shmFile = Paths.get(targetDbFile.toString() + "-shm");
-        Files.deleteIfExists(walFile);
-        Files.deleteIfExists(shmFile);
-
+    /**
+     * 加密檔格式：{@code ENC1}（4B）｜金鑰版本長度（1B）｜金鑰版本 UTF-8｜
+     * IV（12B）｜AES-256-GCM 密文（含 128 位元驗證標籤）。
+     */
+    private void encryptFile(Path plainFile, Path target, VersionedKey vk) throws IOException {
+        byte[] iv = new byte[GCM_IV_BYTES];
+        new SecureRandom().nextBytes(iv);
+        final Cipher cipher;
         try {
-            // 5. 覆蓋還原
-            Files.copy(backupFile, targetDbFile, StandardCopyOption.REPLACE_EXISTING);
-
-            // 6. 重新開啟連線並驗證
-            DbManager.switchDatabase(targetDbFile.toString());
-            if (!checkIntegrity()) {
-                throw new IOException("還原後資料庫完整性驗證失敗！");
-            }
-
-            try (Connection conn = DbManager.get()) {
-                auditDao.log(conn, "RESTORE", "database", null, normOp, "Source: " + backupFile.getFileName(), "Success");
-            }
+            cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(vk.keyBytes(), "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, iv));
         } catch (Exception e) {
-            // 失敗時由安全快照救回
-            if (safetyBackup != null && Files.exists(safetyBackup)) {
-                try {
-                    DbManager.closeCurrent();
-                    Files.copy(safetyBackup, targetDbFile, StandardCopyOption.REPLACE_EXISTING);
-                    DbManager.switchDatabase(targetDbFile.toString());
-                } catch (Exception ignored) {
+            throw new IOException("初始化備份加密失敗: " + e.getMessage(), e);
+        }
+        byte[] verBytes = vk.version().getBytes(StandardCharsets.UTF_8);
+        if (verBytes.length > 255) {
+            throw new IOException("備份金鑰版本過長");
+        }
+        try (InputStream in = Files.newInputStream(plainFile);
+             OutputStream rawOut = Files.newOutputStream(target)) {
+            rawOut.write(FILE_MAGIC_BYTES);
+            rawOut.write(verBytes.length);
+            rawOut.write(verBytes);
+            rawOut.write(iv);
+            try (CipherOutputStream cos = new CipherOutputStream(rawOut, cipher)) {
+                in.transferTo(cos);
+            }
+        }
+    }
+
+    /** 解密備份到暫存檔（GCM 驗證標籤不符即失敗；呼叫端負責刪除暫存檔）。 */
+    private Path decryptBackupToTemp(Path backupFile) throws IOException {
+        Path temp = Files.createTempFile("ledger_backup_decrypt_", ".db");
+        try (InputStream in = Files.newInputStream(backupFile)) {
+            byte[] magic = in.readNBytes(FILE_MAGIC_BYTES.length);
+            if (magic.length != FILE_MAGIC_BYTES.length || !Arrays.equals(magic, FILE_MAGIC_BYTES)) {
+                throw new IOException("備份檔不是加密格式（缺少 ENC1 檔頭）");
+            }
+            int verLen = in.read();
+            if (verLen <= 0) {
+                throw new IOException("加密備份檔頭毀損（金鑰版本長度無效）");
+            }
+            byte[] verBytes = in.readNBytes(verLen);
+            if (verBytes.length != verLen) {
+                throw new IOException("加密備份檔頭毀損（金鑰版本不完整）");
+            }
+            String version = new String(verBytes, StandardCharsets.UTF_8);
+            byte[] iv = in.readNBytes(GCM_IV_BYTES);
+            if (iv.length != GCM_IV_BYTES) {
+                throw new IOException("加密備份檔頭毀損（IV 不完整）");
+            }
+            byte[] key;
+            try {
+                key = getBackupKeyForVersion(version);
+            } catch (SecurityException se) {
+                throw se;
+            } catch (RuntimeException e) {
+                throw new IOException("讀取備份金鑰失敗: " + e.getMessage(), e);
+            }
+            if (key == null) {
+                throw new IOException("找不到備份金鑰版本 " + version + "，無法解密（金鑰庫可能已更換或遺失）");
+            }
+            final Cipher cipher;
+            try {
+                cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
+                        new GCMParameterSpec(GCM_TAG_BITS, iv));
+            } catch (Exception e) {
+                throw new IOException("初始化備份解密失敗: " + e.getMessage(), e);
+            }
+            try (CipherInputStream cis = new CipherInputStream(in, cipher);
+                 OutputStream out = Files.newOutputStream(temp)) {
+                cis.transferTo(out);
+            } catch (IOException e) {
+                throw new IOException("備份解密失敗（金鑰不符或檔案已竄改）: " + e.getMessage(), e);
+            }
+        } catch (IOException e) {
+            Files.deleteIfExists(temp);
+            throw e;
+        }
+        return temp;
+    }
+
+    // ---------- 外部 keystore（模式同 AttachmentService，獨立金鑰域） ----------
+
+    private record VersionedKey(String version, byte[] keyBytes) {}
+
+    /** 目前啟用中的備份金鑰版本（供稽核與文件確認）。 */
+    public static String getCurrentBackupKeyVersion() {
+        synchronized (KEYSTORE_LOCK) {
+            Properties props = loadOrInitKeystore(getKeystorePath());
+            return props.getProperty("active_version", "v1");
+        }
+    }
+
+    /** 目前外部備份金鑰儲存檔路徑（可供稽核確認未與資料庫或備份目錄共置）。 */
+    public static Path getExternalBackupKeystorePath() {
+        return getKeystorePath();
+    }
+
+    public static void clearInMemoryKeyCacheForTest() {
+        KEK_CACHE.clear();
+    }
+
+    public static void setForcePermissionFailureForTest(boolean force) {
+        forcePermissionFailureForTest = force;
+    }
+
+    private static VersionedKey getActiveBackupKey() {
+        synchronized (KEYSTORE_LOCK) {
+            Path ksPath = getKeystorePath();
+            Properties props = loadOrInitKeystore(ksPath);
+            String ver = props.getProperty("active_version", "v1");
+            String storedVal = props.getProperty("backup_key." + ver);
+            if (storedVal == null || storedVal.isBlank()) {
+                byte[] dek = generateRandomDek();
+                props.setProperty("backup_key." + ver, encryptDekHex(ksPath, dek));
+                saveKeystore(ksPath, props);
+                return new VersionedKey(ver, dek);
+            }
+            return new VersionedKey(ver, decryptDekHex(ksPath, storedVal));
+        }
+    }
+
+    private static byte[] getBackupKeyForVersion(String version) {
+        String ver = (version == null || version.isBlank()) ? "v1" : version.trim();
+        synchronized (KEYSTORE_LOCK) {
+            Path ksPath = getKeystorePath();
+            if (!Files.exists(ksPath, LinkOption.NOFOLLOW_LINKS)) {
+                return null;
+            }
+            Properties props = loadKeystoreOnly(ksPath);
+            String val = props.getProperty("backup_key." + ver);
+            if (val == null || val.isBlank()) {
+                return null;
+            }
+            return decryptDekHex(ksPath, val.trim());
+        }
+    }
+
+    private static Path getKeystorePath() {
+        String configured = System.getProperty(KEYSTORE_SYS_PROP);
+        Path candidate;
+        if (configured != null && !configured.isBlank()) {
+            candidate = Paths.get(configured.trim()).toAbsolutePath().normalize();
+        } else {
+            String home = System.getProperty("user.home", ".");
+            candidate = Paths.get(home, ".ledger_security", "backup_keys.properties")
+                    .toAbsolutePath().normalize();
+        }
+        Path dataDir = Paths.get("data").toAbsolutePath().normalize();
+        Path backupDir = Paths.get("backup").toAbsolutePath().normalize();
+        Path attachDir = Paths.get("attachments").toAbsolutePath().normalize();
+        if (candidate.startsWith(dataDir) || candidate.startsWith(backupDir) || candidate.startsWith(attachDir)) {
+            throw new SecurityException("備份金鑰儲存位置禁止與資料庫（data/）、備份目錄（backup/）或附件目錄（attachments/）共置: " + candidate);
+        }
+        AttachmentService.verifyKeystorePathSafety(candidate);
+        return candidate;
+    }
+
+    private static byte[] generateRandomDek() {
+        byte[] dek = new byte[32];
+        new SecureRandom().nextBytes(dek);
+        return dek;
+    }
+
+    private static Properties loadOrInitKeystore(Path ksPath) {
+        AttachmentService.verifyKeystorePathSafety(ksPath);
+        Properties props = Files.exists(ksPath, LinkOption.NOFOLLOW_LINKS)
+                ? loadKeystoreOnly(ksPath)
+                : new Properties();
+        boolean dirty = false;
+        if (!props.containsKey("active_version") || !props.containsKey("backup_key." + props.getProperty("active_version"))) {
+            String ver = props.getProperty("active_version", "v1");
+            props.setProperty("active_version", ver);
+            props.setProperty("backup_key." + ver, encryptDekHex(ksPath, generateRandomDek()));
+            props.setProperty("history." + ver, LocalDateTime.now() + "|init|mode=" + getLastProtectionModeName());
+            dirty = true;
+        }
+        // 舊版明文 hex 金鑰升級為 ENCv1 密文（與 AttachmentService 相同升級規則）。
+        for (String name : props.stringPropertyNames()) {
+            if (name.startsWith("backup_key.")) {
+                String v = props.getProperty(name);
+                if (v != null && !v.startsWith(ENC_PREFIX)) {
+                    props.setProperty(name, encryptDekHex(ksPath, HexFormat.of().parseHex(v.trim())));
+                    dirty = true;
                 }
             }
-            throw new IOException("還原過程發生錯誤: " + e.getMessage(), e);
+        }
+        if (dirty) {
+            saveKeystore(ksPath, props);
+        }
+        return props;
+    }
+
+    private static String getLastProtectionModeName() {
+        return lastProtectionMode == null ? "UNKNOWN" : lastProtectionMode;
+    }
+
+    private static Properties loadKeystoreOnly(Path ksPath) {
+        AttachmentService.verifyKeystorePathSafety(ksPath);
+        Properties props = new Properties();
+        try {
+            Path expectedReal = ksPath.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            try (InputStream in = Files.newInputStream(ksPath, LinkOption.NOFOLLOW_LINKS)) {
+                props.load(in);
+            }
+            Path afterReal = ksPath.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            if (!expectedReal.equals(afterReal)) {
+                throw new SecurityException("偵測到備份金鑰檔於讀取期間遭到替換（TOCTOU）: " + ksPath);
+            }
+        } catch (SecurityException se) {
+            throw se;
+        } catch (IOException e) {
+            throw new BusinessException("讀取外部備份金鑰儲存失敗: " + e.getMessage(), e);
+        }
+        return props;
+    }
+
+    private static void saveKeystore(Path ksPath, Properties props) {
+        AttachmentService.verifyKeystorePathSafety(ksPath);
+        try {
+            Path parent = ksPath.getParent();
+            if (parent != null && !Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(parent);
+                hardenFilePermissions(parent, true);
+            }
+            AttachmentService.verifyKeystorePathSafety(ksPath);
+            Path tmp = ksPath.resolveSibling(ksPath.getFileName().toString() + ".tmp");
+            if (Files.isSymbolicLink(tmp)) {
+                throw new SecurityException("安全異常：備份金鑰暫存檔不得為符號連結");
+            }
+            try {
+                try (OutputStream out = Files.newOutputStream(tmp)) {
+                    props.store(out, "JAVA-FINAL External Encrypted Backup Keystore (DO NOT STORE IN SQLITE)");
+                }
+                hardenFilePermissions(tmp, false);
+                AttachmentService.verifyKeystorePathSafety(ksPath);
+                Files.move(tmp, ksPath, StandardCopyOption.REPLACE_EXISTING);
+                hardenFilePermissions(ksPath, false);
+                AttachmentService.verifyKeystorePathSafety(ksPath);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } catch (SecurityException se) {
+            throw se;
+        } catch (IOException e) {
+            throw new BusinessException("寫入外部備份金鑰儲存失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static byte[] getOrCreateKek(Path ksPath) {
+        try {
+            Path parent = ksPath.getParent();
+            if (parent == null) {
+                throw new SecurityException("無效的備份金鑰父目錄");
+            }
+            if (!Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(parent);
+                hardenFilePermissions(parent, true);
+            }
+            AttachmentService.verifyKeystorePathSafety(ksPath);
+            Path realParent = parent.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            byte[] cached = KEK_CACHE.get(realParent);
+            if (cached != null) {
+                return cached;
+            }
+            Path kekFile = realParent.resolve(".backup_kek_store.bin");
+            verifyNoSymlink(kekFile);
+
+            boolean forceFallback = Boolean.getBoolean(FORCE_FALLBACK_PROP);
+            boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
+
+            if (Files.exists(kekFile, LinkOption.NOFOLLOW_LINKS)) {
+                String content = Files.readString(kekFile, StandardCharsets.UTF_8).trim();
+                byte[] kek;
+                if (content.startsWith("DPAPI:")) {
+                    kek = unprotectWithWindowsDpapi(content.substring("DPAPI:".length()));
+                    lastProtectionMode = "WINDOWS_DPAPI_AES256_GCM";
+                } else if (content.startsWith("PBKDF2")) {
+                    kek = deriveFallbackKek(realParent, false);
+                    lastProtectionMode = "FALLBACK_PBKDF2_AES256_GCM_OS_ACL";
+                } else {
+                    throw new SecurityException("無法識別的備份主金鑰儲存格式");
+                }
+                KEK_CACHE.put(realParent, kek);
+                return kek;
+            }
+
+            if (isWindows && !forceFallback) {
+                try {
+                    byte[] rawKek = new byte[32];
+                    new SecureRandom().nextBytes(rawKek);
+                    String dpapiBlob = protectWithWindowsDpapi(rawKek);
+                    Files.writeString(kekFile, "DPAPI:" + dpapiBlob, StandardCharsets.UTF_8);
+                    hardenFilePermissions(kekFile, false);
+                    lastProtectionMode = "WINDOWS_DPAPI_AES256_GCM";
+                    KEK_CACHE.put(realParent, rawKek);
+                    return rawKek;
+                } catch (Exception dpapiErr) {
+                    LOG.warning("Windows DPAPI 保護暫時無法使用，改採安全降級模式 PBKDF2+OS-ACL: " + dpapiErr.getMessage());
+                }
+            }
+
+            byte[] fallbackKek = deriveFallbackKek(realParent, true);
+            Files.writeString(kekFile, "PBKDF2", StandardCharsets.UTF_8);
+            hardenFilePermissions(kekFile, false);
+            lastProtectionMode = "FALLBACK_PBKDF2_AES256_GCM_OS_ACL";
+            KEK_CACHE.put(realParent, fallbackKek);
+            return fallbackKek;
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception e) {
+            throw new SecurityException("備份主金鑰準備失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static byte[] deriveFallbackKek(Path realParent, boolean createSaltIfMissing) throws Exception {
+        Path saltFile = realParent.resolve(".backup_kek_salt.bin");
+        verifyNoSymlink(saltFile);
+        byte[] salt;
+        if (Files.exists(saltFile, LinkOption.NOFOLLOW_LINKS)) {
+            salt = Files.readAllBytes(saltFile);
+        } else if (createSaltIfMissing) {
+            salt = new byte[32];
+            new SecureRandom().nextBytes(salt);
+            Files.write(saltFile, salt);
+            hardenFilePermissions(saltFile, false);
+        } else {
+            throw new SecurityException("缺少降級模式金鑰鹽值檔: " + saltFile);
+        }
+        String material = System.getProperty("user.name", "ledger") + "|" + realParent.toString();
+        PBEKeySpec spec = new PBEKeySpec(material.toCharArray(), salt, 120_000, 256);
+        SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+        return skf.generateSecret(spec).getEncoded();
+    }
+
+    private static String protectWithWindowsDpapi(byte[] rawKek) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "Add-Type -AssemblyName System.Security; "
+                + "$b=[Convert]::FromBase64String($env:LEDGER_KEK_PLAIN); "
+                + "$p=[System.Security.Cryptography.ProtectedData]::Protect($b,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); "
+                + "[Convert]::ToBase64String($p)");
+        pb.environment().put("LEDGER_KEK_PLAIN", Base64.getEncoder().encodeToString(rawKek));
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        int code = p.waitFor();
+        if (code != 0 || out.isEmpty()) {
+            throw new IOException("PowerShell DPAPI Protect failed (exit=" + code + "): " + out);
+        }
+        String[] lines = out.split("\\R");
+        return lines[lines.length - 1].trim();
+    }
+
+    private static byte[] unprotectWithWindowsDpapi(String dpapiBase64) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "Add-Type -AssemblyName System.Security; "
+                + "$p=[Convert]::FromBase64String($env:LEDGER_KEK_BLOB); "
+                + "$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); "
+                + "[Convert]::ToBase64String($b)");
+        pb.environment().put("LEDGER_KEK_BLOB", dpapiBase64.trim());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        int code = p.waitFor();
+        if (code != 0 || out.isEmpty()) {
+            throw new IOException("PowerShell DPAPI Unprotect failed (exit=" + code + "): " + out);
+        }
+        String[] lines = out.split("\\R");
+        return Base64.getDecoder().decode(lines[lines.length - 1].trim());
+    }
+
+    private static String encryptDekHex(Path ksPath, byte[] dek) {
+        try {
+            byte[] kek = getOrCreateKek(ksPath);
+            byte[] iv = new byte[12];
+            new SecureRandom().nextBytes(iv);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(kek, "AES"), new GCMParameterSpec(128, iv));
+            byte[] ct = cipher.doFinal(dek);
+            return ENC_PREFIX + HexFormat.of().formatHex(iv) + ":" + HexFormat.of().formatHex(ct);
+        } catch (Exception e) {
+            throw new BusinessException("加密備份金鑰失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static byte[] decryptDekHex(Path ksPath, String storedValue) {
+        if (!storedValue.startsWith(ENC_PREFIX)) {
+            return HexFormat.of().parseHex(storedValue); // 相容舊版明文 hex（升級時會改寫為密文）
+        }
+        try {
+            String rest = storedValue.substring(ENC_PREFIX.length());
+            int sep = rest.indexOf(':');
+            if (sep <= 0) {
+                throw new SecurityException("已毀損的加密備份金鑰格式");
+            }
+            byte[] iv = HexFormat.of().parseHex(rest.substring(0, sep));
+            byte[] ct = HexFormat.of().parseHex(rest.substring(sep + 1));
+            byte[] kek = getOrCreateKek(ksPath);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(kek, "AES"), new GCMParameterSpec(128, iv));
+            return cipher.doFinal(ct);
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception e) {
+            throw new SecurityException("解密外部備份金鑰失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static void verifyNoSymlink(Path p) throws IOException {
+        if (!Files.exists(p, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        if (Files.isSymbolicLink(p)) {
+            throw new SecurityException("安全異常：備份金鑰路徑不得為符號連結: " + p);
+        }
+        BasicFileAttributes attrs = Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (attrs.isSymbolicLink() || attrs.isOther()) {
+            throw new SecurityException("安全異常：備份金鑰路徑偵測到符號連結或 Windows Junction/Reparse Point: " + p);
+        }
+        Path rFollow = p.toRealPath();
+        Path rNoFollow = p.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        if (!rFollow.equals(rNoFollow)) {
+            throw new SecurityException("安全異常：備份金鑰實體路徑不一致: " + p);
+        }
+    }
+
+    private static void hardenFilePermissions(Path path, boolean isDir) {
+        if (forcePermissionFailureForTest) {
+            throw new SecurityException("模擬作業系統檔案權限設定失敗，拒絕略過安全保護: " + path);
+        }
+        try {
+            var posix = Files.getFileAttributeView(path, java.nio.file.attribute.PosixFileAttributeView.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (posix != null) {
+                Set<PosixFilePermission> perms = isDir
+                        ? EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE)
+                        : EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+                Files.setPosixFilePermissions(path, perms);
+                if (!AttachmentService.verifyKeystoreOsPermissions(path)) {
+                    throw new SecurityException("POSIX 權限驗證未通過: " + path);
+                }
+                return;
+            }
+            AclFileAttributeView aclView = Files.getFileAttributeView(path, AclFileAttributeView.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (aclView != null) {
+                UserPrincipal owner = aclView.getOwner();
+                AclEntry entry = AclEntry.newBuilder()
+                        .setType(AclEntryType.ALLOW)
+                        .setPrincipal(owner)
+                        .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+                        .build();
+                aclView.setAcl(java.util.List.of(entry));
+                if (!AttachmentService.verifyKeystoreOsPermissions(path)) {
+                    throw new SecurityException("Windows ACL 權限驗證未通過: " + path);
+                }
+                return;
+            }
+            throw new SecurityException("系統不支援 POSIX 或 Windows ACL 權限控管，無法確保金鑰安全: " + path);
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception e) {
+            throw new SecurityException("設定備份金鑰安全權限失敗，禁止靜默略過: " + e.getMessage(), e);
+        }
+    }
+
+    // ---------- 既有工具 ----------
+
+    private void auditBestEffort(String action, String target, Long recordId, String operator,
+                                 String oldData, String newData) {
+        try (Connection conn = DbManager.get()) {
+            auditDao.log(conn, action, target, recordId, operator, oldData, newData);
+        } catch (Exception ignored) {
         }
     }
 

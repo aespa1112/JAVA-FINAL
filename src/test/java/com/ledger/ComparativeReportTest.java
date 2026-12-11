@@ -97,7 +97,8 @@ public class ComparativeReportTest {
 
     private void post(String date, String summary, List<VoucherEntry> entries) {
         Voucher draft = voucherService.createDraft(date, summary, "Amy", entries);
-        voucherService.post(draft.id(), "Bob");
+        // P1-04 登帳期限：比較期治具使用歷史日期，CHECKER 例外核准。
+        voucherService.post(draft.id(), "Bob", "測試治具歷史日期例外核准");
     }
 
     private ReportService.ComparativeTrialRow tbRow(List<ReportService.ComparativeTrialRow> rows, String code) {

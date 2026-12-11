@@ -139,6 +139,72 @@ public class ReportDaoExtra {
     }
 
     /**
+     * 其他綜合損益（OCI）科目：代號 34xx、type EQUITY（schema v9 種入
+     * 3401 未實現評價損益、3402 國外營運機構財務報表換算之兌換差額、
+     * 3403 確定福利計畫再衡量數；未來新增 34xx 權益科目亦自動納入）。
+     * OCI 以「期間內 34xx 科目貸方淨額變動（貸－借）」計；年結傳票
+     * 不觸及 34xx（結帳只結轉收入／費用科目，見 ClosingEntryGenerator），
+     * 此處仍排除年結／反結傳票，與本期淨利口徑一致。
+     */
+    public static final String OCI_CODE_PREFIX = "34";
+
+    /** 本期其他綜合損益（分）：期間內 34xx 權益科目貸方淨額變動合計。 */
+    public long ociChange(String startDate, String endDate) throws SQLException {
+        try (Connection conn = DbManager.get()) {
+            return ociChange(conn, startDate, endDate);
+        }
+    }
+
+    public long ociChange(Connection conn, String startDate, String endDate) throws SQLException {
+        long total = 0;
+        for (FinancialStatementItem d : getOciDetails(conn, startDate, endDate)) {
+            total += d.amountMinor();
+        }
+        return total;
+    }
+
+    /**
+     * 本期其他綜合損益明細（分）：逐一列示有變動的 34xx 科目
+     *（貸方淨額變動；無變動科目不列示）。section 為「其他綜合損益」。
+     */
+    public List<FinancialStatementItem> getOciDetails(String startDate, String endDate) throws SQLException {
+        try (Connection conn = DbManager.get()) {
+            return getOciDetails(conn, startDate, endDate);
+        }
+    }
+
+    public List<FinancialStatementItem> getOciDetails(Connection conn, String startDate, String endDate) throws SQLException {
+        StringBuilder sql = new StringBuilder(
+                "SELECT a.code, a.name, COALESCE(SUM(ve.credit_minor - ve.debit_minor), 0) AS oci "
+                + "FROM accounts a LEFT JOIN ( "
+                + "    SELECT e.account_id, e.debit_minor, e.credit_minor "
+                + "    FROM voucher_entries e "
+                + "    JOIN vouchers v ON v.id = e.voucher_id "
+                + "    WHERE v.status = 'POSTED' ");
+        sql.append(ReportDao.nonClosingVoucherFilter(conn, "v"));
+        List<String> params = new ArrayList<>();
+        if (startDate != null && !startDate.isBlank()) { sql.append(" AND v.voucher_date >= ?"); params.add(startDate.trim()); }
+        if (endDate != null && !endDate.isBlank()) { sql.append(" AND v.voucher_date <= ?"); params.add(endDate.trim()); }
+        sql.append(") ve ON a.id = ve.account_id "
+                + "WHERE a.code LIKE '34%' AND a.type = 'EQUITY' "
+                + "GROUP BY a.id ORDER BY a.code");
+        List<FinancialStatementItem> list = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+            for (int i = 0; i < params.size(); i++) ps.setString(i + 1, params.get(i));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    long amount = rs.getLong("oci");
+                    if (amount != 0) {
+                        list.add(new FinancialStatementItem("其他綜合損益",
+                                rs.getString("code"), rs.getString("name"), amount));
+                    }
+                }
+            }
+        }
+        return list;
+    }
+
+    /**
      * 權益變動表（EAS 格式）。
      *
      * <p>勾稽式：期末權益 = 期初權益 ＋ 本期淨利 ＋ 股本變動 ＋ 資本公積變動
@@ -146,7 +212,10 @@ public class ReportDaoExtra {
      * 「本期淨利結轉保留盈餘（結帳轉入）」僅為資訊列：結帳傳票把淨利轉入
      * 3301，若同時計入淨利與結轉將重複加計，故不列入加總。
      * 股利分配：本系統種子科目表無專用股利科目，直接借記 3301 者視為分配
-     *（借方合計以負值列示）；其餘直接貸記 3301 者列入「保留盈餘其他增加」。</p>
+     *（借方合計以負值列示）；其餘直接貸記 3301 者列入「保留盈餘其他增加」。
+     * 其他綜合損益：期間內 34xx 科目貸方淨額變動合計（見 {@link #ociChange}），
+     * 並逐科目列示明細；34xx 為權益科目，年結不結轉，餘額累積於 34xx，
+     * 期初權益（{@code equityBalanceBefore} 含 EQUITY 全體）與期末權益勾稽一致。</p>
      */
     public List<FinancialStatementItem> getEquityChanges(Connection conn, String startDate, String endDate) throws SQLException {
         List<FinancialStatementItem> list = new ArrayList<>();
@@ -158,7 +227,7 @@ public class ReportDaoExtra {
         long[] retained3301 = accountDebitCreditChangeExcludingClosing(conn, startDate, endDate, "3301");
         long retainedOtherIncrease = retained3301[1]; // 非結帳傳票貸記 3301
         long dividends = -retained3301[0];            // 非結帳傳票借記 3301，列為負值
-        long oci = 0; // 其他綜合損益：本系統尚無 OCI 科目，佔位為 0
+        long oci = ociChange(conn, startDate, endDate); // 34xx 科目期間貸方淨額變動合計
         long closingTransfer = ReportDao.closingTransferInRange(conn, startDate, endDate);
 
         long endEquity = beginEquity + periodNetIncome + capitalInject + capitalSurplus
@@ -170,6 +239,9 @@ public class ReportDaoExtra {
         list.add(new FinancialStatementItem("權益變動", "3201", "資本公積變動", capitalSurplus));
         list.add(new FinancialStatementItem("權益變動", "3301_INC", "保留盈餘其他增加", retainedOtherIncrease));
         list.add(new FinancialStatementItem("權益變動", "DIVIDENDS", "股利分配", dividends));
+        for (FinancialStatementItem detail : getOciDetails(conn, startDate, endDate)) {
+            list.add(detail);
+        }
         list.add(new FinancialStatementItem("權益變動", "OCI", "其他綜合損益", oci));
         list.add(new FinancialStatementItem("權益變動", "CLOSE_TRANSFER",
                 "本期淨利結轉保留盈餘（結帳轉入，已含於本期淨利，不重複加計）", closingTransfer));

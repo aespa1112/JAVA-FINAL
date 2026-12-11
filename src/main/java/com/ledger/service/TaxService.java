@@ -17,6 +17,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Optional;
 
@@ -76,15 +78,24 @@ public class TaxService {
     private final AccountQueryService accountDao;
     private final FiscalPeriodDao periodDao;
     private final VoucherCommandService voucherService;
+    /** 稅率版本查詢（依交易日取適用版本；查無時退回現行法定 5%）。 */
+    private final TaxRateVersionService rateVersionService;
 
     public TaxService() {
         this(new AccountDao(), new FiscalPeriodDao(), new VoucherService());
     }
 
     public TaxService(AccountQueryService accountDao, FiscalPeriodDao periodDao, VoucherCommandService voucherService) {
+        this(accountDao, periodDao, voucherService, new TaxRateVersionService());
+    }
+
+    public TaxService(AccountQueryService accountDao, FiscalPeriodDao periodDao,
+                      VoucherCommandService voucherService, TaxRateVersionService rateVersionService) {
         this.accountDao = accountDao;
         this.periodDao = periodDao;
         this.voucherService = voucherService;
+        this.rateVersionService = rateVersionService == null
+                ? new TaxRateVersionService() : rateVersionService;
     }
 
     /** 含稅拆分結果：未稅淨額 + 營業稅額 = 含稅總額（分毫不差）。 */
@@ -108,6 +119,17 @@ public class TaxService {
     }
 
     /**
+     * 依稅別與交易日期拆分銷貨含稅總額：營業稅率按交易日取適用版本
+     *（tax_rate_versions 最近生效且生效日 ≤ 交易日者；查無時退回現行法定 5%）。
+     */
+    public TaxSplit splitSale(BigDecimal grossAmount, TaxPolicy.TaxCategory category, LocalDate transactionDate) {
+        if (category == TaxPolicy.TaxCategory.NON_DEDUCTIBLE) {
+            throw new BusinessException("銷貨不得使用「不可扣抵進項稅額」稅別（僅進貨適用）");
+        }
+        return split(grossAmount, category, "銷貨含稅金額", transactionDate);
+    }
+
+    /**
      * 拆分進貨含稅總額：未稅進貨成本 + 進項稅額（5%）。
      * 例：含稅 105,000 → 淨額 100,000、進項稅額 5,000。
      */
@@ -118,6 +140,14 @@ public class TaxService {
     /** 依稅別拆分進貨含稅總額（不可扣抵：稅額 0，進項稅額併入成本，見分錄方法）。 */
     public TaxSplit splitPurchase(BigDecimal grossAmount, TaxPolicy.TaxCategory category) {
         return split(grossAmount, category, "進貨含稅金額");
+    }
+
+    /**
+     * 依稅別與交易日期拆分進貨含稅總額：營業稅率按交易日取適用版本
+     *（tax_rate_versions 最近生效且生效日 ≤ 交易日者；查無時退回現行法定 5%）。
+     */
+    public TaxSplit splitPurchase(BigDecimal grossAmount, TaxPolicy.TaxCategory category, LocalDate transactionDate) {
+        return split(grossAmount, category, "進貨含稅金額", transactionDate);
     }
 
     private TaxSplit split(BigDecimal grossAmount, TaxPolicy.TaxCategory category, String label) {
@@ -137,8 +167,54 @@ public class TaxService {
         return new TaxSplit(s.grossAmount(), s.netAmount(), s.vatAmount());
     }
 
-    private TaxSplit split(BigDecimal grossAmount, String label) {
-        return split(grossAmount, TaxPolicy.TaxCategory.TAXABLE, label);
+    private TaxSplit split(BigDecimal grossAmount, TaxPolicy.TaxCategory category, String label,
+                           LocalDate transactionDate) {
+        if (transactionDate == null) {
+            throw new BusinessException("交易日期不可為空");
+        }
+        if (grossAmount == null) {
+            throw new BusinessException(label + "不可為空");
+        }
+        if (category == null) {
+            throw new BusinessException("稅別不可為空");
+        }
+        BigDecimal gross = grossAmount.setScale(SCALE, RoundingMode.HALF_UP);
+        if (gross.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new BusinessException(label + "必須大於零，實際為: " + grossAmount);
+        }
+        if (category != TaxPolicy.TaxCategory.TAXABLE) {
+            // 零稅率／免稅／不可扣抵：稅額為 0，與稅率版本無關。
+            return split(grossAmount, category, label);
+        }
+        // 應稅：按交易日取適用版本稅率（查無時退回現行法定 5%），再以該稅率拆分。
+        BigDecimal rate = rateVersionService.vatRate(transactionDate);
+        TaxPolicy policy = rate.compareTo(TaxPolicy.VAT_RATE) == 0
+                ? TaxPolicy.DEFAULT : TaxPolicy.forRate(rate);
+        TaxPolicy.Split s = policy.split(gross, category);
+        return new TaxSplit(s.grossAmount(), s.netAmount(), s.vatAmount());
+    }
+
+    /** 依傳票日期字串取適用版本稅率的百分比標示（如 "5%"）；日期無法解析時用現行法定 5%。 */
+    private String vatRateLabel(String voucherDate) {
+        try {
+            BigDecimal rate = rateVersionService.vatRate(LocalDate.parse(voucherDate));
+            return rate.multiply(new BigDecimal("100")).stripTrailingZeros().toPlainString() + "%";
+        } catch (RuntimeException e) {
+            return "5%";
+        }
+    }
+
+    /** 依傳票日期字串拆分（日期無法解析時退回不分日期的預設拆分，維持既有行為）。 */
+    private TaxSplit splitByVoucherDate(BigDecimal grossAmount, TaxPolicy.TaxCategory category,
+                                        String label, String voucherDate) {
+        if (voucherDate == null) {
+            return split(grossAmount, category, label);
+        }
+        try {
+            return split(grossAmount, category, label, LocalDate.parse(voucherDate));
+        } catch (DateTimeParseException e) {
+            return split(grossAmount, category, label);
+        }
     }
 
     /**
@@ -178,7 +254,11 @@ public class TaxService {
                                           BigDecimal grossAmount,
                                           String receivableCode, String revenueCode,
                                           TaxPolicy.TaxCategory category) {
-        TaxSplit split = splitSale(grossAmount, category);
+        if (category == TaxPolicy.TaxCategory.NON_DEDUCTIBLE) {
+            throw new BusinessException("銷貨不得使用「不可扣抵進項稅額」稅別（僅進貨適用）");
+        }
+        // 拆分按傳票日期取適用版本稅率（查無版本或日期無法解析時退回現行法定 5%）。
+        TaxSplit split = splitByVoucherDate(grossAmount, category, "銷貨含稅金額", voucherDate);
         Account receivable = requireAccount(receivableCode);
         Account revenue = requireAccount(revenueCode);
         String taggedSummary = tagSummary(summary, category);
@@ -189,7 +269,7 @@ public class TaxService {
                             split.grossAmount(), BigDecimal.ZERO),
                     new VoucherEntry(2, revenue.id(), "銷貨收入（未稅淨額）",
                             BigDecimal.ZERO, split.netAmount()),
-                    new VoucherEntry(3, outputVat.id(), "銷項稅額 5%",
+                    new VoucherEntry(3, outputVat.id(), "銷項稅額 " + vatRateLabel(voucherDate),
                             BigDecimal.ZERO, split.vatAmount())
             );
             return voucherService.createDraft(voucherDate, taggedSummary, preparer, entries);
@@ -250,7 +330,8 @@ public class TaxService {
                                               BigDecimal grossAmount,
                                               String costAccountCode, String payableCode,
                                               TaxPolicy.TaxCategory category) {
-        TaxSplit split = splitPurchase(grossAmount, category);
+        // 拆分按傳票日期取適用版本稅率（查無版本或日期無法解析時退回現行法定 5%）。
+        TaxSplit split = splitByVoucherDate(grossAmount, category, "進貨含稅金額", voucherDate);
         Account cost = requireAccount(costAccountCode);
         Account payable = requireAccount(payableCode);
         String taggedSummary = tagSummary(summary, category);
@@ -259,7 +340,7 @@ public class TaxService {
             List<VoucherEntry> entries = List.of(
                     new VoucherEntry(1, cost.id(), "進貨成本（未稅淨額）",
                             split.netAmount(), BigDecimal.ZERO),
-                    new VoucherEntry(2, inputVat.id(), "進項稅額 5%",
+                    new VoucherEntry(2, inputVat.id(), "進項稅額 " + vatRateLabel(voucherDate),
                             split.vatAmount(), BigDecimal.ZERO),
                     new VoucherEntry(3, payable.id(), "應付帳款（含稅）",
                             BigDecimal.ZERO, split.grossAmount())

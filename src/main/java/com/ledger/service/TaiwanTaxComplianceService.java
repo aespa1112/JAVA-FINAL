@@ -19,7 +19,10 @@ import java.util.regex.Pattern;
  * 本類別僅提供「內部稅額試算與憑證格式／邏輯檢核」（{@link FilingStatus#INTERNAL_ESTIMATE_ONLY}），
  * 尚未串接財政部電子發票整合服務平台（Turnkey / B2B / B2C XML）及國稅局網路申報
  * （營業稅 401、營利事業所得稅結算申報、各類所得扣繳憑單媒體申報）API。
- * 不得將未連線申報之內部計算宣稱為已完成官方電子申報合規。
+ * {@link TaxExportService} 可產生供外部官方申報系統使用的資料檔
+ * （401 營業稅申報資料檔、扣繳憑單媒體申報資料檔），但那只是資料檔、
+ * 非申報本身；正式申報仍須在官方申報系統辦理，不得將未連線申報之內部
+ * 計算宣稱為已完成官方電子申報合規。
  */
 public class TaiwanTaxComplianceService {
 
@@ -27,7 +30,9 @@ public class TaiwanTaxComplianceService {
             "本系統定位為會計記帳與內部稅務試算核心模組（支援營業稅應稅 5%/零稅率/免稅與第 19 條不可扣抵進項檢核、" +
             "營利事業所得稅 20% 含 12 萬起徵額與 20 萬半數過渡及十年虧損扣抵試算、各類所得扣繳試算、" +
             "統一編號檢核碼與雙月期別統一發票邏輯檢核）；尚未串接財政部電子發票整合服務平台（Turnkey）及國稅局網路申報 API，" +
-            "狀態標示為 INTERNAL_ESTIMATE_ONLY，正式申報仍須匯出申報檔由外部官方申報系統辦理。";
+            "狀態標示為 INTERNAL_ESTIMATE_ONLY。系統可產生供外部官方申報系統使用的資料檔" +
+            "（401 營業稅申報資料檔、扣繳憑單媒體申報資料檔，見 TaxExportService），" +
+            "該資料檔非申報本身，正式申報須在官方申報系統辦理。";
 
     public enum FilingStatus {
         INTERNAL_ESTIMATE_ONLY
@@ -65,7 +70,12 @@ public class TaiwanTaxComplianceService {
         public String getLegalReason() { return legalReason; }
     }
 
-    /** 各主要稅制規則現行法定生效日對照表 */
+    /**
+     * 各主要稅制規則現行法定生效日對照表（文件／檢核用）。
+     * 稅率本身以 tax_rate_versions 版本表為準（見 {@link TaxRateVersionService}，
+     * 按交易日取適用版本）；本表僅供「交易日是否早於施行日」等日期檢核，
+     * 不得作為稅率來源。
+     */
     public static final Map<String, LocalDate> RULE_EFFECTIVE_DATES = Map.of(
             "VAT_STANDARD_5_PERCENT", LocalDate.of(1986, 4, 1),
             "CIT_17_PERCENT_HISTORICAL", LocalDate.of(2010, 1, 1),
@@ -96,9 +106,20 @@ public class TaiwanTaxComplianceService {
     private static final int[] GUI_WEIGHTS = {1, 2, 1, 2, 1, 2, 4, 1};
 
     private static final BigDecimal VAT_RATE = new BigDecimal("0.05");
-    private static final BigDecimal ONE_PLUS_VAT = new BigDecimal("1.05");
     private static final long CIT_EXEMPTION_MINOR = 12_000_000L; // 新臺幣 120,000 元 = 12,000,000 分
     private static final long RESIDENT_WITHHOLDING_EXEMPT_MINOR = 200_000L; // 新臺幣 2,000 元 = 200,000 分
+
+    /** 稅率版本查詢（依交易日／課稅年度取適用版本；查無時退回現行法定值）。 */
+    private final TaxRateVersionService rateVersionService;
+
+    public TaiwanTaxComplianceService() {
+        this(new TaxRateVersionService());
+    }
+
+    public TaiwanTaxComplianceService(TaxRateVersionService rateVersionService) {
+        this.rateVersionService = rateVersionService == null
+                ? new TaxRateVersionService() : rateVersionService;
+    }
 
     public record VatResult(long salesAmountMinor, long vatAmountMinor, long totalAmountMinor,
                             TaxType taxType, FilingStatus filingStatus) {
@@ -161,6 +182,19 @@ public class TaiwanTaxComplianceService {
     public InvoiceValidationResult validateUniformInvoice(String invoiceNo, int rocYear, int biMonthlyPeriod,
                                                           long salesMinor, long vatMinor, long totalMinor,
                                                           TaxType taxType) {
+        // 無開立日期可查版本時，退回現行法定 5%（舊行為）。
+        return validateUniformInvoiceWithRate(invoiceNo, rocYear, biMonthlyPeriod,
+                salesMinor, vatMinor, totalMinor, taxType, VAT_RATE, "5%");
+    }
+
+    /**
+     * 發票檢核本體（可指定稅率）：應稅發票稅額按指定稅率驗算。
+     * 有開立日期時呼叫端應傳入該日適用版本稅率（見 validateUniformInvoiceDetails），
+     * 避免稅率改版後仍以 5% 誤判。
+     */
+    private InvoiceValidationResult validateUniformInvoiceWithRate(String invoiceNo, int rocYear, int biMonthlyPeriod,
+                                                                   long salesMinor, long vatMinor, long totalMinor,
+                                                                   TaxType taxType, BigDecimal rate, String rateLabel) {
         if (!isValidUniformInvoiceNo(invoiceNo)) {
             return new InvoiceValidationResult(false, "統一發票字軌號碼格式無效");
         }
@@ -185,11 +219,11 @@ public class TaiwanTaxComplianceService {
             }
         } else {
             long expectedVat = BigDecimal.valueOf(salesMinor)
-                    .multiply(VAT_RATE)
+                    .multiply(rate)
                     .setScale(0, RoundingMode.HALF_UP)
                     .longValueExact();
             if (Math.abs(vatMinor - expectedVat) > 100L) {
-                return new InvoiceValidationResult(false, "應稅發票稅額與 5% 計算誤差過大");
+                return new InvoiceValidationResult(false, "應稅發票稅額與 " + rateLabel + " 計算誤差過大");
             }
         }
         return new InvoiceValidationResult(true, "符合統一發票格式與金額邏輯（內部檢核）");
@@ -209,13 +243,17 @@ public class TaiwanTaxComplianceService {
                                                                  long vatMinor,
                                                                  long totalMinor,
                                                                  TaxType taxType) {
-        InvoiceValidationResult base = validateUniformInvoice(
-                invoiceNo, rocYear, biMonthlyPeriod, salesMinor, vatMinor, totalMinor, taxType);
-        if (!base.valid()) {
-            return base;
-        }
         if (invoiceDate == null) {
             return new InvoiceValidationResult(false, "發票開立日期不可為空");
+        }
+        // 稅額按開立日期適用版本稅率驗算（查無版本時退回現行法定 5%），
+        // 稅率改版後不再以寫死的 5% 誤判。
+        BigDecimal rate = rateVersionService.vatRate(invoiceDate);
+        String rateLabel = rate.multiply(new BigDecimal("100")).stripTrailingZeros().toPlainString() + "%";
+        InvoiceValidationResult base = validateUniformInvoiceWithRate(
+                invoiceNo, rocYear, biMonthlyPeriod, salesMinor, vatMinor, totalMinor, taxType, rate, rateLabel);
+        if (!base.valid()) {
+            return base;
         }
         int expectedRocYear = invoiceDate.getYear() - 1911;
         if (expectedRocYear != rocYear) {
@@ -278,15 +316,18 @@ public class TaiwanTaxComplianceService {
         if (taxType == TaxType.ZERO_RATED || taxType == TaxType.EXEMPT) {
             return new VatResult(amountMinor, 0L, amountMinor, taxType, FilingStatus.INTERNAL_ESTIMATE_ONLY);
         }
+        // 應稅稅率按交易日取適用版本（tax_rate_versions；查無時退回現行法定 5%）。
+        BigDecimal vatRate = rateVersionService.vatRate(transactionDate);
+        BigDecimal onePlusVat = BigDecimal.ONE.add(vatRate);
         if (isTaxInclusive) {
             long sales = BigDecimal.valueOf(amountMinor)
-                    .divide(ONE_PLUS_VAT, 0, RoundingMode.HALF_UP)
+                    .divide(onePlusVat, 0, RoundingMode.HALF_UP)
                     .longValueExact();
             long vat = amountMinor - sales;
             return new VatResult(sales, vat, amountMinor, taxType, FilingStatus.INTERNAL_ESTIMATE_ONLY);
         } else {
             long vat = BigDecimal.valueOf(amountMinor)
-                    .multiply(VAT_RATE)
+                    .multiply(vatRate)
                     .setScale(0, RoundingMode.HALF_UP)
                     .longValueExact();
             return new VatResult(amountMinor, vat, amountMinor + vat, taxType, FilingStatus.INTERNAL_ESTIMATE_ONLY);
@@ -415,16 +456,17 @@ public class TaiwanTaxComplianceService {
 
     /**
      * 依課稅年度區分版本化營所稅稅率（所得稅法第 5 條第 5 項）：
-     * - 2010–2017 年度：標準稅率 17%
-     * - 2018 年度起（含現行）：標準稅率 20%
+     * 稅率按課稅年度取 tax_rate_versions 適用版本（2010–2017 年度 17%、
+     * 2018 年度起 20%；查無版本時退回該年度法定值）。
      * 皆適用 120,000 元起徵額及半數課稅上限規定。
      */
     public CitResult calculateCorporateIncomeTax(long annualTaxableIncomeMinor, int taxYear) {
         if (taxYear < 2010) {
             throw new BusinessException("歷史年度 " + taxYear + " 不在 2010 年起現行起徵額與營所稅率架構適用範圍內");
         }
-        BigDecimal standardRate = (taxYear >= 2018) ? new BigDecimal("0.20") : new BigDecimal("0.17");
-        String rateLabel = (taxYear >= 2018) ? "20%" : "17%";
+        BigDecimal standardRate = rateVersionService.citRate(taxYear);
+        String rateLabel = standardRate.multiply(new BigDecimal("100"))
+                .stripTrailingZeros().toPlainString() + "%";
 
         if (annualTaxableIncomeMinor <= CIT_EXEMPTION_MINOR) {
             return new CitResult(annualTaxableIncomeMinor, 0L,
@@ -468,14 +510,15 @@ public class TaiwanTaxComplianceService {
             throw new BusinessException("給付日期不可為空");
         }
         String cat = incomeCategory == null ? "" : incomeCategory.trim().toUpperCase();
-        boolean post2018Dividend = !paymentDate.isBefore(RULE_EFFECTIVE_DATES.get("NON_RESIDENT_DIVIDEND_21_PERCENT"));
+        // 非居住者股利扣繳率按給付日取適用版本（tax_rate_versions；
+        // 2018-01-01 前 20%、2018-01-01 起 21%；查無版本時退回該日法定值）。
+        BigDecimal dividendNonResidentRate = rateVersionService.dividendNonResidentRate(paymentDate);
         BigDecimal rate = switch (cat) {
             case "SALARY" -> isResident ? new BigDecimal("0.05") : new BigDecimal("0.18");
             case "RENT", "PROFESSIONAL", "ROYALTY", "COMMISSION", "INTEREST", "COMPETITION_PRIZE" ->
                     isResident ? new BigDecimal("0.10") : new BigDecimal("0.20");
             case "RETIREMENT_SEVERANCE" -> isResident ? new BigDecimal("0.06") : new BigDecimal("0.18");
-            case "DIVIDEND" -> isResident ? BigDecimal.ZERO
-                    : (post2018Dividend ? new BigDecimal("0.21") : new BigDecimal("0.20"));
+            case "DIVIDEND" -> isResident ? BigDecimal.ZERO : dividendNonResidentRate;
             default -> throw new BusinessException("不支援的扣繳所得類別: " + incomeCategory);
         };
         long tax = BigDecimal.valueOf(grossPayMinor)

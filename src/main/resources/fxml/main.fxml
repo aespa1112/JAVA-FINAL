@@ -50,6 +50,10 @@
         <Tab text="審計日誌">
             <fx:include fx:id="auditTab" source="audit-tab.fxml"/>
         </Tab>
+
+        <Tab text="系統設定">
+            <fx:include fx:id="systemTab" source="system-tab.fxml"/>
+        </Tab>
     </TabPane>
 
     <HBox styleClass="status-bar" spacing="20">

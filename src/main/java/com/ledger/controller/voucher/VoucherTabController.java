@@ -3,14 +3,18 @@ package com.ledger.controller.voucher;
 import com.ledger.controller.TabHost;
 import com.ledger.dao.AccountDao;
 import com.ledger.dao.AuditDao;
+import com.ledger.dao.CustodyDao.CustodyRecord;
 import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.dao.FtsDao;
 import com.ledger.dao.VoucherDao;
 import com.ledger.model.Account;
 import com.ledger.model.OperatorRole;
 import com.ledger.model.Voucher;
+import com.ledger.model.Voucher.VoucherKind;
 import com.ledger.model.VoucherEntry;
 import com.ledger.service.AttachmentService;
+import com.ledger.service.CustodyService;
+import com.ledger.service.VoucherExportService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
@@ -48,6 +52,7 @@ public class VoucherTabController {
     @FXML private TableView<Voucher> voucherTable;
     @FXML private TableColumn<Voucher, String> colVoucherNo;
     @FXML private TableColumn<Voucher, String> colVoucherDate;
+    @FXML private TableColumn<Voucher, String> colVoucherName;
     @FXML private TableColumn<Voucher, String> colSummary;
     @FXML private TableColumn<Voucher, String> colStatus;
     @FXML private TableColumn<Voucher, String> colPreparer;
@@ -83,6 +88,8 @@ public class VoucherTabController {
     private FiscalPeriodDao periodDao;
     private AuditDao auditDao;
     private AttachmentService attachmentService;
+    private VoucherExportService exportService;
+    private CustodyService custodyService;
     private FtsDao ftsDao;
 
     public void setHost(TabHost host) {
@@ -97,6 +104,8 @@ public class VoucherTabController {
         auditDao = new AuditDao();
         voucherService = new VoucherService(voucherDao, periodDao, auditDao);
         attachmentService = new AttachmentService();
+        exportService = new VoucherExportService();
+        custodyService = new CustodyService();
         ftsDao = new FtsDao();
 
         if (voucherTable != null) {
@@ -113,6 +122,9 @@ public class VoucherTabController {
     private void initVoucherColumns() {
         colVoucherNo.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().voucherNo()));
         colVoucherDate.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().voucherDate()));
+        if (colVoucherName != null) {
+            colVoucherName.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().voucherName()));
+        }
         colSummary.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().summary()));
         colStatus.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().status()));
         colPreparer.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().preparer()));
@@ -219,8 +231,247 @@ public class VoucherTabController {
             host.refreshReports();
             host.refreshAudits();
         } catch (Exception e) {
+            // 逾兩個月期限或必要附件規則（WARN）要求例外理由：提示輸入理由後以例外核准重試一次。
+            if (e.getMessage() != null && e.getMessage().contains("例外理由")) {
+                TextInputDialog reasonDialog = new TextInputDialog();
+                reasonDialog.setTitle("例外核准");
+                reasonDialog.setHeaderText(e.getMessage());
+                reasonDialog.setContentText("例外理由（將寫入審計紀錄）:");
+                reasonDialog.showAndWait().ifPresent(reason -> {
+                    if (reason == null || reason.isBlank()) {
+                        host.showWarn("提示", "未填寫例外理由，過帳已取消。");
+                        return;
+                    }
+                    try {
+                        voucherService.post(selected.id(), operator, reason.trim());
+                        host.showInfo("過帳成功（例外核准）", "傳票 " + selected.voucherNo() + " 已過帳。\n例外理由已寫入審計紀錄。");
+                        loadVouchers();
+                        host.refreshReports();
+                        host.refreshAudits();
+                    } catch (Exception ex) {
+                        host.showError("過帳受阻", ex.getMessage());
+                    }
+                });
+                return;
+            }
             host.showError("過帳受阻", e.getMessage());
         }
+    }
+
+    @FXML
+    public void onExportVoucher() {
+        Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            host.showWarn("提示", "請先選取要匯出的傳票");
+            return;
+        }
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("匯出傳票 " + selected.voucherNo());
+        chooser.setInitialFileName(selected.voucherNo() + ".csv");
+        chooser.getExtensionFilters().addAll(
+                new FileChooser.ExtensionFilter("CSV", "*.csv"),
+                new FileChooser.ExtensionFilter("Excel", "*.xlsx"));
+        File file = chooser.showSaveDialog(voucherTable.getScene().getWindow());
+        if (file == null) {
+            return;
+        }
+        try {
+            if (file.getName().toLowerCase().endsWith(".xlsx")) {
+                exportService.exportVoucherXlsx(selected.id(), file.toPath());
+            } else {
+                exportService.exportVoucherCsv(selected.id(), file.toPath());
+            }
+            host.showInfo("匯出成功", "傳票 " + selected.voucherNo() + " 已匯出至:\n" + file.getAbsolutePath());
+        } catch (Exception e) {
+            host.showError("匯出失敗", e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onShowSignatures() {
+        Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            host.showWarn("提示", "請先選取要查看的傳票");
+            return;
+        }
+        try {
+            var list = voucherService.listSignatures(selected.id());
+            StringBuilder sb = new StringBuilder();
+            sb.append("傳票 ").append(selected.voucherNo())
+              .append("（").append(selected.voucherName()).append("）簽核歷程\n\n");
+            if (list.isEmpty()) {
+                sb.append("（尚無簽核紀錄：過帳時自動記錄制單人與審核人）\n");
+            } else {
+                for (var s : list) {
+                    String roleName = switch (s.role()) {
+                        case "PREPARER" -> "制單人";
+                        case "REVIEWER" -> "審核人";
+                        case "APPROVER" -> "核准人";
+                        default -> s.role();
+                    };
+                    sb.append(roleName).append("：").append(s.signerName())
+                      .append("（").append(s.signedAt()).append("）\n");
+                }
+            }
+            Alert alert = new Alert(Alert.AlertType.INFORMATION);
+            alert.setTitle("簽核歷程");
+            alert.setHeaderText(sb.toString());
+            alert.showAndWait();
+        } catch (Exception e) {
+            host.showError("查詢簽核歷程失敗", e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onRecordApproval() {
+        Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            host.showWarn("提示", "請先選取要核准的傳票");
+            return;
+        }
+        if (!"POSTED".equalsIgnoreCase(selected.status())) {
+            host.showWarn("提示", "僅已過帳傳票可記錄核准人。");
+            return;
+        }
+        OperatorRole role = OperatorRole.resolve(host.getOperator());
+        if (role != OperatorRole.CHECKER) {
+            host.showWarn("權限不足", "僅會計師（審核人）可記錄核准人。");
+            return;
+        }
+        TextInputDialog dialog = new TextInputDialog();
+        dialog.setTitle("記錄核准人");
+        dialog.setHeaderText("傳票 " + selected.voucherNo() + " 的第三簽核人（核准人）");
+        dialog.setContentText("核准人姓名:");
+        dialog.showAndWait().ifPresent(name -> {
+            if (name == null || name.isBlank()) {
+                host.showWarn("提示", "核准人姓名不可為空。");
+                return;
+            }
+            try {
+                voucherService.recordApproval(selected.id(), name.trim(), host.getOperator());
+                host.showInfo("已記錄", "核准人 " + name.trim() + " 已記錄於傳票 " + selected.voucherNo());
+                host.refreshAudits();
+            } catch (Exception e) {
+                host.showError("記錄核准人失敗", e.getMessage());
+            }
+        });
+    }
+
+    @FXML
+    public void onRegisterCustody() {
+        Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            host.showWarn("提示", "請先選取要登記保管的傳票");
+            return;
+        }
+        openCustodyDialog(selected);
+    }
+
+    private void openCustodyDialog(Voucher voucher) {
+        Stage stage = new Stage();
+        stage.initModality(Modality.APPLICATION_MODAL);
+        stage.setTitle("另行保管登記 — 傳票 " + voucher.voucherNo());
+
+        VBox root = new VBox(10);
+        root.setPadding(new Insets(16));
+
+        GridPane grid = new GridPane();
+        grid.setHgap(10);
+        grid.setVgap(8);
+        TextField custodianField = new TextField(host.getOperator());
+        TextField locationField = new TextField();
+        locationField.setPromptText("例如：憑證櫃 A-3");
+        DatePicker custodyDatePicker = new DatePicker(LocalDate.now());
+        TextField custodyNoField = new TextField();
+        custodyNoField.setPromptText("保管編號（全庫唯一），例如 CUS-2026-0001");
+        TextField notesField = new TextField();
+        notesField.setPromptText("備註（選填）");
+        grid.add(new Label("保管人:"), 0, 0);
+        grid.add(custodianField, 1, 0);
+        grid.add(new Label("保管處所:"), 0, 1);
+        grid.add(locationField, 1, 1);
+        grid.add(new Label("保管日期:"), 0, 2);
+        grid.add(custodyDatePicker, 1, 2);
+        grid.add(new Label("保管編號:"), 0, 3);
+        grid.add(custodyNoField, 1, 3);
+        grid.add(new Label("備註:"), 0, 4);
+        grid.add(notesField, 1, 4);
+
+        ListView<String> recordList = new ListView<>();
+        Runnable refreshRecords = () -> {
+            try {
+                ObservableList<String> items = FXCollections.observableArrayList();
+                for (CustodyRecord r : custodyService.listByVoucher(voucher.id())) {
+                    items.add(r.custodyNo() + "｜" + r.custodian() + "｜" + r.storageLocation()
+                            + "｜" + r.custodyDate() + "（id=" + r.id() + "）");
+                }
+                recordList.setItems(items);
+            } catch (Exception e) {
+                host.showError("查詢保管紀錄失敗", e.getMessage());
+            }
+        };
+        refreshRecords.run();
+
+        Button btnRegister = new Button("登記保管");
+        btnRegister.setOnAction(e -> {
+            if (custodyDatePicker.getValue() == null) {
+                host.showWarn("提示", "請選擇保管日期");
+                return;
+            }
+            try {
+                CustodyRecord created = custodyService.registerCustody(
+                        voucher.id(), null,
+                        custodianField.getText(), locationField.getText(),
+                        custodyDatePicker.getValue().toString(), custodyNoField.getText(),
+                        notesField.getText(), host.getOperator());
+                host.showInfo("登記成功", "已登記另行保管：" + created.custodyNo());
+                custodyNoField.clear();
+                refreshRecords.run();
+                host.refreshAudits();
+            } catch (Exception ex) {
+                host.showError("登記失敗", ex.getMessage());
+            }
+        });
+
+        TextField accessByField = new TextField(host.getOperator());
+        TextField purposeField = new TextField();
+        purposeField.setPromptText("調閱事由（必填）");
+        Button btnAccess = new Button("登記調閱");
+        btnAccess.setOnAction(e -> {
+            String sel = recordList.getSelectionModel().getSelectedItem();
+            if (sel == null || !sel.contains("id=")) {
+                host.showWarn("提示", "請先在清單選取一筆保管紀錄再登記調閱。");
+                return;
+            }
+            long custodyId;
+            try {
+                String idPart = sel.substring(sel.lastIndexOf("id=") + 3, sel.lastIndexOf("）"));
+                custodyId = Long.parseLong(idPart.trim());
+            } catch (Exception parseEx) {
+                host.showError("調閱失敗", "無法解析保管紀錄編號");
+                return;
+            }
+            try {
+                custodyService.recordAccess(custodyId, accessByField.getText(), purposeField.getText(), host.getOperator());
+                host.showInfo("調閱已登記", "調閱紀錄已寫入 custody_access_log。");
+                purposeField.clear();
+                host.refreshAudits();
+            } catch (Exception ex) {
+                host.showError("調閱登記失敗", ex.getMessage());
+            }
+        });
+        HBox accessBox = new HBox(8, new Label("調閱人:"), accessByField,
+                new Label("事由:"), purposeField, btnAccess);
+
+        Button btnClose = new Button("關閉");
+        btnClose.setOnAction(e -> stage.close());
+        HBox bottomBox = new HBox(12, btnRegister, btnClose);
+        bottomBox.setAlignment(Pos.CENTER_RIGHT);
+
+        root.getChildren().addAll(new Label("傳票 " + voucher.voucherNo() + "（" + voucher.voucherName() + "）"),
+                grid, new Label("既有保管紀錄（點選一筆可登記調閱）:"), recordList, accessBox, bottomBox);
+        stage.setScene(new Scene(root, 640, 520));
+        stage.showAndWait();
     }
 
     @FXML
@@ -287,12 +538,49 @@ public class VoucherTabController {
         summaryField.setPromptText("例如：銷售商品取得現金");
         TextField preparerField = new TextField(existing == null ? host.getOperator() : existing.preparer()); preparerField.setDisable(true);
 
+        ComboBox<VoucherKind> kindCombo = new ComboBox<>(FXCollections.observableArrayList(VoucherKind.values()));
+        kindCombo.setCellFactory(lv -> new ListCell<>() {
+            @Override
+            protected void updateItem(VoucherKind item, boolean empty) {
+                super.updateItem(item, empty);
+                setText(empty || item == null ? "" : item.displayName());
+            }
+        });
+        kindCombo.setButtonCell(new ListCell<>() {
+            @Override
+            protected void updateItem(VoucherKind item, boolean empty) {
+                super.updateItem(item, empty);
+                setText(empty || item == null ? "" : item.displayName());
+            }
+        });
+        kindCombo.setValue(existing == null ? VoucherKind.TRANSFER : existing.voucherKind());
+        if (existing != null) {
+            // 修改草稿不更動傳票種類（種類隨建立時決定，沿用原值）
+            kindCombo.setDisable(true);
+        }
+
+        Label deadlineWarnLabel = new Label();
+        deadlineWarnLabel.setStyle("-fx-text-fill: #92400e; -fx-font-weight: bold;");
+        Runnable updateDeadlineWarn = () -> {
+            if (datePicker.getValue() == null) {
+                deadlineWarnLabel.setText("");
+                return;
+            }
+            deadlineWarnLabel.setText(VoucherService.postingDeadlineWarning(datePicker.getValue().toString())
+                    .orElse(""));
+        };
+        datePicker.valueProperty().addListener((o, ov, nv) -> updateDeadlineWarn.run());
+        updateDeadlineWarn.run();
+
         headerGrid.add(new Label("傳票日期:"), 0, 0);
         headerGrid.add(datePicker, 1, 0);
         headerGrid.add(new Label("制單人:"), 2, 0);
         headerGrid.add(preparerField, 3, 0);
         headerGrid.add(new Label("傳票摘要:"), 0, 1);
         headerGrid.add(summaryField, 1, 1, 3, 1);
+        headerGrid.add(new Label("傳票種類:"), 0, 2);
+        headerGrid.add(kindCombo, 1, 2);
+        headerGrid.add(new Label("（轉帳／收款／付款傳票；修改草稿不更動種類）"), 2, 2, 2, 1);
 
         TableView<EditableEntry> table = new TableView<>();
         ObservableList<EditableEntry> entryList = FXCollections.observableArrayList();
@@ -397,8 +685,10 @@ public class VoucherTabController {
 
             try {
                 if (existing == null) {
-                    voucherService.createDraft(datePicker.getValue().toString(), summaryField.getText(), preparerField.getText(), entries);
-                    host.showInfo("成功", "已成功建立傳票草稿！");
+                    voucherService.createDraft(datePicker.getValue().toString(), summaryField.getText(),
+                            kindCombo.getValue(), preparerField.getText(), entries);
+                    host.showInfo("成功", "已成功建立傳票草稿！"
+                            + (deadlineWarnLabel.getText().isEmpty() ? "" : "\n注意：" + deadlineWarnLabel.getText()));
                 } else {
                     voucherService.updateDraft(existing.id(), datePicker.getValue().toString(), summaryField.getText(), preparerField.getText(), entries);
                     host.showInfo("成功", "已更新傳票草稿！");
@@ -416,7 +706,7 @@ public class VoucherTabController {
         HBox bottomBox = new HBox(12, btnSave, btnCancel);
         bottomBox.setAlignment(Pos.CENTER_RIGHT);
 
-        root.getChildren().addAll(headerGrid, entryBtnBox, table, balanceLabel, bottomBox);
+        root.getChildren().addAll(headerGrid, deadlineWarnLabel, entryBtnBox, table, balanceLabel, bottomBox);
         stage.setScene(new Scene(root, 720, 520));
         stage.showAndWait();
     }

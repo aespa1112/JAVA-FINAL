@@ -1,14 +1,17 @@
 package com.ledger.service;
 
 import com.ledger.config.DbManager;
+import com.ledger.config.SessionContext;
 import com.ledger.dao.AccountDao;
 import com.ledger.dao.AccountQueryService;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.Account;
 import com.ledger.model.FixedAsset;
+import com.ledger.model.OperatorRole;
 import com.ledger.model.Voucher;
 import com.ledger.model.VoucherEntry;
 import com.ledger.util.MoneyUtil;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -22,20 +25,32 @@ import java.util.Optional;
 /**
 * 固定資產流程服務：取得、折舊、處分、報廢、耐用年限變更與查詢。
 *
-* <h2>累計折舊與帳面價值的計算方式（本服務的核心約定）</h2>
-* <p>本服務採「直線法、按整月計提」：</p>
+* <h2>累計折舊與帳面價值的計算方式（本服務的核心約定，v9 多種折舊方法）</h2>
+* <p>本服務依資產登記的折舊方法提列（預設直線法；見
+* {@link FixedAsset.DepreciationMethod} 與 {@code docs/depreciation-methods-note.md}）：</p>
 * <ul>
-* <li>可折舊總額 {@code base = 成本 − 估計殘值}（v6；殘值預設 0 時等同舊版成本）。
-* 每月折舊額 {@code monthly = HALF_UP(base ÷ 耐用年限月數)}，
+* <li>直線法：每月折舊額 {@code monthly = HALF_UP((成本 − 殘值) ÷ 耐用年限月數)}，
 * 與 {@link AdjustmentService#monthlyStraightLineMinor} 完全相同（不另寫公式）。</li>
+* <li>定率遞減法：定率＝1−(殘值÷成本)^(1÷耐用年數)，每月＝期初帳面價值×定率÷12；
+* 末年改按剩餘可折舊額÷剩餘月數提足至殘值（殘值為 0 時定率為 1）。</li>
+* <li>年數合計法：年折舊＝(成本−殘值)×剩餘年數÷年數合計，每月＝年折舊÷12，
+* 年度切換時重算；末月提足剩餘額。</li>
+* <li>生產數量法／工作時間法：每月＝本期產量／工時×(成本−殘值)÷預計總產量／總工時；
+* 總量與本期用量皆須每次提列時由呼叫端傳入（v9 主檔無此欄位），未提供時報錯、
+* 不靜默用直線法代替；理論累計數無法重算，處分／年限變更時以已過帳累計數為準。</li>
+* <li>可折舊總額 {@code base = 成本 − 估計殘值}（v6；殘值預設 0 時等同舊版成本），
+* 累計折舊以 {@code base} 為上限；帳面價值 {@code bookValue = 成本 − 累計折舊}，
+* 最低為殘值（殘值部分永不折舊）。</li>
 * <li>經過月數 {@code elapsedMonths} 為自 {@code start_date} 起至指定日期止的
 * 「整月數」（{@code ChronoUnit.MONTHS.between}，未滿一個月不計；指定日期
 * 早於啟用日時為 0）。</li>
-* <li>累計折舊 {@code accumulated = min(monthly × elapsedMonths, base)}，
-* 以可折舊總額為上限；帳面價值 {@code bookValue = 成本 − 累計折舊}，
-* 最低為殘值（殘值部分永不折舊）。</li>
-* <li>這是「應計基礎的理論累計數」，假設每月折舊皆已按月提列；它不直接等於
-* 已過帳折舊傳票的合計（後者見
+* <li>理論累計折舊 {@code accumulated} 為依方法逐月模擬的應提列數
+* （{@link AdjustmentService#theoreticalAccumulatedMinor}；曾變更方法者，
+* 處分／年限變更交易內依變更歷程分段重算，生效日前的期間以當時方法重算、
+* 不以新方法覆寫，故不重算已提列數；按量法期間以已過帳累計數為準）。
+* 靜態試算 {@link #computeBookValue} 無交易連線可讀歷程，曾變更方法者以
+* 現行方法全期重算（近似值，見其說明）；處分／年限變更以交易內分段重算為準。
+* 它不直接等於已過帳折舊傳票的合計（後者見
 * {@link AdjustmentService#accumulatedDepreciationPosted}，以傳票摘要含
 * 資產編號「完整分隔標籤」（資產編號：FA-001）者為準，前綴相同編號不互相
 * 誤計；已被已過帳紅字沖銷沖銷的原分錄不計入）。兩者在每月折舊皆按時建立
@@ -134,9 +149,28 @@ public Voucher acquireAsset(String assetCode, String name, String assetAccountCo
 long costMinor, long salvageMinor, int usefulLifeMonths,
 String accumulatedDepreciationCode, String depreciationExpenseCode,
 String acquisitionDate, String paymentAccountCode, String maker) {
+return acquireAsset(assetCode, name, assetAccountCode, costMinor, salvageMinor,
+usefulLifeMonths, accumulatedDepreciationCode, depreciationExpenseCode,
+acquisitionDate, paymentAccountCode, maker,
+FixedAsset.DepreciationMethod.STRAIGHT_LINE.name());
+}
+
+/**
+* 取得固定資產（含估計殘值與折舊方法，v9）：於同一交易內建立取得傳票草稿
+* （借 資產科目、貸 現金或應付科目）並登記資產主檔。
+*
+* @param depreciationMethod 折舊方法代號（可為 null／空白，視為直線法；未知代號拒絕）
+*/
+public Voucher acquireAsset(String assetCode, String name, String assetAccountCode,
+long costMinor, long salvageMinor, int usefulLifeMonths,
+String accumulatedDepreciationCode, String depreciationExpenseCode,
+String acquisitionDate, String paymentAccountCode, String maker,
+String depreciationMethod) {
 String date = requireDate(acquisitionDate, "取得日期");
 String paymentCode = (paymentAccountCode == null || paymentAccountCode.isBlank())
 ? DEFAULT_CASH_CODE: paymentAccountCode.trim();
+FixedAsset.DepreciationMethod method =
+FixedAsset.DepreciationMethod.fromCode(depreciationMethod);
 try (Connection conn = DbManager.get()) {
 boolean originAutoCommit = conn.getAutoCommit();
 conn.setAutoCommit(false);
@@ -146,14 +180,14 @@ try {
 // 同一租用連線，任一步失敗即整體回滾（不得再以 DbManager.get() 另取連線）。
 adjustmentService.registerAsset(conn, assetCode, name, assetAccountCode,
 costMinor, salvageMinor, usefulLifeMonths,
-accumulatedDepreciationCode, depreciationExpenseCode, date);
+accumulatedDepreciationCode, depreciationExpenseCode, date, method.name());
 Account asset = requireAccount(conn, assetAccountCode, "資產科目");
 Account payment = requireAccount(conn, paymentCode, "支付科目");
 String summary = "資產編號：" + assetCode.trim()
 + "（" + (name == null? assetCode.trim(): name.trim()) + "），成本 "
 + MoneyUtil.format(costMinor) + " 元"
 + (salvageMinor > 0? "（殘值 " + MoneyUtil.format(salvageMinor) + " 元）": "")
-+ "，耐用年限 " + usefulLifeMonths + " 個月";
++ "，耐用年限 " + usefulLifeMonths + " 個月，折舊方法" + method.chineseName();
 List<VoucherEntry> entries = List.of(
 new VoucherEntry(1, asset.id(), "取得：借 " + asset.code(), costMinor, 0),
 new VoucherEntry(2, payment.id(), "取得：貸 " + payment.code(), 0, costMinor)
@@ -195,20 +229,40 @@ usefulLifeMonths, accumulatedDepreciationCode, depreciationExpenseCode,
 acquisitionDate, DEFAULT_CASH_CODE, maker);
 }
 
+// 注意：現金支付＋折舊方法請用 12 參數全版 acquireAsset(..., paymentAccountCode,
+// maker, depreciationMethod) 並傳 DEFAULT_CASH_CODE；另立
+// acquireAsset(..., acquisitionDate, maker, depreciationMethod) 會與
+// acquireAsset(..., acquisitionDate, paymentAccountCode, maker) 型別序列相同
+// （皆以 String 結尾），Java 視為重複定義，故不提供該 overload。
+
 // =========================================================================
 // 2. 每月折舊
 // =========================================================================
 
 /** 依資產登記簿提列該資產當月折舊草稿（委派 AdjustmentService；已處分／報廢者拒絕）。 */
 public Voucher depreciateAsset(String voucherDate, String maker, String assetCode) {
-return adjustmentService.createDepreciationForAssetDraft(voucherDate, maker, assetCode);
+return depreciateAsset(voucherDate, maker, assetCode, null, null);
+}
+
+/**
+ * 依資產登記簿提列該資產當月折舊草稿（依登記方法，v9）。
+ *
+ * @param usage 按量法本期產量／工時（非按量法時忽略）；按量法未提供時明確報錯
+ * @param estimatedTotal 按量法預計總產量／總工時（非按量法時忽略）；未提供時明確報錯
+ */
+public Voucher depreciateAsset(String voucherDate, String maker, String assetCode,
+                               BigDecimal usage, BigDecimal estimatedTotal) {
+return adjustmentService.createDepreciationForAssetDraft(
+voucherDate, maker, assetCode, usage, estimatedTotal);
 }
 
 /**
 * 對全部 ACTIVE 資產各提列當月折舊草稿一張。
 *
 * <p>跳過（不建立分錄、不拋錯）：已提足折舊者（帳面價值已等於殘值或已過帳累計數
-* 已達可折舊總額）、月折舊額為零者（可折舊總額極小、年限極長致 HALF_UP 為 0 分）。
+* 已達可折舊總額）、月折舊額為零者（可折舊總額極小、年限極長致 HALF_UP 為 0 分）、
+* 按量法資產（生產數量法／工作時間法須每次提列時提供本期產量／工時與預計總量，
+* 批次無法代填，不得靜默改用直線法，故跳過、須個別提列）。
 * 其餘資產各以自身交易建立一張草稿；某資產建立失敗不影響已建立的其他草稿。</p>
 *
 * @return 已建立的折舊草稿（依資產編號排序）
@@ -216,8 +270,25 @@ return adjustmentService.createDepreciationForAssetDraft(voucherDate, maker, ass
 public List<Voucher> depreciateAllActiveAssets(String voucherDate, String maker) {
 List<Voucher> created = new ArrayList<>();
 for (FixedAsset asset: listAssets("ACTIVE")) {
-long monthly = AdjustmentService.monthlyStraightLineMinor(
-depreciableBaseMinor(asset), asset.usefulLifeMonths());
+// 批次提列亦以草稿日期當日生效的方法為準（依變更歷程解析，與個別提列一致）。
+FixedAsset effectiveAsset = asset;
+try (Connection conn = DbManager.get()) {
+List<AdjustmentService.DepreciationMethodChange> history =
+AdjustmentService.loadDepreciationMethodHistory(conn, asset.assetCode());
+FixedAsset.DepreciationMethod effective = AdjustmentService.resolveMethodAt(
+history, asset.depreciationMethodEnum(),
+requireDate(voucherDate, "折舊日期"));
+effectiveAsset = AdjustmentService.withMethod(asset, effective);
+} catch (SQLException e) {
+throw new BusinessException("查詢折舊方法變更歷程失敗: " + e.getMessage(), e);
+}
+if (effectiveAsset.isUsageBasedMethod()) {
+continue;
+}
+long posted = adjustmentService.accumulatedDepreciationPosted(
+asset.assetCode(), asset.accumulatedDepreciationAccountCode());
+long monthly = AdjustmentService.monthlyDepreciationMinor(effectiveAsset,
+requireDate(voucherDate, "折舊日期"), posted, null, null);
 if (monthly <= 0) {
 continue;
 }
@@ -225,8 +296,6 @@ if (computeBookValue(asset, requireDate(voucherDate, "折舊日期")).bookValueM
 <= asset.salvageValueMinor()) {
 continue;
 }
-long posted = adjustmentService.accumulatedDepreciationPosted(
-asset.assetCode(), asset.accumulatedDepreciationAccountCode());
 if (depreciableBaseMinor(asset) - posted <= 0) {
 continue;
 }
@@ -254,7 +323,10 @@ return created;
 * 累計數有差額時：漏提補提、多提迴轉，見類別說明）、借 處分損失 7202
 * （價金＋理論累計折舊仍不足成本時）、貸 資產科目（成本）、貸 處分利益
 * 7201（價金＋理論累計折舊超過成本時）。
-* 帳面價值＝成本－理論累計折舊，理論累計折舊＝月折舊額×自啟用日至處分日的整月數、
+* 帳面價值＝成本－理論累計折舊，理論累計折舊為依折舊方法逐月模擬的應提列數
+* （直線法：月折舊額×自啟用日至處分日的整月數；定率遞減法／年數合計法：
+* 逐月依方法公式模擬，含末期提足邏輯；曾變更方法者依歷程分段重算；
+* 按量法：以已過帳累計數為準，不做理論 true-up）、
 * 以可折舊總額（成本 − 殘值）為上限（見類別說明）。</p>
 *
 * @param proceedsMinor 處分價金（分），須 &gt;= 0
@@ -316,10 +388,19 @@ throw new BusinessException((retired? "報廢日期": "處分日期")
 + "不得早於資產啟用日 " + asset.startDate());
 }
 BookValue bv = computeBookValue(asset, date);
-long accumulated = bv.accumulatedDepreciationMinor();
 // 逐次租用制：以同一條交易連線查詢已過帳累計數（不得再 get()，否則讀到交易外快照）。
 long posted = adjustmentService.accumulatedDepreciationPosted(
 conn, code, asset.accumulatedDepreciationAccountCode());
+// 交易內理論累計數：依方法變更歷程分段重算（生效日前的期間以當時方法重算，
+// 不以新方法覆寫；按量法期間無法理論重算時以已過帳累計數為準、不做 true-up）。
+long theoretical = theoreticalAccumulatedInTransaction(
+conn, asset, bv.asOfDate(), posted);
+if (theoretical != bv.accumulatedDepreciationMinor()) {
+bv = new BookValue(bv.assetCode(), bv.asOfDate(), bv.costMinor(),
+bv.salvageValueMinor(), theoretical, asset.costMinor() - theoretical,
+bv.monthlyMinor(), bv.elapsedMonths());
+}
+long accumulated = bv.accumulatedDepreciationMinor();
 long cost = asset.costMinor();
 long diff = proceedsMinor + accumulated - cost; // >0 利益，<0 損失
 long gain = Math.max(0L, diff);
@@ -433,15 +514,19 @@ throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
 * （{@link AdjustmentService#accumulatedDepreciationPosted}），而非
 * 理論數：若有月份漏提或多提，追補／迴轉額會一併補足／沖回，使過帳後
 * 累計數等於新年限應有數；每月皆按時提列時兩者相同。</li>
-* <li>新月折舊額 {@code newMonthly = HALF_UP(可折舊總額 ÷ 新年限)}；
-* 依新年限應有累計 {@code shouldHave = min(newMonthly × 經過月數, 可折舊總額)}。</li>
+* <li>依新年限應有累計 {@code shouldHave} 為以新年限、依資產折舊方法逐月模擬的
+* 理論累計數（{@link AdjustmentService#theoreticalAccumulatedMinor}；直線法時
+* 等同舊公式 {@code min(HALF_UP(可折舊總額 ÷ 新年限) × 經過月數, 可折舊總額)}；
+* 曾變更方法者依歷程分段重算；按量法資產因理論數無法重算，{@code shouldHave}
+* 即為已提列數、不做追補／迴轉，僅更新年限）。</li>
 * <li>追補額 {@code catchUp = shouldHave − taken}：為正時建立追補分錄
 * （借 折舊費用、貸 累計折舊），為負時建立迴轉分錄
 * （借 累計折舊、貸 折舊費用），為零時不建立分錄、僅更新年限。</li>
-* <li>追補後剩餘帳面價值 {@code 成本 − shouldHave} 恰為
+* <li>直線法時，追補後剩餘帳面價值 {@code 成本 − shouldHave} 恰為
 * {@code 殘值 ＋ newMonthly × (新年限 − 經過月數)}（HALF_UP 尾差至多每月 1 分），
 * 故未來每月折舊額（可折舊總額 ÷ 新年限）即等於「（剩餘帳面價值 − 殘值）÷ 剩餘月數」，
-* 無須另存剩餘價值欄位；上限為可折舊總額的保護亦使追補額永不超過剩餘可折舊額。</li>
+* 無須另存剩餘價值欄位；定率遞減法／年數合計法每月金額本就逐月重算，追補後
+* 未來提列亦依新年限重算；上限為可折舊總額的保護使追補額永不超過剩餘可折舊額。</li>
 * </ul>
 *
 * @return 追補／迴轉分錄草稿；無須追補（catchUp 為 0）時回傳 {@code null}
@@ -461,13 +546,18 @@ if (!asset.isActive()) {
 throw new BusinessException("資產 " + code + " 目前狀態為 " + asset.status()
 + "，僅 ACTIVE 資產可變更耐用年限");
 }
-int elapsed = elapsedMonths(LocalDate.parse(asset.startDate()), LocalDate.parse(date));
-long newMonthly = AdjustmentService.monthlyStraightLineMinor(
-depreciableBaseMinor(asset), newLifeMonths);
 // 逐次租用制：以同一條交易連線查詢已過帳累計數（不得再 get()）。
 long taken = adjustmentService.accumulatedDepreciationPosted(
 conn, code, asset.accumulatedDepreciationAccountCode());
-long shouldHave = cappedProduct(newMonthly, elapsed, depreciableBaseMinor(asset));
+FixedAsset newLifeAsset = new FixedAsset(asset.id(), asset.assetCode(), asset.name(),
+asset.assetAccountCode(), asset.costMinor(), asset.salvageValueMinor(),
+newLifeMonths, asset.accumulatedDepreciationAccountCode(),
+asset.depreciationExpenseAccountCode(), asset.startDate(), asset.status(),
+asset.disposalDate(), asset.disposalProceedsMinor(), asset.retiredDate(),
+asset.disposalVoucherId(), asset.depreciationMethod(),
+asset.estimatedTotalUnits(), asset.estimatedTotalHours());
+long shouldHave = theoreticalAccumulatedInTransaction(
+conn, newLifeAsset, date, taken);
 long catchUp = shouldHave - taken;
 
 Voucher created = null;
@@ -507,6 +597,104 @@ conn.setAutoCommit(originAutoCommit);
 }
 } catch (SQLException e) {
 throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+}
+}
+
+// =========================================================================
+// 5b. 折舊方法變更（v9，僅 CHECKER）
+// =========================================================================
+
+/**
+* 變更資產折舊方法（同一交易：更新主檔＋寫入 depreciation_method_history）。
+*
+* <p>職責分離白名單：僅 CHECKER 可執行；MAKER、ADMIN、AUDITOR 一律拒絕
+* （方法變更影響未來各期折舊認列，屬會計政策變更，須由會計師核定）。
+* 政策：生效日後的新提列用新方法；生效日之前已提列的不重算（處分／年限變更
+* 的理論累計數依歷程分段重算，生效日前的期間以當時方法重算）；生效日不得
+* 早於資產啟用日；新方法與現行方法相同時拒絕（無變更可記錄）。</p>
+*
+* @param effectiveDate 方法生效日（YYYY-MM-DD）；當日（含）起的新提列用新方法
+* @param operator 操作人（須為 CHECKER；寫入歷程 operator 欄位）
+*/
+public void changeDepreciationMethod(String assetCode, String newMethodCode,
+                                     String effectiveDate, String operator) {
+String normOp = SessionContext.resolveOperator(operator);
+if (OperatorRole.resolve(normOp) != OperatorRole.CHECKER) {
+throw new BusinessException("權限不足：僅會計師（CHECKER）可變更折舊方法");
+}
+FixedAsset.DepreciationMethod newMethod =
+FixedAsset.DepreciationMethod.fromCode(newMethodCode);
+String effective = requireDate(effectiveDate, "方法生效日");
+String code = requireAssetCode(assetCode);
+try (Connection conn = DbManager.get()) {
+boolean originAutoCommit = conn.getAutoCommit();
+conn.setAutoCommit(false);
+try {
+FixedAsset asset = loadAsset(conn, code);
+if (!asset.isActive()) {
+throw new BusinessException("資產 " + code + " 目前狀態為 " + asset.status()
++ "，僅 ACTIVE 資產可變更折舊方法");
+}
+if (LocalDate.parse(effective).isBefore(LocalDate.parse(asset.startDate()))) {
+throw new BusinessException("折舊方法生效日不得早於資產啟用日 "
++ asset.startDate() + ": " + effective);
+}
+FixedAsset.DepreciationMethod oldMethod = asset.depreciationMethodEnum();
+if (oldMethod == newMethod) {
+throw new BusinessException("資產 " + code + " 折舊方法已為"
++ newMethod.chineseName() + "，無須變更");
+}
+try (PreparedStatement ps = conn.prepareStatement(
+"UPDATE fixed_assets SET depreciation_method =? "
++ "WHERE asset_code =? AND status = 'ACTIVE'")) {
+ps.setString(1, newMethod.name());
+ps.setString(2, code);
+int updated = ps.executeUpdate();
+if (updated != 1) {
+throw new BusinessException("資產 " + code + " 折舊方法更新失敗（可能已被處分／報廢）");
+}
+}
+AdjustmentService.recordDepreciationMethodChange(conn, code,
+oldMethod.name(), newMethod.name(), effective, normOp);
+conn.commit();
+} catch (Exception e) {
+conn.rollback();
+if (e instanceof BusinessException be) {
+throw be;
+}
+throw new BusinessException("變更折舊方法失敗: " + e.getMessage(), e);
+} finally {
+conn.setAutoCommit(originAutoCommit);
+}
+} catch (SQLException e) {
+throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+}
+}
+
+/** 折舊方法變更歷程一筆（供查詢／稽核；與 AdjustmentService 歷程記錄同源）。 */
+public record DepreciationMethodHistory(
+        String oldMethod,
+        String newMethod,
+        String effectiveDate,
+        String operator,
+        String createdAt
+) {
+}
+
+/** 列出資產的折舊方法變更歷程（依生效日升冪；未變更過者為空表）。 */
+public List<DepreciationMethodHistory> listDepreciationMethodHistory(String assetCode) {
+String code = requireAssetCode(assetCode);
+try (Connection conn = DbManager.get()) {
+List<AdjustmentService.DepreciationMethodChange> rows =
+AdjustmentService.loadDepreciationMethodHistory(conn, code);
+List<DepreciationMethodHistory> list = new ArrayList<>();
+for (AdjustmentService.DepreciationMethodChange row : rows) {
+list.add(new DepreciationMethodHistory(row.oldMethod(), row.newMethod(),
+row.effectiveDate(), row.operator(), row.createdAt()));
+}
+return list;
+} catch (SQLException e) {
+throw new BusinessException("查詢折舊方法變更歷程失敗: " + e.getMessage(), e);
 }
 }
 
@@ -587,7 +775,16 @@ return 0;
 return (int) Math.max(0L, ChronoUnit.MONTHS.between(startDate, asOfDate));
 }
 
-/** 依資產主檔與指定日期計算帳面價值（純計算）。已處分／報廢者以處分／報廢日凍結。 */
+/**
+* 依資產主檔與指定日期計算帳面價值（純計算）。已處分／報廢者以處分／報廢日凍結。
+*
+* <p>理論累計數依資產折舊方法逐月模擬（定率遞減法／年數合計法含末期提足邏輯）。
+* 限制：本方法為靜態純計算、無交易連線可讀變更歷程，曾變更方法者以現行方法
+* 全期重算（近似值）；處分／年限變更請以交易內分段重算為準（見
+* {@link #theoreticalAccumulatedInTransaction}）。按量法（生產數量法／
+* 工作時間法）理論數無法重算，本方法回傳累計 0、月提 0——帳面價值須以
+* 已過帳累計數為準，處分時亦然。</p>
+*/
 public static BookValue computeBookValue(FixedAsset asset, String asOfDate) {
 LocalDate asOf = LocalDate.parse(asOfDate);
 if (asset.isDisposed() && asset.disposalDate()!= null) {
@@ -603,22 +800,46 @@ asOf = retired;
 }
 }
 int elapsed = elapsedMonths(LocalDate.parse(asset.startDate()), asOf);
-long monthly = AdjustmentService.monthlyStraightLineMinor(
-depreciableBaseMinor(asset), asset.usefulLifeMonths());
-long accumulated = cappedProduct(monthly, elapsed, depreciableBaseMinor(asset));
+long accumulated;
+long monthly;
+if (asset.isUsageBasedMethod()) {
+accumulated = 0L;
+monthly = 0L;
+} else {
+accumulated = AdjustmentService.theoreticalAccumulatedMinor(asset, asOf);
+// monthlyMinor 為「下一月應提列額」（asOf 當月已計入 accumulated；
+// 直線法為固定月提額，定率／年數合計法為下月依方法重算的金額）。
+monthly = elapsed >= asset.usefulLifeMonths()
+? 0L
+: AdjustmentService.monthlyDepreciationMinor(asset,
+asOf.plusMonths(1).toString(), accumulated, null, null);
+}
 return new BookValue(asset.assetCode(), asOf.toString(), asset.costMinor(),
 asset.salvageValueMinor(), accumulated, asset.costMinor() - accumulated, monthly, elapsed);
 }
 
-/** {@code min(monthly × months, cap)}，以溢位保護處理極端值（溢位時直接取上限）。 */
-private static long cappedProduct(long monthly, int months, long cap) {
-if (monthly <= 0 || months <= 0) {
-return 0L;
+/**
+* 交易內理論累計數：依方法變更歷程分段重算（生效日前的期間以當時方法重算、
+* 不以新方法覆寫已提列期間）；期間含按量法月份、或資產現行方法為按量法時，
+* 理論數無法重算，回傳 {@code posted}（已過帳累計數）——處分／年限變更
+* 不做理論 true-up，處分損益按已過帳帳面價值衡量。
+*/
+private long theoreticalAccumulatedInTransaction(Connection conn, FixedAsset asset,
+                                                String asOfDate, long posted)
+throws SQLException {
+List<AdjustmentService.DepreciationMethodChange> history =
+AdjustmentService.loadDepreciationMethodHistory(conn, asset.assetCode());
+LocalDate asOf = LocalDate.parse(asOfDate);
+if (history.isEmpty()) {
+if (asset.isUsageBasedMethod()) {
+return posted;
 }
-if (monthly > Long.MAX_VALUE / months) {
-return cap;
+return AdjustmentService.theoreticalAccumulatedMinor(asset, asOf);
 }
-return Math.min(monthly * months, cap);
+if (AdjustmentService.involvesUsageMethod(asset, asOf, history)) {
+return posted;
+}
+return AdjustmentService.theoreticalAccumulatedMinor(asset, asOf, history);
 }
 
 /** 可折舊總額＝成本 − 估計殘值（v6；殘值為 0 時等同成本）。 */
@@ -629,7 +850,8 @@ return asset.costMinor() - asset.salvageValueMinor();
 private static final String ASSET_COLUMNS = "id, asset_code, name, asset_account_code, "
 + "cost_minor, salvage_value_minor, useful_life_months, accumulated_depreciation_account_code, "
 + "depreciation_expense_account_code, start_date, status, "
-+ "disposal_date, disposal_proceeds_minor, retired_date, disposal_voucher_id";
++ "disposal_date, disposal_proceeds_minor, retired_date, disposal_voucher_id, "
++ "depreciation_method";
 
 private static FixedAsset mapRow(ResultSet rs) throws SQLException {
 Long proceeds = rs.getLong("disposal_proceeds_minor");
@@ -639,6 +861,13 @@ proceeds = null;
 Long voucherId = rs.getLong("disposal_voucher_id");
 if (rs.wasNull()) {
 voucherId = null;
+}
+String method = null;
+try {
+method = rs.getString("depreciation_method");
+} catch (SQLException e) {
+// 極舊資料庫尚無此欄位時視為直線法（ensureFixedAssetTable 會補欄）。
+method = null;
 }
 return new FixedAsset(
 rs.getLong("id"),
@@ -655,7 +884,10 @@ rs.getString("status"),
 rs.getString("disposal_date"),
 proceeds,
 rs.getString("retired_date"),
-voucherId
+voucherId,
+method,
+null,
+null
 );
 }
 

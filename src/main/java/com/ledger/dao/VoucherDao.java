@@ -11,21 +11,22 @@ import java.util.Optional;
 public class VoucherDao {
 
     public Voucher create(Connection conn, Voucher v, List<VoucherEntry> entries) throws SQLException {
-        String sql = "INSERT INTO vouchers (period_id, voucher_no, voucher_date, summary, status, preparer, reviewer, reversed_id) " +
-                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        String sql = "INSERT INTO vouchers (period_id, voucher_no, voucher_date, summary, voucher_name, status, preparer, reviewer, reversed_id) " +
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
         long voucherId;
         try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setLong(1, v.periodId());
             ps.setString(2, v.voucherNo());
             ps.setString(3, v.voucherDate());
             ps.setString(4, v.summary());
-            ps.setString(5, v.status() == null ? "DRAFT" : v.status());
-            ps.setString(6, v.preparer());
-            ps.setString(7, v.reviewer());
+            ps.setString(5, v.voucherName());
+            ps.setString(6, v.status() == null ? "DRAFT" : v.status());
+            ps.setString(7, v.preparer());
+            ps.setString(8, v.reviewer());
             if (v.reversedId() != null) {
-                ps.setLong(8, v.reversedId());
+                ps.setLong(9, v.reversedId());
             } else {
-                ps.setNull(8, Types.INTEGER);
+                ps.setNull(9, Types.INTEGER);
             }
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
@@ -71,7 +72,7 @@ public class VoucherDao {
     }
 
     public Optional<Voucher> findById(Connection conn, long id) throws SQLException {
-        String sql = "SELECT id, period_id, voucher_no, voucher_date, summary, status, preparer, reviewer, reversed_id, created_at, posted_at " +
+        String sql = "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, status, preparer, reviewer, reversed_id, created_at, posted_at " +
                      "FROM vouchers WHERE id = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, id);
@@ -227,13 +228,14 @@ public class VoucherDao {
     }
 
     public void updateDraft(Connection conn, Voucher v, List<VoucherEntry> entries) throws SQLException {
-        String sql = "UPDATE vouchers SET period_id = ?, voucher_no = ?, voucher_date = ?, summary = ? WHERE id = ? AND status = 'DRAFT'";
+        String sql = "UPDATE vouchers SET period_id = ?, voucher_no = ?, voucher_date = ?, summary = ?, voucher_name = ? WHERE id = ? AND status = 'DRAFT'";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, v.periodId());
             ps.setString(2, v.voucherNo());
             ps.setString(3, v.voucherDate());
             ps.setString(4, v.summary());
-            ps.setLong(5, v.id());
+            ps.setString(5, v.voucherName());
+            ps.setLong(6, v.id());
             int rows = ps.executeUpdate();
             if (rows == 0) {
                 throw new SQLException("修改草稿失敗：傳票不存在或非草稿狀態");
@@ -288,7 +290,7 @@ public class VoucherDao {
 
     public List<Voucher> findAll(Connection conn, String statusFilter, String startDate, String endDate, String keyword) throws SQLException {
         StringBuilder sql = new StringBuilder(
-                "SELECT id, period_id, voucher_no, voucher_date, summary, status, preparer, reviewer, reversed_id, created_at, posted_at " +
+                "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, status, preparer, reviewer, reversed_id, created_at, posted_at " +
                 "FROM vouchers WHERE 1=1 ");
         List<Object> params = new ArrayList<>();
 
@@ -337,6 +339,7 @@ public class VoucherDao {
                 rs.getString("voucher_no"),
                 rs.getString("voucher_date"),
                 rs.getString("summary"),
+                rs.getString("voucher_name"),
                 rs.getString("status"),
                 rs.getString("preparer"),
                 rs.getString("reviewer"),

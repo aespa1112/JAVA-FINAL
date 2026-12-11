@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+
+<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.ledger.controller.system.SystemTabController"
+      spacing="10" style="-fx-padding: 12px;">
+    <Label text="系統設定 — 商業名稱" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="商業名稱:"/>
+        <TextField fx:id="companyNameField" promptText="例如：某某股份有限公司" prefWidth="320"/>
+        <Button fx:id="saveCompanyNameButton" text="儲存" onAction="#onSaveCompanyName" styleClass="button-success"/>
+    </HBox>
+    <Label fx:id="companyNameHint" text="僅會計師（CHECKER）可修改商業名稱；將顯示於傳票匯出表頭。"
+           style="-fx-text-fill: #64748b;" wrapText="true"/>
+</VBox>

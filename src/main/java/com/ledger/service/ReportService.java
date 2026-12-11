@@ -2,6 +2,8 @@ package com.ledger.service;
 
 import com.ledger.dao.ReportDao;
 import com.ledger.dao.ReportDaoExtra;
+import com.ledger.dao.ReportNoteDao;
+import com.ledger.dao.ReportNoteDao.ReportNote;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.FinancialStatementItem;
 import com.ledger.model.GeneralLedgerItem;
@@ -34,14 +36,20 @@ public class ReportService {
 
     private final ReportDao reportDao;
     private final ReportDaoExtra reportDaoExtra;
+    private final ReportNoteService noteService;
 
     public ReportService() {
         this(new ReportDao(), new ReportDaoExtra());
     }
 
     public ReportService(ReportDao reportDao, ReportDaoExtra reportDaoExtra) {
+        this(reportDao, reportDaoExtra, new ReportNoteService());
+    }
+
+    public ReportService(ReportDao reportDao, ReportDaoExtra reportDaoExtra, ReportNoteService noteService) {
         this.reportDao = reportDao;
         this.reportDaoExtra = reportDaoExtra;
+        this.noteService = noteService;
     }
 
     public List<TrialBalanceItem> getTrialBalance(String startDate, String endDate) {
@@ -69,10 +77,131 @@ public class ReportService {
 
     public List<FinancialStatementItem> getIncomeStatement(String startDate, String endDate) {
         try {
-            return reportDao.getIncomeStatement(startDate, endDate);
+            List<FinancialStatementItem> items = new ArrayList<>(reportDao.getIncomeStatement(startDate, endDate));
+            // P1-01：損益表增加 OCI 段落——本期淨利之後列示 34xx 明細、
+            // 其他綜合損益合計，再得綜合損益總額（本期淨利＋其他綜合損益）。
+            // 代號／名稱刻意避開 "NET" 與「本期淨利」，以免勾稽服務誤取綜合損益總額為淨利。
+            long netIncome = 0;
+            for (FinancialStatementItem item : items) {
+                if ("NET_INCOME".equals(item.code())) netIncome = item.amountMinor();
+            }
+            long oci = 0;
+            for (FinancialStatementItem detail : reportDaoExtra.getOciDetails(startDate, endDate)) {
+                items.add(new FinancialStatementItem("其他綜合損益",
+                        detail.code(), detail.name(), detail.amountMinor()));
+                oci += detail.amountMinor();
+            }
+            items.add(new FinancialStatementItem("其他綜合損益", "OCI", "其他綜合損益合計", oci));
+            items.add(new FinancialStatementItem("結算", "TOTAL_COMPREHENSIVE_INCOME",
+                    "綜合損益總額", netIncome + oci));
+            return items;
         } catch (SQLException e) {
             throw new BusinessException("查詢損益表失敗: " + e.getMessage(), e);
         }
+    }
+
+    /** 本期其他綜合損益（分）：期間內 34xx 權益科目貸方淨額變動合計。 */
+    public long getOciChange(String startDate, String endDate) {
+        try {
+            return reportDaoExtra.ociChange(startDate, endDate);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢其他綜合損益失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 本期其他綜合損益明細（分）：逐一列示有變動的 34xx 科目。 */
+    public List<FinancialStatementItem> getOciDetails(String startDate, String endDate) {
+        try {
+            return reportDaoExtra.getOciDetails(startDate, endDate);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢其他綜合損益失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 某年度財務報表附註最新版（各類型一列）。 */
+    public List<ReportNote> getReportNotes(int fiscalYear) {
+        return noteService.listLatest(fiscalYear);
+    }
+
+    /** 流動與非流動分類標準揭露文字（優先取當年度人工附註，否則為預設文字）。 */
+    public String getClassificationDisclosure(int fiscalYear) {
+        return noteService.getClassificationDisclosure(fiscalYear);
+    }
+
+    /** 由日期推年度（無法解析或為空時取今年），供匯出附註區段使用。 */
+    static int fiscalYearOf(String date) {
+        if (date != null && !date.isBlank()) {
+            try {
+                return LocalDate.parse(date.trim()).getYear();
+            } catch (DateTimeParseException ignored) {
+                // 退回今年
+            }
+        }
+        return LocalDate.now().getYear();
+    }
+
+    /**
+     * 在 CSV 匯出檔尾附加附註區段（P1-03）。當年度無附註且不需分類標準時
+     * 不附加任何內容，既有匯出輸出完全不變。
+     * 附註內容的換行在 CSV 內以空白取代（維持每筆附註一行，利於逐行讀取）。
+     */
+    private void appendNotesSection(BufferedWriter writer, int fiscalYear,
+                                    boolean includeClassificationDisclosure) throws IOException {
+        List<ReportNote> notes = noteService.listLatest(fiscalYear);
+        boolean hasClassification = notes.stream()
+                .anyMatch(n -> ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.code().equals(n.noteType()));
+        if (notes.isEmpty() && !includeClassificationDisclosure) {
+            return;
+        }
+        writer.write("\n財務報表附註\n");
+        writer.write("附註類型,標題,版本,內容\n");
+        for (ReportNote note : notes) {
+            writer.write(String.format("%s,%s,%s,%s\n",
+                    escapeCsv(note.typeLabel()),
+                    escapeCsv(note.title()),
+                    escapeCsv("v" + note.version()),
+                    escapeCsv(note.content().replaceAll("\\R", " "))));
+        }
+        if (includeClassificationDisclosure && !hasClassification) {
+            writer.write(String.format("%s,%s,%s,%s\n",
+                    escapeCsv(ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.label()),
+                    escapeCsv("流動與非流動分類標準（預設）"),
+                    escapeCsv("—"),
+                    escapeCsv(noteService.getClassificationDisclosure(fiscalYear).replaceAll("\\R", " "))));
+        }
+    }
+
+    /** 某年度附註單獨 CSV 匯出（最新版，各類型一列）。 */
+    public void exportNotesCsv(int fiscalYear, Path targetFile) throws IOException {
+        List<ReportNote> notes = noteService.listLatest(fiscalYear);
+        try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
+            writer.write('\ufeff');
+            writer.write("年度,附註類型,標題,版本,建立者,更新時間,內容\n");
+            for (ReportNote note : notes) {
+                writer.write(String.format("%d,%s,%s,%s,%s,%s,%s\n",
+                        note.fiscalYear(),
+                        escapeCsv(note.typeLabel()),
+                        escapeCsv(note.title()),
+                        escapeCsv("v" + note.version()),
+                        escapeCsv(note.createdBy()),
+                        escapeCsv(note.updatedAt()),
+                        escapeCsv(note.content().replaceAll("\\R", " "))));
+            }
+        }
+    }
+
+    /** 某年度附註單獨 Excel 匯出（最新版，各類型一列；文字經公式注入防護）。 */
+    public void exportNotesXlsx(int fiscalYear, Path targetFile) throws IOException {
+        List<ReportNote> notes = noteService.listLatest(fiscalYear);
+        List<Object[]> rows = new ArrayList<>();
+        for (ReportNote note : notes) {
+            rows.add(new Object[]{
+                    note.fiscalYear(), note.typeLabel(), note.title(), note.version(),
+                    note.createdBy(), note.updatedAt(), note.content()});
+        }
+        writeXlsx(targetFile, "附註",
+                new String[]{"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容"},
+                rows);
     }
 
     public List<GeneralLedgerItem> getGeneralLedger(long accountId, String startDate, String endDate) {
@@ -257,6 +386,7 @@ public class ReportService {
                         formatMoneyCsv(row.priorTotalCreditMinor()),
                         formatMoneyCsv(row.priorNetMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(endDate), false);
         }
     }
 
@@ -276,10 +406,11 @@ public class ReportService {
                 new String[]{"科目代號", "科目名稱", "科目類別", "借貸性別",
                         "本期借方金額", "本期貸方金額", "本期淨餘額",
                         "上期借方金額", "上期貸方金額", "上期淨餘額"},
-                xlsxRows);
+                xlsxRows, fiscalYearOf(endDate));
     }
 
-    private void exportComparativeCsv(List<ComparativeRow> rows, Path targetFile) throws IOException {
+    private void exportComparativeCsv(List<ComparativeRow> rows, int fiscalYear,
+                                      boolean includeClassificationDisclosure, Path targetFile) throws IOException {
         try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
             writer.write('\ufeff');
             writer.write("報表分類,科目代號,科目名稱,本期金額,上期金額\n");
@@ -291,10 +422,12 @@ public class ReportService {
                         formatMoneyCsv(row.amountMinor()),
                         formatMoneyCsv(row.priorAmountMinor())));
             }
+            appendNotesSection(writer, fiscalYear, includeClassificationDisclosure);
         }
     }
 
-    private void exportComparativeXlsx(List<ComparativeRow> rows, String sheetName, Path targetFile) throws IOException {
+    private void exportComparativeXlsx(List<ComparativeRow> rows, String sheetName,
+                                       int notesFiscalYear, Path targetFile) throws IOException {
         List<Object[]> xlsxRows = new ArrayList<>();
         for (ComparativeRow row : rows) {
             xlsxRows.add(new Object[]{row.section(), row.code(), row.name(),
@@ -302,55 +435,63 @@ public class ReportService {
         }
         writeXlsx(targetFile, sheetName,
                 new String[]{"報表分類", "科目代號", "科目名稱", "本期金額", "上期金額"},
-                xlsxRows);
+                xlsxRows, notesFiscalYear);
     }
 
-    /** 資產負債表比較期 CSV／Excel 匯出。 */
+    /** 資產負債表比較期 CSV／Excel 匯出（附分類標準揭露）。 */
     public void exportBalanceSheetComparisonCsv(String asOfDate, String priorAsOfDate, Path targetFile) throws IOException {
-        exportComparativeCsv(getBalanceSheetComparison(asOfDate, priorAsOfDate), targetFile);
+        exportComparativeCsv(getBalanceSheetComparison(asOfDate, priorAsOfDate),
+                fiscalYearOf(asOfDate), true, targetFile);
     }
 
     public void exportBalanceSheetComparisonXlsx(String asOfDate, String priorAsOfDate, Path targetFile) throws IOException {
-        exportComparativeXlsx(getBalanceSheetComparison(asOfDate, priorAsOfDate), "資產負債表", targetFile);
+        exportComparativeXlsx(getBalanceSheetComparison(asOfDate, priorAsOfDate), "資產負債表",
+                fiscalYearOf(asOfDate), targetFile);
     }
 
     /** 損益表比較期 CSV／Excel 匯出。 */
     public void exportIncomeStatementComparisonCsv(String startDate, String endDate,
                                                    String priorStartDate, String priorEndDate,
                                                    Path targetFile) throws IOException {
-        exportComparativeCsv(getIncomeStatementComparison(startDate, endDate, priorStartDate, priorEndDate), targetFile);
+        exportComparativeCsv(getIncomeStatementComparison(startDate, endDate, priorStartDate, priorEndDate),
+                fiscalYearOf(endDate), false, targetFile);
     }
 
     public void exportIncomeStatementComparisonXlsx(String startDate, String endDate,
                                                     String priorStartDate, String priorEndDate,
                                                     Path targetFile) throws IOException {
-        exportComparativeXlsx(getIncomeStatementComparison(startDate, endDate, priorStartDate, priorEndDate), "損益表", targetFile);
+        exportComparativeXlsx(getIncomeStatementComparison(startDate, endDate, priorStartDate, priorEndDate), "損益表",
+                fiscalYearOf(endDate), targetFile);
     }
 
     /** 權益變動表比較期 CSV／Excel 匯出。 */
     public void exportEquityChangesComparisonCsv(String startDate, String endDate,
                                                  String priorStartDate, String priorEndDate,
                                                  Path targetFile) throws IOException {
-        exportComparativeCsv(getEquityChangesComparison(startDate, endDate, priorStartDate, priorEndDate), targetFile);
+        exportComparativeCsv(getEquityChangesComparison(startDate, endDate, priorStartDate, priorEndDate),
+                fiscalYearOf(endDate), false, targetFile);
     }
 
     public void exportEquityChangesComparisonXlsx(String startDate, String endDate,
                                                   String priorStartDate, String priorEndDate,
                                                   Path targetFile) throws IOException {
-        exportComparativeXlsx(getEquityChangesComparison(startDate, endDate, priorStartDate, priorEndDate), "權益變動表", targetFile);
+        exportComparativeXlsx(getEquityChangesComparison(startDate, endDate, priorStartDate, priorEndDate), "權益變動表",
+                fiscalYearOf(endDate), targetFile);
     }
 
     /** 現金流量表比較期 CSV／Excel 匯出。 */
     public void exportCashFlowComparisonCsv(String startDate, String endDate,
                                             String priorStartDate, String priorEndDate,
                                             Path targetFile) throws IOException {
-        exportComparativeCsv(getCashFlowComparison(startDate, endDate, priorStartDate, priorEndDate), targetFile);
+        exportComparativeCsv(getCashFlowComparison(startDate, endDate, priorStartDate, priorEndDate),
+                fiscalYearOf(endDate), false, targetFile);
     }
 
     public void exportCashFlowComparisonXlsx(String startDate, String endDate,
                                              String priorStartDate, String priorEndDate,
                                              Path targetFile) throws IOException {
-        exportComparativeXlsx(getCashFlowComparison(startDate, endDate, priorStartDate, priorEndDate), "現金流量表", targetFile);
+        exportComparativeXlsx(getCashFlowComparison(startDate, endDate, priorStartDate, priorEndDate), "現金流量表",
+                fiscalYearOf(endDate), targetFile);
     }
 
     private String escapeCsv(Object val) {
@@ -387,6 +528,7 @@ public class ReportService {
                         formatMoneyCsv(item.totalCreditMinor()),
                         formatMoneyCsv(item.netMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(endDate), false);
         }
     }
 
@@ -402,6 +544,7 @@ public class ReportService {
                         escapeCsv(item.name()),
                         formatMoneyCsv(item.amountMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(asOfDate), true);
         }
     }
 
@@ -417,6 +560,7 @@ public class ReportService {
                         escapeCsv(item.name()),
                         formatMoneyCsv(item.amountMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(endDate), false);
         }
     }
 
@@ -432,6 +576,7 @@ public class ReportService {
                         escapeCsv(item.name()),
                         formatMoneyCsv(item.amountMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(endDate), false);
         }
     }
 
@@ -447,6 +592,7 @@ public class ReportService {
                         escapeCsv(item.name()),
                         formatMoneyCsv(item.amountMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(endDate), false);
         }
     }
 
@@ -467,6 +613,7 @@ public class ReportService {
                         formatMoneyCsv(item.creditMinor()),
                         formatMoneyCsv(item.balanceMinor())));
             }
+            appendNotesSection(writer, fiscalYearOf(endDate), false);
         }
     }
 
@@ -538,6 +685,17 @@ public class ReportService {
      */
     private void writeXlsx(Path targetFile, String sheetName, String title,
                            String[] headers, List<Object[]> rows) throws IOException {
+        writeXlsx(targetFile, sheetName, title, headers, rows, null);
+    }
+
+    /**
+     * 將一張報表寫入 .xlsx 檔；{@code notesFiscalYear} 非空時另加「附註」工作表
+     *（P1-03：當年度附註最新版各類型一列；無附註時寫入一列「本年度尚無已登錄之附註」；
+     * 附註文字同樣經 safeXlsxText 防護，永不產生公式儲存格）。
+     * 主工作表的欄位／列數與舊版完全相同，既有匯出測試不受影響。
+     */
+    private void writeXlsx(Path targetFile, String sheetName, String title,
+                           String[] headers, List<Object[]> rows, Integer notesFiscalYear) throws IOException {
         Path parent = targetFile.toAbsolutePath().getParent();
         Path tmp = Files.createTempFile(parent, targetFile.getFileName().toString(), ".tmp");
         try (Workbook wb = new XSSFWorkbook()) {
@@ -581,6 +739,9 @@ public class ReportService {
             for (int i = 0; i < headers.length; i++) {
                 sheet.autoSizeColumn(i);
             }
+            if (notesFiscalYear != null) {
+                addNotesSheet(wb, headerStyle, notesFiscalYear);
+            }
             try (OutputStream out = Files.newOutputStream(tmp)) {
                 wb.write(out);
             }
@@ -601,6 +762,58 @@ public class ReportService {
         writeXlsx(targetFile, sheetName, null, headers, rows);
     }
 
+    private void writeXlsx(Path targetFile, String sheetName, String[] headers,
+                           List<Object[]> rows, int notesFiscalYear) throws IOException {
+        writeXlsx(targetFile, sheetName, null, headers, rows, notesFiscalYear);
+    }
+
+    /**
+     * 在工作簿內新增「附註」工作表（P1-03）：當年度附註最新版各類型一列，
+     * 另於末列附上流動與非流動分類標準揭露文字（人工版優先，否則為預設文字，
+     * 供資產負債表以外的報表匯出亦可查閱分類標準）。
+     */
+    private void addNotesSheet(Workbook wb, CellStyle headerStyle, int fiscalYear) {
+        Sheet sheet = wb.createSheet("附註");
+        String[] headers = {"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容"};
+        Row headerRow = sheet.createRow(0);
+        for (int i = 0; i < headers.length; i++) {
+            Cell cell = headerRow.createCell(i, CellType.STRING);
+            cell.setCellValue(safeXlsxText(headers[i]));
+            cell.setCellStyle(headerStyle);
+        }
+        List<ReportNote> notes = noteService.listLatest(fiscalYear);
+        int rowIdx = 1;
+        for (ReportNote note : notes) {
+            Row row = sheet.createRow(rowIdx++);
+            setIntCell(row, 0, note.fiscalYear());
+            setTextCell(row, 1, note.typeLabel());
+            setTextCell(row, 2, note.title());
+            setIntCell(row, 3, note.version());
+            setTextCell(row, 4, note.createdBy());
+            setTextCell(row, 5, note.updatedAt());
+            setTextCell(row, 6, note.content());
+        }
+        if (notes.isEmpty()) {
+            Row row = sheet.createRow(rowIdx++);
+            setTextCell(row, 0, "本年度尚無已登錄之附註");
+        }
+        Row stdRow = sheet.createRow(rowIdx++);
+        setIntCell(stdRow, 0, fiscalYear);
+        setTextCell(stdRow, 1, ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.label());
+        setTextCell(stdRow, 2, "流動與非流動分類標準揭露");
+        setTextCell(stdRow, 3, "");
+        setTextCell(stdRow, 4, "");
+        setTextCell(stdRow, 5, "");
+        setTextCell(stdRow, 6, noteService.getClassificationDisclosure(fiscalYear));
+        for (int i = 0; i < headers.length; i++) {
+            if (i == 6) {
+                sheet.setColumnWidth(i, 120 * 256);
+            } else {
+                sheet.autoSizeColumn(i);
+            }
+        }
+    }
+
     /** 試算表 Excel 匯出。欄位與 exportTrialBalanceCsv 完全相同。 */
     public void exportTrialBalanceXlsx(String startDate, String endDate, Path targetFile) throws IOException {
         List<TrialBalanceItem> items = getTrialBalance(startDate, endDate);
@@ -612,7 +825,7 @@ public class ReportService {
         }
         writeXlsx(targetFile, "試算表",
                 new String[]{"科目代號", "科目名稱", "科目類別", "借貸性別", "借方金額", "貸方金額", "淨餘額"},
-                rows);
+                rows, fiscalYearOf(endDate));
     }
 
     /** 資產負債表 Excel 匯出。欄位與 exportBalanceSheetCsv 完全相同。 */
@@ -624,7 +837,7 @@ public class ReportService {
         }
         writeXlsx(targetFile, "資產負債表",
                 new String[]{"報表分類", "科目代號", "科目名稱", "金額"},
-                rows);
+                rows, fiscalYearOf(asOfDate));
     }
 
     /** 損益表 Excel 匯出。欄位與 exportIncomeStatementCsv 完全相同。 */
@@ -636,7 +849,7 @@ public class ReportService {
         }
         writeXlsx(targetFile, "損益表",
                 new String[]{"報表分類", "科目代號", "科目名稱", "金額"},
-                rows);
+                rows, fiscalYearOf(endDate));
     }
 
     /** 權益變動表 Excel 匯出。欄位與 exportEquityChangesCsv 完全相同。 */
@@ -648,7 +861,7 @@ public class ReportService {
         }
         writeXlsx(targetFile, "權益變動表",
                 new String[]{"報表分類", "科目代號", "科目名稱", "金額"},
-                rows);
+                rows, fiscalYearOf(endDate));
     }
 
     /** 現金流量表 Excel 匯出。欄位與 exportCashFlowCsv 完全相同。 */
@@ -660,7 +873,7 @@ public class ReportService {
         }
         writeXlsx(targetFile, "現金流量表",
                 new String[]{"報表分類", "科目代號", "科目名稱", "金額"},
-                rows);
+                rows, fiscalYearOf(endDate));
     }
 
     /** 總分類帳 Excel 匯出。欄位與 exportGeneralLedgerCsv 完全相同（含標題列）。 */
@@ -674,6 +887,6 @@ public class ReportService {
         }
         writeXlsx(targetFile, "總分類帳", "總分類帳 - " + accountName,
                 new String[]{"傳票日期", "傳票編號", "摘要", "分錄序號", "備註", "借方金額", "貸方金額", "累積餘額"},
-                rows);
+                rows, fiscalYearOf(endDate));
     }
 }

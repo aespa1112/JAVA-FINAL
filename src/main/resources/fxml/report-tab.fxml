@@ -109,5 +109,28 @@
                 </TableView>
             </VBox>
         </Tab>
+        <Tab text="財務報表附註">
+            <VBox spacing="8" style="-fx-padding: 8px;">
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="年度:"/>
+                    <TextField fx:id="noteYearField" prefWidth="80"/>
+                    <Label text="類型:"/>
+                    <ComboBox fx:id="noteTypeCombo" prefWidth="200"/>
+                    <Button text="載入" onAction="#onLoadNote" styleClass="button"/>
+                    <Button text="儲存為新版" onAction="#onSaveNote" styleClass="button-success"/>
+                    <Button text="匯出本年度附註 CSV" onAction="#onExportNotesCsv" styleClass="button-success"/>
+                    <Button text="匯出本年度附註 Excel" onAction="#onExportNotesXlsx" styleClass="button-success"/>
+                </HBox>
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="標題:"/>
+                    <TextField fx:id="noteTitleField" prefWidth="400"/>
+                    <Label fx:id="noteVersionLabel" text="尚未儲存"/>
+                </HBox>
+                <TextArea fx:id="noteContentArea" prefRowCount="10" VBox.vgrow="ALWAYS"
+                          promptText="附註內容（人工輸入；每次儲存產生新版本，舊版保留可查）"/>
+                <Label text="版本歷史（點選可檢視舊版內容）："/>
+                <ListView fx:id="noteHistoryList" prefHeight="120"/>
+            </VBox>
+        </Tab>
     </TabPane>
 </VBox>

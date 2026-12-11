@@ -2,6 +2,11 @@
 
 > 本文件描述本系統作業程序。系統為教學／內部記帳系統，**不得宣稱已通過正式法規合規認證**。
 > 對外申報、報稅仍須經財政部官方平台與專業人員覆核。
+>
+> 正式內部控制制度文件（與程式功能分開驗收）：[IC-01 使用者權限管理](internal-control-01-access.md)、
+> [IC-02 程式變更授權](internal-control-02-change.md)、[IC-03 資料輸入與輸出驗證](internal-control-03-validation.md)、
+> [IC-04 備份及復原程序](internal-control-04-backup.md)、[IC-05 定期稽核程序](internal-control-05-audit.md)、
+> [IC-06 人員交接程序](internal-control-06-handover.md)。
 
 ## 1. 資料輸入授權規範
 - 登入後始得操作；正式環境（預設 `LEDGER_ENV=PRODUCTION`）禁止匿名。

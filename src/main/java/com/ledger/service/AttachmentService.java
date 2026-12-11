@@ -517,6 +517,12 @@ public class AttachmentService {
     /**
      * 作廢原始憑證（port 自 r13）：僅改狀態為 VOID 並記錄原因／作廢者／時間，
      * 保留檔案與歷程（與 deleteAttachment 的實體刪除不同）。
+     *
+     * <p>P0-02 補缺口：所屬傳票已過帳時，作廢僅限 CHECKER、理由必填，並寫
+     * {@code ATTACH_VOID} 審計。作廢不是銷毀（檔案保留、狀態改 VOID），
+     * 故不經保存年限屆滿閘門；保存年限閘門只約束真正刪除檔案的
+     * 三參數核准銷毀 {@link #deleteAttachment(long, String, String)}。
+     * 草稿傳票附件維持原有規則（MAKER／CHECKER 可作廢、理由必填）。</p>
      */
     public void voidAttachment(long attachmentId, String reason, String operator) {
         String normOp = SessionContext.resolveOperator(operator);
@@ -533,21 +539,38 @@ public class AttachmentService {
 
         try (Connection conn = DbManager.get()) {
             ensureTable(conn);
+            long voucherId;
+            String voucherStatus;
+            String voucherDate;
             String oldStatus;
             String docNo;
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT status, doc_no FROM voucher_attachments WHERE id = ?")) {
+                    "SELECT a.voucher_id, v.status, v.voucher_date, a.status, a.doc_no "
+                    + "FROM voucher_attachments a JOIN vouchers v ON v.id = a.voucher_id WHERE a.id = ?")) {
                 ps.setLong(1, attachmentId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
                         throw new BusinessException("找不到附件 ID: " + attachmentId);
                     }
-                    oldStatus = rs.getString(1);
-                    docNo = rs.getString(2);
+                    voucherId = rs.getLong(1);
+                    voucherStatus = rs.getString(2);
+                    voucherDate = rs.getString(3);
+                    oldStatus = rs.getString(4);
+                    docNo = rs.getString(5);
                 }
             }
             if ("VOID".equalsIgnoreCase(oldStatus)) {
                 throw new BusinessException("此原始憑證已為作廢狀態，不可重複作廢");
+            }
+            if ("POSTED".equalsIgnoreCase(voucherStatus)) {
+                // 已過帳傳票附件：作廢僅限 CHECKER、理由必填（＋ ATTACH_VOID 審計）。
+                // 作廢不是銷毀：檔案保留、狀態改為 VOID、歷程可查，故不經保存年限
+                // 屆滿閘門；保存年限閘門只約束真正刪除檔案的核准銷毀路徑
+                // （三參數 deleteAttachment）。否則已過帳傳票的錯寫憑證
+                // （如發票字軌繕寫錯誤）在保存年限屆滿前將永遠無法作廢更正。
+                if (role != OperatorRole.CHECKER) {
+                    throw new BusinessException("已過帳傳票之原始憑證作廢僅限會計師（審核人，CHECKER）");
+                }
             }
             String voidedAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
             try (PreparedStatement ps = conn.prepareStatement(

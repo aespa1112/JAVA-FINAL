@@ -43,11 +43,75 @@ public class BackupController {
         });
     }
 
-    /** 備份目前帳套，回傳備份檔路徑。 */
+    /** 備份目前帳套，回傳加密備份檔路徑（{@code .db.enc}）。 */
     public Path backupCurrent(String operator) throws Exception {
         Path dbFile = Paths.get(DbManager.getCurrentDbPath());
         Path backupDir = Paths.get("backup");
         return backupService.backup(dbFile, backupDir, operator);
+    }
+
+    /** 讀取目前異地備份目錄（system_meta.backup_offsite_dir）；未設定回傳 null。 */
+    public String getOffsiteDir() {
+        return backupService.getOffsiteDir();
+    }
+
+    /**
+     * 設定異地備份目錄（CHECKER-only；對話框預填目前值，留空可清除設定）。
+     * 回傳 true 表示已設定／清除，false 表示使用者取消或權限不足。
+     */
+    public boolean promptOffsiteDir(String operator) throws Exception {
+        OperatorRole role = OperatorRole.resolve(operator);
+        if (role != OperatorRole.CHECKER) {
+            host.showWarn("權限不足", "異地備份目錄僅會計師（審核人）可設定。");
+            return false;
+        }
+        String current = backupService.getOffsiteDir();
+        TextInputDialog dialog = new TextInputDialog(current == null ? "" : current);
+        dialog.setTitle("設定異地備份目錄");
+        dialog.setHeaderText("第二備份目錄（本機另一路徑；留空可清除設定）");
+        dialog.setContentText("目錄（須為絕對路徑）:");
+        Optional<String> res = dialog.showAndWait();
+        if (res.isEmpty()) {
+            return false;
+        }
+        try {
+            backupService.setOffsiteDir(res.get(), operator);
+            String after = backupService.getOffsiteDir();
+            host.showInfo("已設定", "異地備份目錄：" + (after == null ? "（已清除）" : after));
+            return true;
+        } catch (Exception e) {
+            host.showError("設定失敗", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 復原演練流程（CHECKER-only）：選取備份檔後還原到暫存資料庫並執行
+     * integrity_check，結果寫入 restore_drill_records；絕不覆蓋目前帳套。
+     * 回傳演練結果，使用者取消或權限不足時回傳 null。
+     */
+    public BackupService.RestoreDrillResult runRestoreDrillFlow(String operator) throws Exception {
+        OperatorRole role = OperatorRole.resolve(operator);
+        if (role != OperatorRole.CHECKER) {
+            host.showWarn("權限不足", "復原演練僅會計師（審核人）可執行。");
+            return null;
+        }
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("選擇要演練的備份檔");
+        chooser.setInitialDirectory(new File("backup"));
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("加密備份 (*.db.enc)", "*.db.enc"));
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("SQLite Database (*.db)", "*.db"));
+        File selected = chooser.showOpenDialog(null);
+        if (selected == null) {
+            return null;
+        }
+        BackupService.RestoreDrillResult result = backupService.runRestoreDrill(selected.toPath(), operator);
+        if (result.passed()) {
+            host.showInfo("復原演練通過", "備份檔可正常還原（僅演練，未覆蓋目前帳套）。\n" + result.notes());
+        } else {
+            host.showWarn("復原演練未通過", "備份檔無法通過演練驗證，請檢查備份檔與金鑰。\n" + result.notes());
+        }
+        return result;
     }
 
     /**
@@ -63,6 +127,7 @@ public class BackupController {
         FileChooser chooser = new FileChooser();
         chooser.setTitle("選擇還原資料庫備份檔");
         chooser.setInitialDirectory(new File("backup"));
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("加密備份 (*.db.enc)", "*.db.enc"));
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("SQLite Database (*.db)", "*.db"));
         File selected = chooser.showOpenDialog(null);
         if (selected == null) {
