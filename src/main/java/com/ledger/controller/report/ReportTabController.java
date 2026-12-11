@@ -69,6 +69,10 @@ public class ReportTabController {
 @FXML private DatePicker reportStartDatePicker;
 @FXML private DatePicker reportEndDatePicker;
 
+/** 比較期（上期）區間：預設為本期區間往前推一年，使用者可自行調整。 */
+@FXML private DatePicker priorStartDatePicker;
+@FXML private DatePicker priorEndDatePicker;
+
 private TabHost host;
 
 private ReportService reportService;
@@ -88,6 +92,9 @@ initReportColumns();
 LocalDate today = LocalDate.now();
 reportStartDatePicker.setValue(today.withDayOfMonth(1));
 reportEndDatePicker.setValue(today);
+// 比較期預設為本期區間往前推一年（去年同期）
+priorStartDatePicker.setValue(reportStartDatePicker.getValue().minusYears(1));
+priorEndDatePicker.setValue(reportEndDatePicker.getValue().minusYears(1));
 }
 
 private void initReportColumns() {
@@ -189,6 +196,163 @@ host.showError("匯出失敗", e.getMessage());
 }
 }
 }
+
+    // ------------------------------------------------------------------
+    // 其餘五份報表的 Excel 匯出（Item 3）與五份比較期報表的 Excel 匯出
+    // （Item 2），皆沿用 onExportReportXlsx 的模式：FileChooser →
+    // ReportService.export*Xlsx → host.showInfo/showError。
+    //
+    // 比較期區間：由上方「比較期（上期）」DatePicker 明確指定，預設為本期
+    // 區間往前推一年（去年同期）。資產負債表為時點報表，僅用截止日
+    // （本期截止日＝查詢結束日，上期截止日＝比較期結束日）。
+    // 總分類帳為逐筆明細，不做比較期欄位，故無比較期版本。
+    // ------------------------------------------------------------------
+
+    /** 供新匯出按鈕共用的 xlsx 匯出流程（檔名、標題、成功訊息由呼叫端指定）。 */
+    private interface XlsxExporter {
+        void export(java.nio.file.Path target) throws Exception;
+    }
+
+    private void exportXlsx(String title, String initialFileName, String label, XlsxExporter exporter) {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle(title);
+        chooser.setInitialFileName(initialFileName);
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Excel 檔案 (*.xlsx)", "*.xlsx"));
+        File file = chooser.showSaveDialog(null);
+        if (file != null) {
+            try {
+                exporter.export(file.toPath());
+                host.showInfo("匯出成功", label + "已成功匯出至:\n" + file.getAbsolutePath());
+            } catch (Exception e) {
+                host.showError("匯出失敗", e.getMessage());
+            }
+        }
+    }
+
+    private String pickerDate(DatePicker picker) {
+        return picker.getValue() == null ? null : picker.getValue().toString();
+    }
+
+    private String currentStart() {
+        return pickerDate(reportStartDatePicker);
+    }
+
+    private String currentEnd() {
+        return pickerDate(reportEndDatePicker);
+    }
+
+    /** 比較期區間是否已選取；未選時提示並回傳 false。 */
+    private boolean requirePriorRange() {
+        if (priorStartDatePicker.getValue() == null || priorEndDatePicker.getValue() == null) {
+            host.showWarn("提示", "請先選取比較期（上期）區間");
+            return false;
+        }
+        return true;
+    }
+
+    @FXML
+    public void onExportBalanceSheetXlsx() {
+        String asOf = currentEnd();
+        exportXlsx("匯出資產負債表 Excel", "Balance_Sheet_" + LocalDate.now() + ".xlsx", "資產負債表",
+                target -> reportService.exportBalanceSheetXlsx(asOf, target));
+    }
+
+    @FXML
+    public void onExportIncomeStatementXlsx() {
+        String start = currentStart();
+        String end = currentEnd();
+        exportXlsx("匯出損益表 Excel", "Income_Statement_" + LocalDate.now() + ".xlsx", "損益表",
+                target -> reportService.exportIncomeStatementXlsx(start, end, target));
+    }
+
+    @FXML
+    public void onExportEquityChangesXlsx() {
+        String start = currentStart();
+        String end = currentEnd();
+        exportXlsx("匯出權益變動表 Excel", "Equity_Changes_" + LocalDate.now() + ".xlsx", "權益變動表",
+                target -> reportService.exportEquityChangesXlsx(start, end, target));
+    }
+
+    @FXML
+    public void onExportCashFlowXlsx() {
+        String start = currentStart();
+        String end = currentEnd();
+        exportXlsx("匯出現金流量表 Excel", "Cash_Flow_" + LocalDate.now() + ".xlsx", "現金流量表",
+                target -> reportService.exportCashFlowXlsx(start, end, target));
+    }
+
+    @FXML
+    public void onExportGeneralLedgerXlsx() {
+        Account glAcc = glAccountCombo.getValue();
+        if (glAcc == null) {
+            host.showWarn("提示", "請先在總分類帳分頁選取科目");
+            return;
+        }
+        String start = currentStart();
+        String end = currentEnd();
+        exportXlsx("匯出總分類帳 Excel",
+                "General_Ledger_" + glAcc.code() + "_" + LocalDate.now() + ".xlsx",
+                "總分類帳（" + glAcc.code() + " " + glAcc.name() + "）",
+                target -> reportService.exportGeneralLedgerXlsx(glAcc.id(), glAcc.name(), start, end, target));
+    }
+
+    @FXML
+    public void onExportTrialBalanceComparisonXlsx() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportXlsx("匯出試算表比較期 Excel", "Trial_Balance_Comparison_" + LocalDate.now() + ".xlsx",
+                "試算表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportTrialBalanceComparisonXlsx(start, end, priorStart, priorEnd, target));
+    }
+
+    @FXML
+    public void onExportBalanceSheetComparisonXlsx() {
+        if (!requirePriorRange()) return;
+        String asOf = currentEnd();
+        String priorAsOf = pickerDate(priorEndDatePicker);
+        exportXlsx("匯出資產負債表比較期 Excel", "Balance_Sheet_Comparison_" + LocalDate.now() + ".xlsx",
+                "資產負債表比較期（本期截止 " + asOf + "，上期截止 " + priorAsOf + "）",
+                target -> reportService.exportBalanceSheetComparisonXlsx(asOf, priorAsOf, target));
+    }
+
+    @FXML
+    public void onExportIncomeStatementComparisonXlsx() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportXlsx("匯出損益表比較期 Excel", "Income_Statement_Comparison_" + LocalDate.now() + ".xlsx",
+                "損益表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportIncomeStatementComparisonXlsx(start, end, priorStart, priorEnd, target));
+    }
+
+    @FXML
+    public void onExportEquityChangesComparisonXlsx() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportXlsx("匯出權益變動表比較期 Excel", "Equity_Changes_Comparison_" + LocalDate.now() + ".xlsx",
+                "權益變動表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportEquityChangesComparisonXlsx(start, end, priorStart, priorEnd, target));
+    }
+
+    @FXML
+    public void onExportCashFlowComparisonXlsx() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportXlsx("匯出現金流量表比較期 Excel", "Cash_Flow_Comparison_" + LocalDate.now() + ".xlsx",
+                "現金流量表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportCashFlowComparisonXlsx(start, end, priorStart, priorEnd, target));
+    }
 
 @FXML
 public void onReconcileReports() {

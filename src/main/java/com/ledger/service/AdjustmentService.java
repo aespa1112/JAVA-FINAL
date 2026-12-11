@@ -257,6 +257,11 @@ DEFAULT_ACCUMULATED_DEPRECIATION_CODE, DEFAULT_DEPRECIATION_EXPENSE_CODE);
 /**
 * 該資產已提列之累計折舊（分）：以已過帳調整分錄摘要含資產編號者、貸記累計折舊科目之合計。
 * 若累計折舊科目不存在，回傳 0（由後續 createTwoLineDraft 的科目檢查拋錯）。
+* 比對規則與沖銷排除見 {@link #accumulatedDepreciationPosted(Connection, String, String)}：
+* 資產編號須以完整分隔標籤出現（FA-001 不誤計 FA-0010），已被已過帳紅字沖銷
+* 沖銷的原分錄不計入。攤銷路徑無對應的已提列查詢方法（createAmortisationDraft
+* 不做上限控管），故無相同問題可修；其摘要沿用同一標籤格式，日後若新增
+* 攤銷已提列查詢，須沿用同一分隔標籤規則。
 */
 public long accumulatedDepreciationPosted(String assetCode, String accumulatedDepreciationCode) {
 if (assetCode == null || assetCode.isBlank()) {
@@ -278,20 +283,150 @@ public long accumulatedDepreciationPosted(Connection conn, String assetCode, Str
 if (assetCode == null || assetCode.isBlank()) {
 return 0L;
 }
+String escaped = escapeLike(assetCode.trim());
 try (PreparedStatement ps = conn.prepareStatement(
 "SELECT COALESCE(SUM(e.credit_minor - e.debit_minor), 0) "
 + "FROM voucher_entries e "
 + "JOIN vouchers v ON v.id = e.voucher_id "
 + "JOIN accounts a ON a.id = e.account_id "
 + "WHERE v.status = 'POSTED' AND a.code =? "
-+ "AND v.summary LIKE?")) {
++ "AND (v.summary LIKE ? ESCAPE '\\' OR v.summary LIKE ? ESCAPE '\\') "
++ "AND NOT EXISTS (SELECT 1 FROM vouchers r "
++ "WHERE r.reversed_id = v.id AND r.status = 'POSTED')")) {
 ps.setString(1, accumulatedDepreciationCode);
-ps.setString(2, "%" + assetCode.trim() + "%");
+// 折舊／追補／迴轉分錄摘要：「（資產編號：<code>）」；處分／報廢分錄摘要：
+// 「資產編號：<code>，」。兩種皆以分隔符結尾，故 FA-001 不會誤計 FA-0010。
+ps.setString(2, "%" + ASSET_CODE_LABEL_PREFIX + escaped + ASSET_CODE_LABEL_SUFFIX + "%");
+ps.setString(3, "%資產編號：" + escaped + "，%");
 try (ResultSet rs = ps.executeQuery()) {
 return rs.next()? rs.getLong(1): 0L;
 }
 } catch (SQLException e) {
 throw new BusinessException("查詢已提列累計折舊失敗: " + e.getMessage(), e);
+}
+}
+
+/** 將 LIKE 萬用字元（%／_）與跳脫字元本身跳脫（ESCAPE '\\'），供摘要比對使用。 */
+private static String escapeLike(String value) {
+return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+}
+
+/** 每月折舊摘要中資產編號的完整標籤（createDepreciationDraft 寫入的格式；本類別不改摘要格式）。 */
+public static final String ASSET_CODE_LABEL_PREFIX = "（資產編號：";
+/** 每月折舊摘要中資產編號標籤的結尾。 */
+public static final String ASSET_CODE_LABEL_SUFFIX = "）";
+
+/** 重複提列拒絕訊息（草稿建立與過帳共用同一措辭）。 */
+private static String duplicateMonthlyDepreciationMessage(String assetCode, String yearMonth) {
+return "資產 " + assetCode + " 在 " + yearMonth
++ " 已有已過帳折舊分錄，不得重複提列；如需更正請先以紅字沖銷原分錄";
+}
+
+/**
+* 該資產在指定年月是否已有已過帳的「每月折舊」分錄。
+*
+* <p>僅認每月折舊摘要（{@code 【調整】折舊費用（資產編號：<code>） 每月 …}）；
+* 耐用年限追補／迴轉分錄（摘要不含「 每月 」）與處分／報廢分錄不計入。
+* 已被已過帳紅字沖銷沖銷的原分錄不計（沖銷傳票摘要不含資產編號，以
+* {@code reversed_id} 連結排除；僅 DRAFT 的沖銷尚未生效，原分錄仍計入）；
+* VOID 分錄從未過帳，本來就不計入。</p>
+*
+* @param yearMonth 年月（YYYY-MM，例如 2026-02）
+*/
+public boolean hasPostedMonthlyDepreciation(String assetCode, String yearMonth) {
+if (assetCode == null || assetCode.isBlank() || yearMonth == null || yearMonth.isBlank()) {
+return false;
+}
+try (Connection conn = DbManager.get()) {
+return hasPostedMonthlyDepreciation(conn, assetCode.trim(), yearMonth.trim());
+} catch (SQLException e) {
+throw new BusinessException("查詢當月已過帳折舊失敗: " + e.getMessage(), e);
+}
+}
+
+/**
+* {@link #hasPostedMonthlyDepreciation(String, String)} 的共用 Connection 版本：
+* 於呼叫端交易內以同一條連線查詢（逐次租用制）。
+*/
+public static boolean hasPostedMonthlyDepreciation(Connection conn, String assetCode, String yearMonth) {
+if (assetCode == null || assetCode.isBlank() || yearMonth == null || yearMonth.isBlank()) {
+return false;
+}
+String escaped = escapeLike(assetCode.trim());
+try (PreparedStatement ps = conn.prepareStatement(
+"SELECT COUNT(*) FROM vouchers v "
++ "WHERE v.status = 'POSTED' AND substr(v.voucher_date, 1, 7) = ? "
++ "AND v.summary LIKE ? ESCAPE '\\' "
++ "AND NOT EXISTS (SELECT 1 FROM vouchers r "
++ "WHERE r.reversed_id = v.id AND r.status = 'POSTED')")) {
+ps.setString(1, yearMonth.trim());
+ps.setString(2, "%" + ASSET_CODE_LABEL_PREFIX + escaped + ASSET_CODE_LABEL_SUFFIX + " 每月 %");
+try (ResultSet rs = ps.executeQuery()) {
+return rs.next() && rs.getInt(1) > 0;
+}
+} catch (SQLException e) {
+throw new BusinessException("查詢當月已過帳折舊失敗: " + e.getMessage(), e);
+}
+}
+
+/**
+* 過帳時點的每月折舊重複提列檢查（供 {@code VoucherService.post} 委派呼叫；
+* 本方法為靜態、無狀態，{@code VoucherService} 不因此持有
+* {@code AdjustmentService} 實例，post() 本身保持通用）。
+*
+* <p>僅攔截「每月折舊」草稿（摘要以「【調整】折舊費用（資產編號：…） 每月 」
+* 開頭），且僅當該資產登記於 {@code fixed_assets} 登記簿時才攔截——
+* 登記簿是每月折舊循環的適用範圍；未登記的臨時調整分錄（例如測試 B02 的
+* FA-CAP，以通用調整路徑多次提列）不在此攔截，其上限仍由
+* {@code createDepreciationDraft} 的提足檢查控管。耐用年限追補／迴轉分錄
+* （{@code createDepreciationAmountDraft}）摘要不含「 每月 」，不受影響；
+* 處分／報廢分錄亦非每月折舊摘要，不受影響。</p>
+*
+* <p>草稿建立時點的檢查見 {@link #createDepreciationForAssetDraft}；過帳時點
+* 的本檢查補上「先建兩張草稿、再逐張過帳」的缺口（草稿建立時另一張尚未過帳，
+* 故草稿檢查看不到它）。</p>
+*/
+public static void assertNoDuplicateMonthlyDepreciation(Connection conn, Voucher voucher) {
+if (voucher == null || voucher.summary() == null || voucher.voucherDate() == null) {
+return;
+}
+String summary = voucher.summary();
+if (!summary.startsWith(ADJUSTMENT_SUMMARY_PREFIX + "折舊費用")) {
+return;
+}
+int labelStart = summary.indexOf(ASSET_CODE_LABEL_PREFIX);
+if (labelStart < 0) {
+return;
+}
+int codeStart = labelStart + ASSET_CODE_LABEL_PREFIX.length();
+int labelEnd = summary.indexOf(ASSET_CODE_LABEL_SUFFIX, codeStart);
+if (labelEnd < 0) {
+return;
+}
+if (!summary.substring(labelEnd).contains(" 每月 ")) {
+return;
+}
+String assetCode = summary.substring(codeStart, labelEnd).trim();
+if (assetCode.isEmpty() || voucher.voucherDate().length() < 7) {
+return;
+}
+try {
+ensureFixedAssetTable(conn);
+try (PreparedStatement ps = conn.prepareStatement(
+"SELECT COUNT(*) FROM fixed_assets WHERE asset_code = ?")) {
+ps.setString(1, assetCode);
+try (ResultSet rs = ps.executeQuery()) {
+if (!rs.next() || rs.getInt(1) == 0) {
+return;
+}
+}
+}
+} catch (SQLException e) {
+throw new BusinessException("查詢固定資產登記簿失敗: " + e.getMessage(), e);
+}
+String yearMonth = voucher.voucherDate().substring(0, 7);
+if (hasPostedMonthlyDepreciation(conn, assetCode, yearMonth)) {
+throw new BusinessException(duplicateMonthlyDepreciationMessage(assetCode, yearMonth));
 }
 }
 
@@ -593,7 +728,9 @@ throw new BusinessException("登記固定資產失敗: " + e.getMessage(), e);
 }
 }
 
-/** 依資產登記簿提列該資產當月折舊草稿（金額與上限控管同直線法）。 */
+/** 依資產登記簿提列該資產當月折舊草稿（金額與上限控管同直線法）。
+* 同一資產同一月份已有已過帳折舊時拒絕重複提列（見 hasPostedMonthlyDepreciation；
+* 作廢或已沖銷的原分錄不計入，故不阻擋重提）。 */
 public Voucher createDepreciationForAssetDraft(String voucherDate, String maker, String assetCode) {
 if (assetCode == null || assetCode.isBlank()) {
 throw new BusinessException("資產編號不可為空");
@@ -608,6 +745,15 @@ ps.setString(1, assetCode.trim());
 try (ResultSet rs = ps.executeQuery()) {
 if (!rs.next()) {
 throw new BusinessException("固定資產登記簿無此資產編號（或已停用）: " + assetCode.trim());
+}
+// 重複提列防線（草稿建立時點；過帳時點另由 VoucherService.post 委派
+// assertNoDuplicateMonthlyDepreciation 把關，補上「先建兩張草稿再逐張過帳」的缺口）。
+// 僅登記簿路徑受限：通用調整路徑 createDepreciationDraft（未登記資產，
+// 例如測試 B02 的 FA-CAP）不在此攔截，其上限仍由提足檢查控管。
+String month = requireDate(voucherDate).substring(0, 7);
+if (hasPostedMonthlyDepreciation(conn, assetCode.trim(), month)) {
+throw new BusinessException(
+duplicateMonthlyDepreciationMessage(assetCode.trim(), month));
 }
 return createDepreciationDraft(voucherDate, maker, assetCode.trim(),
 rs.getLong("cost_minor"), rs.getLong("salvage_value_minor"),
