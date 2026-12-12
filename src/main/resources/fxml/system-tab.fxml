@@ -3,9 +3,10 @@
 <?import javafx.scene.control.*?>
 <?import javafx.scene.layout.*?>
 
-<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+<ScrollPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.system.SystemTabController"
-      spacing="10" style="-fx-padding: 12px;">
+      fitToWidth="true">
+<VBox spacing="10" style="-fx-padding: 12px;">
     <Label text="系統設定 — 商業名稱" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="商業名稱:"/>
@@ -14,4 +15,106 @@
     </HBox>
     <Label fx:id="companyNameHint" text="僅會計師（CHECKER）可修改商業名稱；將顯示於傳票匯出表頭。"
            style="-fx-text-fill: #64748b;" wrapText="true"/>
+    <Separator/>
+    <Label text="法規版本登記簿" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label wrapText="true"
+           text="只新增、不覆寫、不刪除：登記新版本時舊版保留為歷史。登記僅限會計師（CHECKER），由服務層強制，理由必填。2026-07-03 商業會計處理準則修正內容待官方公告本文後登記，本頁不預填任何推測內容。"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="現行版本（每法規一列）:"/>
+        <Button text="重新整理" onAction="#onRefreshRegulations" styleClass="button"/>
+    </HBox>
+    <ListView fx:id="regulationCurrentList" prefHeight="100"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="法規名稱:"/>
+        <ComboBox fx:id="regulationNameCombo" editable="true" prefWidth="220"/>
+        <Button text="查詢歷史版本" onAction="#onLoadRegulationHistory" styleClass="button"/>
+    </HBox>
+    <ListView fx:id="regulationHistoryList" prefHeight="100"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="新版本:"/>
+        <TextField fx:id="regulationVersionField" promptText="如 v2" prefWidth="90"/>
+        <Label text="生效日:"/>
+        <DatePicker fx:id="regulationEffectiveDatePicker" prefWidth="140"/>
+        <Label text="適用年度（可空）:"/>
+        <TextField fx:id="regulationApplicableYearField" prefWidth="80"/>
+        <Label text="對應政策版本（可空）:"/>
+        <TextField fx:id="regulationPolicyVersionField" prefWidth="110"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="登記理由（必填，須以官方公告本文為準）:"/>
+        <TextField fx:id="regulationNoteField" prefWidth="520"
+                   promptText="說明新版依據與異動內容；不得憑空編造"/>
+        <Button fx:id="registerRegulationButton" text="登記新版本"
+                onAction="#onRegisterRegulation" styleClass="button-success"/>
+    </HBox>
+    <Label fx:id="regulationHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
+    <Separator/>
+    <Label text="固定資產折舊方法與用量（用量型：生產數量法／工作時間法）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label wrapText="true"
+           text="方法變更僅限會計師（CHECKER），由服務層強制；變更為用量型方法須填預估總量並持久化至資產主檔。每月用量登錄後不可改寫；依用量提列建立折舊草稿（制單人為目前操作者，過帳須由另一位 CHECKER 執行）。預估總量變更會建立追補／迴轉草稿。"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="資產編號:"/>
+        <TextField fx:id="depreciationAssetCodeField" promptText="如 FA-001" prefWidth="160"/>
+        <Button fx:id="depreciationQueryButton" text="查詢現行方法與用量歷史"
+                onAction="#onQueryDepreciationAsset" styleClass="button"/>
+        <Label fx:id="depreciationCurrentLabel" text="" wrapText="true"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="新折舊方法:"/>
+        <ComboBox fx:id="depreciationMethodCombo" prefWidth="260"/>
+        <Label text="生效日:"/>
+        <DatePicker fx:id="depreciationEffectiveDatePicker" prefWidth="140"/>
+        <Label text="預估總量（用量型必填）:"/>
+        <TextField fx:id="depreciationEstimatedTotalField" promptText="如 10000" prefWidth="110"/>
+        <Button fx:id="changeDepreciationMethodButton" text="變更折舊方法"
+                onAction="#onChangeDepreciationMethod" styleClass="button-warning"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="新預估總量:"/>
+        <TextField fx:id="depreciationNewTotalField" promptText="如 20000" prefWidth="110"/>
+        <Label text="變更日:"/>
+        <DatePicker fx:id="depreciationTotalAsOfDatePicker" prefWidth="140"/>
+        <Button fx:id="changeEstimatedTotalButton" text="變更預估總量（建立 true-up 草稿）"
+                onAction="#onChangeEstimatedTotal" styleClass="button"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="折舊月份（YYYY-MM）:"/>
+        <TextField fx:id="depreciationUsagePeriodField" promptText="如 2026-02" prefWidth="110"/>
+        <Label text="本期用量:"/>
+        <TextField fx:id="depreciationUsageField" promptText="產量／工時，如 100" prefWidth="130"/>
+        <Button fx:id="recordUsageButton" text="登錄每月用量"
+                onAction="#onRecordUsage" styleClass="button-success"/>
+        <Label text="提列日期:"/>
+        <DatePicker fx:id="depreciationVoucherDatePicker" prefWidth="140"/>
+        <Button fx:id="depreciateUsageAssetButton" text="依用量提列折舊草稿"
+                onAction="#onDepreciateUsageAsset" styleClass="button"/>
+    </HBox>
+    <ListView fx:id="depreciationUsageList" prefHeight="90"/>
+    <Label fx:id="depreciationHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
+    <Separator/>
+    <Label text="固定資產清單（唯讀）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label wrapText="true"
+           text="固定資產登記簿唯讀檢視：編號、名稱、資產科目、成本、殘值、耐用年限、起始日、狀態與現行折舊方法（用量型另列主檔預估總量）。本區塊不新增、不修改資產；取得／處分／報廢與方法變更仍由既有服務流程辦理。"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="狀態篩選:"/>
+        <ComboBox fx:id="assetStatusFilterCombo" prefWidth="200"/>
+        <Button fx:id="refreshAssetListButton" text="重新整理資產清單"
+                onAction="#onRefreshAssetList" styleClass="button"/>
+        <Label fx:id="assetListHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
+    </HBox>
+    <TableView fx:id="assetTable" prefHeight="220">
+        <columns>
+            <TableColumn fx:id="colAssetCode" text="資產編號" prefWidth="110"/>
+            <TableColumn fx:id="colAssetName" text="名稱" prefWidth="180"/>
+            <TableColumn fx:id="colAssetAccount" text="資產科目" prefWidth="100"/>
+            <TableColumn fx:id="colAssetCost" text="成本（元）" prefWidth="130"/>
+            <TableColumn fx:id="colAssetSalvage" text="殘值（元）" prefWidth="110"/>
+            <TableColumn fx:id="colAssetLife" text="耐用年限" prefWidth="130"/>
+            <TableColumn fx:id="colAssetStartDate" text="起始日" prefWidth="110"/>
+            <TableColumn fx:id="colAssetStatus" text="狀態" prefWidth="100"/>
+            <TableColumn fx:id="colAssetMethod" text="現行折舊方法" prefWidth="150"/>
+            <TableColumn fx:id="colAssetEstimatedTotal" text="預估總量（用量型）" prefWidth="150"/>
+        </columns>
+    </TableView>
 </VBox>
+</ScrollPane>

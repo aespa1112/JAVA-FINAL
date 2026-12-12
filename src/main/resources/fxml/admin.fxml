@@ -4,14 +4,15 @@
 <?import javafx.scene.control.*?>
 <?import javafx.scene.layout.*?>
 
-<VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+<ScrollPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.AdminController"
-      spacing="12" prefWidth="720" prefHeight="520"
-      stylesheets="@../css/style.css" style="-fx-background-color: #0f172a; -fx-padding: 24;">
+      fitToWidth="true" prefWidth="760" prefHeight="780"
+      stylesheets="@../css/style.css" style="-fx-background-color: #0f172a;">
+<VBox spacing="12" style="-fx-background-color: #0f172a; -fx-padding: 24;">
 
     <Label text="系統管理員 — 人員帳號管理" style="-fx-font-size: 20px; -fx-font-weight: bold; -fx-text-fill: #ffffff;"/>
     <Label fx:id="adminLabel" text="" style="-fx-text-fill: #94a3b8; -fx-font-size: 12px;"/>
-    <Label text="管理員僅可查詢、新增、啟用／停用與重設密碼，不可進入會計記帳系統。"
+    <Label text="管理員僅可查詢、新增、啟用／停用與重設密碼，並管理租戶授權，不可進入會計記帳系統。"
            style="-fx-text-fill: #fbbf24; -fx-font-size: 12px;"/>
 
     <HBox spacing="10" alignment="CENTER_LEFT">
@@ -20,7 +21,7 @@
         <Button text="登出" onAction="#onLogout" styleClass="button-danger"/>
     </HBox>
 
-    <TableView fx:id="userTable" VBox.vgrow="ALWAYS" prefHeight="220">
+    <TableView fx:id="userTable" prefHeight="200">
         <columns>
             <TableColumn fx:id="colUser" text="帳號" prefWidth="120"/>
             <TableColumn fx:id="colDisplay" text="顯示名稱" prefWidth="220"/>
@@ -54,6 +55,34 @@
 
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Button text="新增人員" onAction="#onCreateUser" styleClass="button"/>
-        <Label fx:id="msgLabel" text="" style="-fx-text-fill: #86efac; -fx-font-size: 12px;"/>
     </HBox>
+
+    <Separator/>
+
+    <Label text="租戶授權管理（tenant_acl＋user_tenants 兩層授權）" style="-fx-text-fill: #e2e8f0; -fx-font-weight: bold;"/>
+    <Label text="開啟已註冊租戶庫須同時通過租戶授權與個人授權，ADMIN 本人亦須個人授權。註冊租戶將自動核發操作者個人授權；其他使用者須逐一核發（不做批次種子授權）。"
+           wrapText="true" style="-fx-text-fill: #fbbf24; -fx-font-size: 12px;"/>
+    <GridPane hgap="10" vgap="8">
+        <Label text="使用者帳號" style="-fx-text-fill: #cbd5e1;" GridPane.columnIndex="0" GridPane.rowIndex="0"/>
+        <TextField fx:id="tenantUsername" promptText="如 amy" prefWidth="140" GridPane.columnIndex="1" GridPane.rowIndex="0"/>
+
+        <Label text="租戶編號" style="-fx-text-fill: #cbd5e1;" GridPane.columnIndex="2" GridPane.rowIndex="0"/>
+        <TextField fx:id="tenantIdField" promptText="如 tenant_alpha" prefWidth="160" GridPane.columnIndex="3" GridPane.rowIndex="0"/>
+
+        <Label text="註冊備註" style="-fx-text-fill: #cbd5e1;" GridPane.columnIndex="0" GridPane.rowIndex="1"/>
+        <TextField fx:id="tenantNote" promptText="可空白" prefWidth="140" GridPane.columnIndex="1" GridPane.rowIndex="1"/>
+    </GridPane>
+
+    <HBox spacing="8">
+        <Button text="註冊租戶" onAction="#onRegisterTenant" styleClass="button"/>
+        <Button text="核發個人授權" onAction="#onGrantTenantUser" styleClass="button-success"/>
+        <Button text="撤銷個人授權" onAction="#onRevokeTenantUser" styleClass="button-warning"/>
+        <Button text="查詢使用者授權" onAction="#onListUserTenants" styleClass="button-secondary"/>
+        <Button text="列出全部" onAction="#onListAllTenantGrants" styleClass="button-secondary"/>
+    </HBox>
+
+    <ListView fx:id="tenantGrantList" prefHeight="150"/>
+
+    <Label fx:id="msgLabel" text="" wrapText="true" style="-fx-text-fill: #86efac; -fx-font-size: 12px;"/>
 </VBox>
+</ScrollPane>

@@ -141,6 +141,43 @@ public final class TenantSecurityService {
         throw new SecurityException("Tenant not authorized: " + canonical);
     }
 
+    /**
+     * 租戶是否已註冊於 {@code tenant_acl}（不論 enabled 與否）。
+     * 供路徑開啟閘門（DbManager.switchDatabase 等）判斷某資料庫檔案是否為
+     * 已註冊租戶庫：已註冊但已停用（enabled=0）的租戶庫同樣必須受閘門管制，
+     * 之後由 {@link #requireAuthorized} 以停用為由拒絕，不得因停用而降格為
+     * 非租戶本地庫放行。
+     * 授權庫不健康或查詢失敗時拋 SecurityException（fail-closed：無法確認
+     * 是否為租戶庫時不得放行）；tenantId 格式不合法時回傳 false（不可能為
+     * 已註冊租戶，因註冊時一律經 normalizeTenantId 正規化）。
+     */
+    public static boolean isRegisteredTenant(String tenantId) {
+        String canonical;
+        try {
+            canonical = TenantPathResolver.normalizeTenantId(tenantId);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (memoryAllowList.contains(canonical)) {
+            return true;
+        }
+        if (!isHealthy()) {
+            throw new SecurityException(
+                    "Tenant authorization system is not healthy; cannot verify tenant registration, access denied");
+        }
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT 1 FROM tenant_acl WHERE tenant_id = ?")) {
+            ps.setString(1, canonical);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            LOG.log(Level.SEVERE, "Tenant registration query failed (fail-closed)", e);
+            throw new SecurityException("Tenant registration query failed; access denied");
+        }
+    }
+
     public static boolean isAuthorized(String tenantId) {
         try {
             requireAuthorized(tenantId);
@@ -309,6 +346,12 @@ public final class TenantSecurityService {
         return canonical.toLowerCase();
     }
 
+    /**
+     * 低階租戶 ACL 寫入（註冊／重新啟用租戶），<b>不做角色檢查</b>：
+     * 無 UI／正式流程呼叫端，僅供測試 setup 與 {@link #registerTenant}
+     * 內部使用。正式環境註冊租戶一律經 {@link #registerTenant}
+     * （ADMIN 專屬並自動核發操作者個人授權），不得直接呼叫本方法。
+     */
     public static synchronized void grant(String tenantId, String note) {
         if (!isHealthy()) {
             throw new SecurityException("Cannot grant: auth system unhealthy");
@@ -327,6 +370,10 @@ public final class TenantSecurityService {
         }
     }
 
+    /**
+     * 低階租戶 ACL 停用，<b>不做角色檢查</b>（同 {@link #grant} 說明）：
+     * 無 UI／正式流程呼叫端，僅供測試 setup 使用。
+     */
     public static synchronized void revoke(String tenantId) {
         if (!isHealthy()) {
             throw new SecurityException("Cannot revoke: auth system unhealthy");
@@ -341,6 +388,92 @@ public final class TenantSecurityService {
             throw new SecurityException("Failed to revoke tenant: " + e.getMessage(), e);
         }
         memoryAllowList.remove(canonical);
+    }
+
+
+    // =========================================================================
+    // 租戶註冊與授權管理（B2，2026-12-12）：ADMIN 專屬，供 Admin UI 使用
+    // =========================================================================
+
+    /** 已註冊租戶一列（tenant_acl）。 */
+    public record TenantRegistration(String tenantId, boolean enabled, String note) {
+    }
+
+    /** 有效個人授權一列（user_tenants，enabled=1）。 */
+    public record UserGrant(String username, String tenantId, String grantedBy, String grantedAt) {
+    }
+
+    /** 解析操作者並強制 ADMIN 角色（職責分離：ADMIN 僅限人員／租戶管理）。 */
+    private static String requireAdminOperator(String operator) {
+        String norm = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(norm, OperatorRole.ADMIN);
+        return norm;
+    }
+
+    /**
+     * 註冊租戶（寫入／重新啟用 tenant_acl）並自動核發操作者本人的
+     * user_tenants 個人授權。僅 ADMIN 可執行；不做 blanket seed grants，
+     * 其他使用者仍須由 ADMIN 逐一核發（{@link #grantUser}）。
+     * 租戶已註冊但已停用時，註冊將其重新啟用。回傳正規化 tenant_id。
+     */
+    public static synchronized String registerTenant(String tenantId, String note, String operator) {
+        String normOp = requireAdminOperator(operator);
+        String canonical = TenantPathResolver.normalizeTenantId(tenantId);
+        grant(canonical, note);
+        grantUser(normOp, canonical, normOp);
+        return canonical;
+    }
+
+    /** 列出全部已註冊租戶（含停用者）。僅 ADMIN 可查詢。 */
+    public static List<TenantRegistration> listTenantRegistrations(String operator) {
+        requireAdminOperator(operator);
+        if (!isHealthy()) {
+            throw new SecurityException("Cannot list tenants: auth system unhealthy");
+        }
+        List<TenantRegistration> result = new ArrayList<>();
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT tenant_id, enabled, note FROM tenant_acl ORDER BY tenant_id");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                result.add(new TenantRegistration(rs.getString(1), rs.getInt(2) == 1, rs.getString(3)));
+            }
+        } catch (SQLException e) {
+            throw new SecurityException("Failed to list tenants: " + e.getMessage(), e);
+        }
+        return result;
+    }
+
+    /** 列出全部有效個人授權（enabled=1）。僅 ADMIN 可查詢。 */
+    public static List<UserGrant> listAllUserGrants(String operator) {
+        requireAdminOperator(operator);
+        if (!isHealthy()) {
+            throw new SecurityException("Cannot list user grants: auth system unhealthy");
+        }
+        List<UserGrant> result = new ArrayList<>();
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT username, tenant_id, granted_by, granted_at FROM user_tenants "
+                             + "WHERE enabled = 1 ORDER BY username, tenant_id");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                result.add(new UserGrant(rs.getString(1), rs.getString(2),
+                        rs.getString(3), rs.getString(4)));
+            }
+        } catch (SQLException e) {
+            throw new SecurityException("Failed to list user grants: " + e.getMessage(), e);
+        }
+        return result;
+    }
+
+    /**
+     * 列出指定使用者持有有效個人授權的租戶。僅 ADMIN 可查詢
+     * （UI 入口；無角色檢查的 {@link #listUserTenants(String)} 僅供
+     * 程式內部／測試使用）。
+     */
+    public static List<String> listUserTenants(String username, String operator) {
+        requireAdminOperator(operator);
+        return listUserTenants(username);
     }
 
     public static void allowInMemoryForTest(String tenantId) {

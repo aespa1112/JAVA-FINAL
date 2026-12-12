@@ -138,10 +138,10 @@ public class FixedAssetTest {
     // =========================================================================
 
     @Test
-    @DisplayName("F00: v8 遷移後 schema_version 為 8，fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
+    @DisplayName("F00: 遷移後 schema_version 為 10（v10），fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
     void testF00_SchemaV5() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(9, DbManager.getSchemaVersion(conn));
+            assertEquals(10, DbManager.getSchemaVersion(conn));
             boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
             boolean hasSalvage = false;
             try (Statement st = conn.createStatement();
@@ -836,5 +836,58 @@ public class FixedAssetTest {
         voucherService.post(retried.id(), "Bob", "測試治具歷史日期例外核准");
         assertEquals(10_000L, adjustmentService.accumulatedDepreciationPosted("FA-114", ACC_DEP_ACCOUNT),
                 "沖銷後重提的二月折舊應正確計入");
+    }
+
+    @Test
+    @DisplayName("F29: C4 資產清單唯讀檢視——listAssets 提供全部欄位（含用量型預估總量）且 system-tab 接線一致")
+    void testF29_AssetListViewDataAndWiring() throws Exception {
+        acquireStandardAsset("FA-120");
+        acquireStandardAsset("FA-121");
+        fixedAssetService.changeDepreciationMethod("FA-121", "UNITS_OF_PRODUCTION",
+                "2026-02-01", "Bob", 10_000L);
+
+        List<FixedAsset> all = fixedAssetService.listAssets(null);
+        assertEquals(2, all.size());
+        FixedAsset straight = all.get(0);
+        assertEquals("FA-120", straight.assetCode());
+        assertEquals("測試資產 FA-120", straight.name());
+        assertEquals(ASSET_ACCOUNT, straight.assetAccountCode());
+        assertEquals(120_000L, straight.costMinor());
+        assertEquals(0L, straight.salvageValueMinor());
+        assertEquals(12, straight.usefulLifeMonths());
+        assertEquals("2026-01-01", straight.startDate());
+        assertEquals("ACTIVE", straight.status());
+        assertEquals("直線法", straight.depreciationMethodName());
+        assertNull(straight.estimatedTotalForCurrentMethod(), "非用量型不列預估總量");
+
+        FixedAsset usage = all.get(1);
+        assertEquals("FA-121", usage.assetCode());
+        assertEquals("生產數量法", usage.depreciationMethodName());
+        assertEquals(10_000L, usage.estimatedTotalForCurrentMethod(),
+                "用量型清單應列主檔預估總量");
+        assertEquals(2, fixedAssetService.listAssets("ACTIVE").size());
+        assertEquals(0, fixedAssetService.listAssets("DISPOSED").size());
+
+        // FXML 靜態接線：資產清單區塊 fx:id／onAction 與 SystemTabController 對應
+        String fxml;
+        try (java.io.InputStream is = getClass().getResourceAsStream("/fxml/system-tab.fxml")) {
+            assertNotNull(is, "system-tab.fxml 應在 classpath");
+            fxml = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        Class<?> controller = Class.forName("com.ledger.controller.system.SystemTabController");
+        for (String fxId : List.of("assetStatusFilterCombo", "refreshAssetListButton",
+                "assetListHint", "assetTable", "colAssetCode", "colAssetName",
+                "colAssetAccount", "colAssetCost", "colAssetSalvage", "colAssetLife",
+                "colAssetStartDate", "colAssetStatus", "colAssetMethod",
+                "colAssetEstimatedTotal")) {
+            assertTrue(fxml.contains("fx:id=\"" + fxId + "\""),
+                    "system-tab.fxml 應含 fx:id " + fxId);
+            var field = controller.getDeclaredField(fxId);
+            assertNotNull(field.getAnnotation(javafx.fxml.FXML.class),
+                    fxId + " 應為 @FXML 欄位");
+        }
+        assertTrue(fxml.contains("onAction=\"#onRefreshAssetList\""),
+                "system-tab.fxml 應含 onAction #onRefreshAssetList");
+        assertNotNull(controller.getDeclaredMethod("onRefreshAssetList"));
     }
 }

@@ -20,6 +20,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,7 +35,13 @@ import java.util.regex.Pattern;
  *   <li>租戶路徑：{@link TenantPathResolver}（UUID v3 衍生、遍歷／符號連結防護）取代
  *       舊的 naive {@code "data/" + sanitized + ".db"}；既有 {@code data/<name>.db}
  *       租戶庫仍可經 legacy bridge 開啟（見 {@link #getForTenant}）。</li>
- *   <li>租戶授權：{@link TenantSecurityService} fail-closed 閘門（{@code data/system/tenant_auth.db}）。</li>
+ *   <li>租戶授權：{@link TenantSecurityService} fail-closed 閘門（{@code data/system/tenant_auth.db}）。
+ *       以檔案路徑開啟帳套（{@link #switchDatabase}／{@link #getForDb}）時，若目標為
+ *       已註冊租戶的資料庫（依 DB 內部 {@code system_meta.client_id} 優先、路徑檔名次之
+ *       判定，見 {@link #registeredTenantsRequiringAuthorization}），同樣須通過
+ *       tenant_acl＋user_tenants 兩層授權，ADMIN 亦須個人授權；非租戶本地庫
+ *       （含預設教學庫 {@code data/client_A.db}）維持原行為。備份還原／備份路徑
+ *       另由 BackupService 以操作者身分做相同檢查。</li>
  *   <li>連線生命週期：<b>逐次租用（lease）制</b>（port 自 r13）——每次
  *       {@code DbManager.get()}／{@code getForTenant()} 皆回傳一條專屬租用連線，
  *       {@code close()} 即真正釋放（關閉底層連線並自租用登記移除）。
@@ -43,7 +50,7 @@ import java.util.regex.Pattern;
  *       必須共用外層傳入的同一條 {@code Connection}（conn overload／conn 傳遞，
  *       見下方約定）。診斷 API {@link #getActiveLeaseCount()} 回傳目前開啟中的
  *       租用連線數。</li>
- *   <li>遷移：schema v9；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v10；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -61,7 +68,7 @@ import java.util.regex.Pattern;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 9;
+    public static final int CURRENT_SCHEMA_VERSION = 10;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -71,7 +78,20 @@ public final class DbManager {
             "PRAGMA cache_size = -8000;"      // 約 8MB 分頁快取
     };
 
-    private static String currentDbPath = "data/client_A.db";
+    /** 預設教學帳套路徑；其內部 client_id（client_a）為 legacy default 種子。 */
+    public static final String DEFAULT_DB_PATH = "data/client_A.db";
+    /** 預設教學帳套的內部身分（tenant_acl 種子 'client_a'，legacy default）。 */
+    public static final String DEFAULT_CLIENT_ID = "client_a";
+
+    private static String currentDbPath = DEFAULT_DB_PATH;
+
+    /**
+     * 目前帳套（currentDbPath）經 switchDatabase 判定須受租戶授權管制的
+     * 已註冊租戶集合（預設教學庫豁免的 client_a 不列入）。{@link #get()}
+     * 每次開啟預設庫連線前以目前使用者重新驗證此集合，使授權撤銷／使用者
+     * 變更立即生效；非租戶帳套為空集合，不增加每次 get() 的探測成本。
+     */
+    private static volatile Set<String> currentDbRegisteredTenants = Set.of();
     private static final ThreadLocal<String> currentTenant = new ThreadLocal<>();
 
     /**
@@ -103,6 +123,12 @@ public final class DbManager {
         String sessionTenant = SessionContext.getTenantId();
         if (sessionTenant != null && !sessionTenant.isBlank()) {
             return getForTenant(sessionTenant);
+        }
+        // 目前帳套若為已註冊租戶庫（switchDatabase 時判定），每次取連線皆以
+        // 目前使用者重新驗證兩層授權：授權撤銷或登入使用者變更後立即拒絕，
+        // 不得沿用切換當下的授權結果。
+        for (String tenantId : currentDbRegisteredTenants) {
+            requireTenantAuthorizationForCurrentUser(tenantId, currentDbPath);
         }
         return openLease(currentDbPath, null);
     }
@@ -207,10 +233,16 @@ public final class DbManager {
         String canonical = TenantPathResolver.normalizeTenantId(tenantId);
         String dbPath = resolveTenantDbPath(canonical);
         Path legacy = Paths.get(resolveLegacyTenantDbPath(canonical));
-        if (Files.exists(legacy) && !Files.exists(Paths.get(dbPath))) {
-            return openLease(legacy.toString().replace('\\', '/'), canonical);
+        String actualPath = (Files.exists(legacy) && !Files.exists(Paths.get(dbPath)))
+                ? legacy.toString().replace('\\', '/')
+                : dbPath;
+        // 檔案內容身分核對：若實際檔案內部 client_id 另屬其他已註冊租戶
+        // （例如把租戶 B 的庫複製到租戶 A 的 legacy 路徑），開啟者亦須持有
+        // 該租戶的兩層授權，不得借 A 的授權讀取 B 的資料。
+        for (String fileTenant : registeredTenantsRequiringAuthorization(Paths.get(actualPath), actualPath)) {
+            requireTenantAuthorizationForCurrentUser(fileTenant, actualPath);
         }
-        return openLease(dbPath, canonical);
+        return openLease(actualPath, canonical);
     }
 
     public static synchronized Connection getForDb(String dbPath) throws SQLException {
@@ -219,6 +251,12 @@ public final class DbManager {
         if (norm.startsWith(TenantPathResolver.TENANT_ROOT + "/")) {
             throw new SecurityException(
                     "Tenant databases must be opened via getForTenant(tenantId), not by path");
+        }
+        assertNotSystemDatabasePath(norm);
+        // 與 switchDatabase 相同閘門：已註冊租戶的 legacy 庫以路徑開啟時
+        // 亦須通過兩層授權，不得經 getForDb 繞過。
+        for (String tenantId : registeredTenantsRequiringAuthorization(Paths.get(dbPath), dbPath)) {
+            requireTenantAuthorizationForCurrentUser(tenantId, dbPath);
         }
         return openLease(dbPath, null);
     }
@@ -297,6 +335,21 @@ public final class DbManager {
         closeCurrent();
     }
 
+    /**
+     * 切換目前帳套至指定路徑的資料庫檔案。
+     *
+     * <p><b>租戶授權閘門（B1，2026-12-12）</b>：目標若為「已註冊租戶的資料庫」
+     * （判定方式見 {@link #registeredTenantsRequiringAuthorization}：DB 內部
+     * {@code system_meta.client_id} 優先、路徑檔名次之，任一對應已註冊租戶即
+     * 受管制），目前使用者須同時通過 tenant_acl 與 user_tenants 個人授權
+     * （與 {@link #getForTenant} 相同，ADMIN 亦須個人授權，fail-closed）。
+     * 授權判斷在關閉現有連線／變更 currentDbPath 之前完成，拒絕時現行帳套
+     * 與其連線完全不受影響；探測開庫（遷移）亦在授權通過後才執行，未授權者
+     * 不會觸發目標庫的任何寫入。非租戶本地庫（預設教學庫、未註冊的
+     * {@code data/*.db}、新建帳套）維持原行為；惟新建帳套檔名若對應已註冊
+     * 租戶（例如 {@code data/tenant_alpha.db} 尚不存在），仍須授權——不得
+     * 以建立新檔方式冒用已註冊租戶身分。</p>
+     */
     public static synchronized void switchDatabase(String dbPath) throws SQLException {
         // 先驗證路徑（在關閉現有連線之前）：租戶庫須走 getForTenant；遍歷／絕對路徑拒絕。
         TenantPathResolver.assertSafePath(dbPath);
@@ -307,8 +360,17 @@ public final class DbManager {
         if (SessionContext.isProduction() && ":memory:".equalsIgnoreCase(norm)) {
             throw new SecurityException("正式環境禁止使用 :memory: 測試資料庫");
         }
+        assertNotSystemDatabasePath(norm);
+        // 租戶授權閘門（探測開庫／關閉現有連線之前；拒絕時不切換、不關閉）。
+        Set<String> tenantsToAuthorize = ":memory:".equalsIgnoreCase(norm)
+                ? Set.of()
+                : registeredTenantsRequiringAuthorization(Paths.get(dbPath), dbPath);
+        for (String tenantId : tenantsToAuthorize) {
+            requireTenantAuthorizationForCurrentUser(tenantId, dbPath);
+        }
         closeCurrent();
         String previous = currentDbPath;
+        Set<String> previousTenants = currentDbRegisteredTenants;
         currentDbPath = dbPath;
         try {
             // 探測開庫（驗證路徑、執行遷移；租用制下不保留共用連線，
@@ -320,10 +382,142 @@ public final class DbManager {
                 }
             } catch (SQLException ignored) {
             }
+            currentDbRegisteredTenants = Set.copyOf(tenantsToAuthorize);
         } catch (SQLException | RuntimeException e) {
             currentDbPath = previous;
+            currentDbRegisteredTenants = previousTenants;
             throw e;
         }
+    }
+
+    /** 系統資料庫（租戶授權庫、帳號庫）不得作為帳套開啟，避免遷移寫入破壞授權資料。 */
+    private static void assertNotSystemDatabasePath(String normPath) {
+        if (normPath.startsWith("data/system/")) {
+            throw new SecurityException("系統資料庫不得作為帳套開啟: " + normPath);
+        }
+    }
+
+    /** 以目前使用者驗證單一租戶的兩層授權，拒絕時給明確訊息（fail-closed）。 */
+    private static void requireTenantAuthorizationForCurrentUser(String tenantId, String dbPath) {
+        try {
+            TenantSecurityService.requireAuthorizedForCurrentUser(tenantId);
+        } catch (SecurityException e) {
+            throw new SecurityException("帳套 [" + dbPath + "] 為已註冊租戶 [" + tenantId
+                    + "] 的資料庫，須同時通過租戶授權（tenant_acl）與個人授權（user_tenants）"
+                    + "方可開啟（ADMIN 亦須個人授權）：" + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 判定某資料庫檔案「須受租戶授權管制」的已註冊租戶集合。
+     *
+     * <p>候選身分來自兩處，任一對應已註冊租戶（tenant_acl 存在，不論啟用
+     * 與否）即列入：</p>
+     * <ol>
+     *   <li><b>DB 內部身分（優先）</b>：以唯讀連線讀取
+     *       {@code system_meta.client_id}（不執行遷移、不寫入）。client_id
+     *       於建庫時由路徑推導寫入後即固定，複製／改檔名不改變內部值，
+     *       故改名複製的租戶庫仍被辨識。</li>
+     *   <li><b>路徑檔名</b>：{@link #extractClientIdFromPath} 推導（去除備份
+     *       時間戳後綴）。涵蓋檔案尚不存在（新建冒用已註冊租戶名）、空檔、
+     *       無 system_meta 的舊庫等內部身分缺失情境。</li>
+     * </ol>
+     *
+     * <p><b>預設教學庫豁免（窄幅）</b>：{@code data/client_A.db} 為預設／
+     * 教學帳套，其 client_a 為 legacy default 種子而非正式租戶註冊；當
+     * namePath 正是預設路徑時，client_a 不列入管制（維持既有登入選帳套
+     * 行為），但若該檔內部身分另含其他已註冊租戶（例如把租戶庫複製覆蓋
+     * 預設路徑），該租戶仍受管制。反之，client_A 庫複製到其他路徑開啟時
+     * client_a 即受管制，須持有個人授權。</p>
+     *
+     * <p>授權庫不健康／查詢失敗時由
+     * {@link TenantSecurityService#isRegisteredTenant} 拋 SecurityException
+     * （fail-closed：無法確認是否為租戶庫時不放行）；惟候選身分僅有預設
+     * 教學庫 client_a 且路徑為預設路徑時，不需查詢授權庫即可豁免。</p>
+     *
+     * @param contentFile 實際內容檔案（讀內部 client_id；可不存在）
+     * @param namePath    用於檔名推導與預設路徑判定的路徑字串
+     *                    （備份還原時內容檔為暫存檔，檔名身分以目標／備份檔名為準）
+     */
+    public static Set<String> registeredTenantsRequiringAuthorization(Path contentFile, String namePath) {
+        Set<String> candidates = new LinkedHashSet<>();
+        addTenantCandidate(candidates, readInternalClientIdReadOnly(contentFile));
+        if (namePath != null && !":memory:".equalsIgnoreCase(namePath.trim())) {
+            addTenantCandidate(candidates, extractClientIdFromPath(namePath));
+        }
+        String normName = namePath == null ? "" : namePath.trim().replace('\\', '/');
+        while (normName.startsWith("./")) {
+            normName = normName.substring(2);
+        }
+        boolean isDefaultPath = DEFAULT_DB_PATH.equals(normName);
+        Set<String> result = new LinkedHashSet<>();
+        for (String candidate : candidates) {
+            if (isDefaultPath && DEFAULT_CLIENT_ID.equals(candidate)) {
+                continue;
+            }
+            if (TenantSecurityService.isRegisteredTenant(candidate)) {
+                result.add(candidate);
+            }
+        }
+        return result;
+    }
+
+    /** 候選身分正規化：格式不合法者不可能為已註冊租戶，直接忽略。 */
+    private static void addTenantCandidate(Set<String> candidates, String rawId) {
+        if (rawId == null || rawId.isBlank()) {
+            return;
+        }
+        try {
+            candidates.add(TenantPathResolver.normalizeTenantId(rawId.trim()));
+        } catch (IllegalArgumentException ignored) {
+            // 非租戶 id 格式（例如中文帳套名）：不可能對應已註冊租戶。
+        }
+    }
+
+    /**
+     * 以唯讀連線讀取 DB 內部 {@code system_meta.client_id}。
+     * 檔案不存在／空檔／非 DB／無 system_meta／無 client_id 列時回傳 null
+     * （交由路徑檔名判定）；絕不建立檔案、不執行遷移、不寫入目標庫。
+     * 符號連結檔案不跟隨（回傳 null，路徑檢查另行拒絕符號連結）。
+     */
+    static String readInternalClientIdReadOnly(Path dbFile) {
+        if (dbFile == null) {
+            return null;
+        }
+        try {
+            if (!Files.isRegularFile(dbFile, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(dbFile) == 0) {
+                return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        // SQLite URI 唯讀模式；toUri() 負責空白／特殊字元的百分號編碼。
+        String url = "jdbc:sqlite:" + dbFile.toAbsolutePath().normalize().toUri() + "?mode=ro";
+        try (Connection conn = DriverManager.getConnection(url);
+             Statement st = conn.createStatement()) {
+            st.execute("PRAGMA busy_timeout = 2000;");
+            st.execute("PRAGMA query_only = ON;");
+            try (ResultSet rs = st.executeQuery(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {
+                if (!rs.next() || rs.getInt(1) == 0) {
+                    return null;
+                }
+            }
+            try (ResultSet rs = st.executeQuery(
+                    "SELECT meta_value FROM system_meta WHERE meta_key = 'client_id'")) {
+                if (rs.next()) {
+                    String val = rs.getString(1);
+                    if (val != null && !val.isBlank()) {
+                        return val.trim();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // 非 DB／損毀／WAL 無法唯讀開啟等：視為內部身分缺失，交由路徑判定；
+            // 真正開庫時仍會由 createRawConnection 驗證並拒絕損毀檔案。
+        }
+        return null;
     }
 
     public static synchronized String getCurrentDbPath() {
@@ -483,14 +677,15 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v9，含全部
-            // v9 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v10，含全部
+            // v9／v10 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9 物件，此二遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10 物件，此三遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
+            migrateToV10(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -538,6 +733,9 @@ public final class DbManager {
                 }
                 if (version < 9) {
                     migrateToV9(conn);
+                }
+                if (version < 10) {
+                    migrateToV10(conn);
                 }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
@@ -1206,9 +1404,55 @@ public final class DbManager {
     }
 
     /**
+     * 遷移至 v10（用量型折舊，MIGRATION-v10-usage-depreciation.sql 的 Java
+     * 對等執行器，冪等）。
+     *
+     * <p>內容：fixed_assets.estimated_total_units／estimated_total_hours
+     * （用量型方法預估總量持久化，既有資產為 NULL、不臆測總量）、
+     * depreciation_usage_history 每月用量歷史表（含索引與不可竄改觸發器，
+     * 僅允許 voucher_id 由 NULL 補連結）。只含加法，不移除既有觸發器。</p>
+     *
+     * <p>執行方式與 {@link #migrateToV9} 相同：讀取 classpath 資源
+     * {@code /sql/MIGRATION-v10-usage-depreciation.sql} 逐句執行，ALTER
+     * 句先以 PRAGMA table_info 檢查、欄位已存在時跳過。由
+     * {@link #migrateSchema} 在 v10 升級交易內呼叫；亦可單獨呼叫
+     * （自行管理交易）。</p>
+     */
+    public static void migrateToV10(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            List<String> statements = loadMigrationStatements("/sql/MIGRATION-v10-usage-depreciation.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (isRedundantAddColumn(conn, sql)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v10 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
      * 讀取一支遷移 SQL 資源檔並切分為逐句清單（與 {@link #loadSchemaStatements}
-     * 相同切分規則：跳過 {@code --} 註解行與空行，以行尾 {@code ;} 為句界；
-     * 本檔不含觸發器，故不需觸發器特殊處理）。
+     * 相同切分規則：跳過 {@code --} 註解行與空行；觸發器以 BEGIN ... END;
+     * 為句界，其餘以行尾 {@code ;} 為句界——v10 遷移檔含觸發器）。
      */
     private static List<String> loadMigrationStatements(String resourcePath) throws SQLException {
         List<String> list = new ArrayList<>();
@@ -1229,15 +1473,25 @@ public final class DbManager {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             StringBuilder sb = new StringBuilder();
             String line;
+            boolean inTrigger = false;
             while ((line = reader.readLine()) != null) {
                 String trimmed = line.trim();
                 if (trimmed.startsWith("--") || trimmed.isEmpty()) {
                     continue;
                 }
+                if (trimmed.toUpperCase().contains("CREATE TRIGGER")) {
+                    inTrigger = true;
+                }
                 sb.append(line).append("\n");
-                if (trimmed.endsWith(";")) {
+                if (!inTrigger) {
+                    if (trimmed.endsWith(";")) {
+                        list.add(sb.toString().trim());
+                        sb.setLength(0);
+                    }
+                } else if (trimmed.equalsIgnoreCase("END;")) {
                     list.add(sb.toString().trim());
                     sb.setLength(0);
+                    inTrigger = false;
                 }
             }
             if (!sb.toString().trim().isEmpty()) {

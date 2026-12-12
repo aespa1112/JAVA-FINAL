@@ -22,9 +22,8 @@ import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.Font;
 import org.apache.poi.ss.usermodel.Row;
-import org.apache.poi.ss.usermodel.Sheet;
-import org.apache.poi.ss.usermodel.Workbook;
-import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.xssf.streaming.SXSSFSheet;
+import org.apache.poi.xssf.streaming.SXSSFWorkbook;
 
 /**
  * 傳票列印／匯出（商業會計處理準則第 6 條：記帳憑證應載明商業名稱、
@@ -100,7 +99,11 @@ public class VoucherExportService {
             Files.createDirectories(parent);
         }
         Path tmp = Files.createTempFile(parent, targetFile.getFileName().toString(), ".tmp");
-        try (Workbook wb = new XSSFWorkbook()) {
+        // C5：與 ReportService 一致改 SXSSF 串流寫入（單張傳票列數雖少，
+        // 統一寫法避免兩套匯出路徑；逐列循序寫入與 SXSSF 相容）。
+        // dispose() 釋放暫存檔，close() 釋放工作簿資源。
+        SXSSFWorkbook wb = new SXSSFWorkbook(100);
+        try {
             Font headerFont = wb.createFont();
             headerFont.setBold(true);
             CellStyle headerStyle = wb.createCellStyle();
@@ -108,7 +111,8 @@ public class VoucherExportService {
             CellStyle moneyStyle = wb.createCellStyle();
             moneyStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0.00"));
 
-            Sheet sheet = wb.createSheet("傳票");
+            SXSSFSheet sheet = wb.createSheet("傳票");
+            sheet.trackAllColumnsForAutoSizing();
             int rowIdx = 0;
             Row titleRow = sheet.createRow(rowIdx++);
             setTextCell(titleRow, 0, "商業名稱：" + voucherService.getCompanyName());
@@ -146,6 +150,9 @@ public class VoucherExportService {
         } catch (IOException | RuntimeException e) {
             Files.deleteIfExists(tmp);
             throw e;
+        } finally {
+            wb.dispose();
+            wb.close();
         }
         try {
             Files.move(tmp, targetFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

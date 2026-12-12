@@ -1,6 +1,7 @@
 package com.ledger.controller;
 
 import com.ledger.config.SessionContext;
+import com.ledger.config.TenantSecurityService;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.OperatorRole;
 import com.ledger.service.AuthService;
@@ -13,6 +14,7 @@ import javafx.scene.Scene;
 import javafx.scene.control.*;
 import javafx.stage.Stage;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class AdminController {
@@ -23,6 +25,11 @@ public class AdminController {
     @FXML private TableColumn<AuthService.UserAccount, String> colDisplay;
     @FXML private TableColumn<AuthService.UserAccount, String> colRole;
     @FXML private TableColumn<AuthService.UserAccount, String> colStatus;
+
+    @FXML private TextField tenantUsername;
+    @FXML private TextField tenantIdField;
+    @FXML private TextField tenantNote;
+    @FXML private ListView<String> tenantGrantList;
 
     @FXML private TextField newUsername;
     @FXML private PasswordField newPassword;
@@ -60,6 +67,7 @@ public class AdminController {
         });
 
         onRefresh();
+        onListAllTenantGrants();
     }
 
     @FXML
@@ -151,6 +159,95 @@ public class AdminController {
                 showError(e.getMessage());
             }
         });
+    }
+
+
+    // ---------- 租戶授權管理（B2）：service 層強制 ADMIN，UI 僅傳目前操作者 ----------
+
+    @FXML
+    public void onRegisterTenant() {
+        try {
+            String tenantId = TenantSecurityService.registerTenant(
+                    tenantIdField.getText(), tenantNote.getText(), SessionContext.getUser());
+            showTenantSuccess("已註冊租戶 " + tenantId + "，並自動核發操作者個人授權");
+            onListAllTenantGrants();
+        } catch (Exception e) {
+            showError("註冊租戶失敗：" + e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onGrantTenantUser() {
+        try {
+            TenantSecurityService.grantUser(
+                    tenantUsername.getText(), tenantIdField.getText(), SessionContext.getUser());
+            showTenantSuccess("已核發 " + tenantUsername.getText().trim()
+                    + " 對租戶 " + tenantIdField.getText().trim() + " 的個人授權");
+            onListAllTenantGrants();
+        } catch (Exception e) {
+            showError("核發授權失敗：" + e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onRevokeTenantUser() {
+        try {
+            TenantSecurityService.revokeUser(
+                    tenantUsername.getText(), tenantIdField.getText(), SessionContext.getUser());
+            showTenantSuccess("已撤銷 " + tenantUsername.getText().trim()
+                    + " 對租戶 " + tenantIdField.getText().trim() + " 的個人授權");
+            onListAllTenantGrants();
+        } catch (Exception e) {
+            showError("撤銷授權失敗：" + e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onListUserTenants() {
+        try {
+            String username = tenantUsername.getText();
+            List<String> tenants = TenantSecurityService.listUserTenants(
+                    username, SessionContext.getUser());
+            List<String> lines = new ArrayList<>();
+            lines.add("使用者 " + username.trim() + " 的有效個人授權（共 " + tenants.size() + " 個租戶）：");
+            for (String t : tenants) {
+                lines.add("  " + username.trim().toLowerCase() + " → " + t);
+            }
+            tenantGrantList.setItems(FXCollections.observableArrayList(lines));
+        } catch (Exception e) {
+            showError("查詢授權失敗：" + e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onListAllTenantGrants() {
+        try {
+            List<String> lines = new ArrayList<>();
+            lines.add("已註冊租戶（tenant_acl）：");
+            for (TenantSecurityService.TenantRegistration r
+                    : TenantSecurityService.listTenantRegistrations(SessionContext.getUser())) {
+                lines.add("  " + r.tenantId() + (r.enabled() ? "（啟用）" : "（停用）")
+                        + (r.note() == null || r.note().isBlank() ? "" : " — " + r.note()));
+            }
+            lines.add("有效個人授權（user_tenants）：");
+            List<TenantSecurityService.UserGrant> grants =
+                    TenantSecurityService.listAllUserGrants(SessionContext.getUser());
+            if (grants.isEmpty()) {
+                lines.add("  （尚無個人授權；開啟租戶庫前須由 ADMIN 逐一核發）");
+            }
+            for (TenantSecurityService.UserGrant g : grants) {
+                lines.add("  " + g.username() + " → " + g.tenantId()
+                        + "（核發者 " + g.grantedBy() + "，" + g.grantedAt() + "）");
+            }
+            tenantGrantList.setItems(FXCollections.observableArrayList(lines));
+        } catch (Exception e) {
+            showError("列出租戶授權失敗：" + e.getMessage());
+        }
+    }
+
+    private void showTenantSuccess(String msg) {
+        msgLabel.setText(msg);
+        msgLabel.setStyle("-fx-text-fill: #86efac;");
     }
 
     @FXML

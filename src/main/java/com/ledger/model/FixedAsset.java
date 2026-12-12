@@ -19,13 +19,13 @@ import com.ledger.exception.BusinessException;
  * {@code FixedAssetService.changeDepreciationMethod} 寫入，僅 CHECKER 可執行；
  * 生效日後的新提列用新方法，之前已提列的不重算）。</p>
  *
- * <p>預計總產量／總工時（{@code estimatedTotalUnits}／{@code estimatedTotalHours}）：
- * 僅為「模型攜帶欄位」，v9 資料庫並無對應欄位、不持久化——自資料庫讀回時恆為
- * {@code null}。生產數量法／工作時間法每次提列時，預計總量與本期產量／工時
- * 皆須由呼叫端以 service 層參數傳入（見
- * {@code AdjustmentService.createDepreciationForAssetDraft} 之 usage overload），
- * 並寫入折舊草稿摘要備註；未提供 usage 時明確報錯，不以直線法代替。
- * 若日後要將總量存入主檔，須另補遷移（v10）新增欄位，本版本不得自行改 schema。</p>
+ * <p>v10：預計總產量／總工時（{@code estimatedTotalUnits}／
+ * {@code estimatedTotalHours}，資料庫欄位 {@code estimated_total_units}／
+ * {@code estimated_total_hours}）持久化於主檔——登記資產／變更方法時可設定，
+ * 提列時未另傳預計總量即用主檔現行估計；每月實際用量另存
+ * {@code depreciation_usage_history}。v9 以前資產升級後兩欄為 {@code null}
+ * （不臆測總量），首次提列時由呼叫端提供並寫入主檔。未提供本期用量且
+ * 無當月用量歷史時明確報錯，不以直線法代替。</p>
  */
 public record FixedAsset(
         Long id,
@@ -109,7 +109,7 @@ public record FixedAsset(
 
     /**
      * 相容舊版 15 參數建構（v9 之前）：折舊方法預設直線法，
-     * 預計總產量／總工時為 null（未持久化，見類別說明）。
+     * 預計總產量／總工時為 null（未設定，見類別說明）。
      */
     public FixedAsset(Long id, String assetCode, String name, String assetAccountCode,
                       long costMinor, long salvageValueMinor, int usefulLifeMonths,
@@ -149,5 +149,18 @@ public record FixedAsset(
     /** 是否為按量法（生產數量法／工作時間法）。 */
     public boolean isUsageBasedMethod() {
         return depreciationMethodEnum().isUsageBased();
+    }
+
+    /**
+     * 現行方法對應的預估總量（v10 主檔持久化值）：生產數量法回傳
+     * {@code estimatedTotalUnits}、工作時間法回傳 {@code estimatedTotalHours}，
+     * 非按量法或尚未設定時回傳 {@code null}。
+     */
+    public Long estimatedTotalForCurrentMethod() {
+        return switch (depreciationMethodEnum()) {
+            case UNITS_OF_PRODUCTION -> estimatedTotalUnits;
+            case WORKING_HOURS -> estimatedTotalHours;
+            default -> null;
+        };
     }
 }

@@ -132,5 +132,55 @@
                 <ListView fx:id="noteHistoryList" prefHeight="120"/>
             </VBox>
         </Tab>
+        <Tab text="稅務匯出">
+            <VBox spacing="8" style="-fx-padding: 8px;">
+                <Label wrapText="true"
+                       text="定位：本頁產生供外部官方申報系統使用的資料檔，非申報本身；格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY），不宣稱可直接申報。401 與營所稅帳面數字由已過帳傳票自動組裝；統一編號帳上無設定、扣繳所得人資料與營所稅調整項無帳上來源，須人工輸入。"/>
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="統一編號:"/>
+                    <TextField fx:id="taxGuiField" promptText="8 碼數字（人工輸入）" prefWidth="160"/>
+                    <Label text="營業人／公司名稱:"/>
+                    <TextField fx:id="taxCompanyField" promptText="預填系統設定商業名稱" prefWidth="260"/>
+                </HBox>
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="401 申報民國年:"/>
+                    <TextField fx:id="vatRocYearField" prefWidth="80"/>
+                    <Label text="期別（雙月）:"/>
+                    <ComboBox fx:id="vatPeriodCombo" prefWidth="170"/>
+                    <Button text="組裝並匯出 401 CSV" onAction="#onExportVat401Csv" styleClass="button-success"/>
+                    <Label text="銷售額＝41/42 營業收入、銷項＝2126、進項＝1142、上期留抵＝期初累計（1142+1143−2126）"/>
+                </HBox>
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="營所稅課稅年度:"/>
+                    <TextField fx:id="citYearField" prefWidth="80"/>
+                    <Label text="加：不可扣抵費用（元）:"/>
+                    <TextField fx:id="citNonDeductibleField" text="0" prefWidth="110"/>
+                    <Label text="減：免稅所得（元）:"/>
+                    <TextField fx:id="citExemptField" text="0" prefWidth="110"/>
+                    <Label text="減：虧損扣抵（元）:"/>
+                    <TextField fx:id="citLossField" text="0" prefWidth="110"/>
+                    <Button text="組裝並匯出營所稅結算 CSV" onAction="#onExportCitCsv" styleClass="button-success"/>
+                </HBox>
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="扣繳（單筆人工輸入）所得人姓名:"/>
+                    <TextField fx:id="whPayeeNameField" prefWidth="130"/>
+                    <Label text="身分證字號／統編:"/>
+                    <TextField fx:id="whPayeeIdField" prefWidth="140"/>
+                    <Label text="所得類別:"/>
+                    <TextField fx:id="whCategoryField" promptText="如 RENT" prefWidth="110"/>
+                    <Label text="給付日期:"/>
+                    <DatePicker fx:id="whPaymentDatePicker" prefWidth="130"/>
+                </HBox>
+                <HBox spacing="10" alignment="CENTER_LEFT">
+                    <Label text="給付總額（元）:"/>
+                    <TextField fx:id="whGrossField" prefWidth="130"/>
+                    <Label text="扣繳稅額（元）:"/>
+                    <TextField fx:id="whWithheldField" prefWidth="130"/>
+                    <Button text="匯出扣繳 CSV" onAction="#onExportWithholdingCsv" styleClass="button-success"/>
+                    <Button text="匯出扣繳固定格式文字檔" onAction="#onExportWithholdingFixedWidth" styleClass="button-success"/>
+                </HBox>
+                <Label fx:id="taxExportResultLabel" text="尚未匯出" wrapText="true"/>
+            </VBox>
+        </Tab>
     </TabPane>
 </VBox>
