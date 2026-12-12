@@ -602,4 +602,51 @@ public class ReportExportTest {
         // 正常備註不得被加上 tab
         assertTrue(content.contains("\"正常備註\""), "正常備註應原樣輸出，不加前綴");
     }
+
+    @Test
+    @DisplayName("X12: C5 SXSSF 串流匯出——超過視窗列數（160 列 > 100）回讀完整，公式注入防護與金額數值不退化")
+    void testX12_SxssfStreamingLargeExport() throws Exception {
+        int count = 160;
+        for (int i = 1; i <= count; i++) {
+            String summary = i == 1 ? "=cmd批量匯出" : "批量匯出第" + i + "筆";
+            String amount = i + ".00";
+            postVoucher("2026-11-05", summary, List.of(
+                    entry("1101", "備註" + i, amount, "0"),
+                    entry("4101", "0", amount)));
+        }
+        long accountId = accountDao.findByCode("1101").orElseThrow().id();
+        Path file = tempDir.resolve("general_ledger_large.xlsx");
+        reportService.exportGeneralLedgerXlsx(accountId, "現金", START, END, file);
+
+        try (Workbook wb = openXlsx(file)) {
+            assertNoFormulaCells(wb);
+            Sheet sheet = wb.getSheet("總分類帳");
+            assertNotNull(sheet);
+            int expectedRows = reportService.getGeneralLedger(accountId, START, END).size();
+            assertTrue(expectedRows > 100, "資料列應超過 SXSSF 視窗 100 列，實際 " + expectedRows);
+            assertEquals(expectedRows + 2, sheet.getPhysicalNumberOfRows(),
+                    "標題列＋欄位列＋全部資料列應完整回讀（已 flush 列不得遺失）");
+            boolean sawSanitized = false;
+            boolean sawLast = false;
+            for (int r = 2; r <= sheet.getLastRowNum(); r++) {
+                Row row = sheet.getRow(r);
+                assertNotNull(row, "第 " + r + " 列不得遺失");
+                String summary = row.getCell(2).getStringCellValue();
+                if ("'=cmd批量匯出".equals(summary)) {
+                    sawSanitized = true;
+                    assertEquals(CellType.STRING, row.getCell(2).getCellType());
+                    assertMoneyCell(row.getCell(5), 100L);
+                }
+                if (("批量匯出第" + count + "筆").equals(summary)) {
+                    sawLast = true;
+                    assertEquals("備註" + count, row.getCell(4).getStringCellValue());
+                    assertMoneyCell(row.getCell(5), count * 100L);
+                    // 累積餘額＝1+2+...+160 元
+                    assertMoneyCell(row.getCell(7), (long) count * (count + 1) / 2 * 100L);
+                }
+            }
+            assertTrue(sawSanitized, "已 flush 區段的公式注入摘要仍須加單引號前綴");
+            assertTrue(sawLast, "最後一筆資料列應完整回讀");
+        }
+    }
 }

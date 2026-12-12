@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
                                         CHECK (salvage_value_minor >= 0 AND salvage_value_minor < cost_minor),
     -- v9：折舊方法（預設直線法；方法變更歷程見 depreciation_method_history）
     depreciation_method                 TEXT    NOT NULL DEFAULT 'STRAIGHT_LINE',
+    -- v10：用量型方法預估總量持久化（生產數量法用 estimated_total_units、
+    -- 工作時間法用 estimated_total_hours；非用量型或尚未設定時為 NULL）
+    estimated_total_units               INTEGER CHECK (estimated_total_units IS NULL OR estimated_total_units > 0),
+    estimated_total_hours               INTEGER CHECK (estimated_total_hours IS NULL OR estimated_total_hours > 0),
     accumulated_depreciation_account_code TEXT  NOT NULL,
     depreciation_expense_account_code   TEXT    NOT NULL,
     start_date                          TEXT    NOT NULL,
@@ -419,6 +423,47 @@ CREATE TABLE IF NOT EXISTS regulation_versions (
     transition_note TEXT,
     UNIQUE(regulation_name, version)
 );
+
+-- ========== 7c. v10 用量型折舊（與 MIGRATION-v10-usage-depreciation.sql 相同定義） ==========
+-- 每月用量歷史：生產數量法／工作時間法逐月實際用量。usage_amount 與
+-- estimated_total 以 TEXT 存 BigDecimal 十進位字串（不用 REAL，避免浮點誤差）；
+-- period_year_month 為折舊月份（YYYY-MM，與每月折舊草稿日期年月一致）；
+-- 同一資產同一月份僅一筆（UNIQUE）。estimated_total 為登錄／提列當下之
+-- 預估總量快照（主檔 estimated_total_units／hours 為現行估計）。
+CREATE TABLE IF NOT EXISTS depreciation_usage_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_code TEXT NOT NULL,
+    period_year_month TEXT NOT NULL,
+    usage_amount TEXT NOT NULL,
+    estimated_total TEXT,
+    voucher_id INTEGER REFERENCES vouchers(id),
+    operator TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(asset_code, period_year_month)
+);
+CREATE INDEX IF NOT EXISTS idx_dep_usage_asset_period
+    ON depreciation_usage_history(asset_code, period_year_month);
+
+-- 用量歷史不可竄改：僅允許 voucher_id 由 NULL 補連結至折舊草稿，其餘欄位
+-- 與刪除一律禁止（更正用量須以沖銷／新期間處理，不得改寫歷史）。
+CREATE TRIGGER IF NOT EXISTS trg_dep_usage_immutable_update
+BEFORE UPDATE ON depreciation_usage_history
+WHEN NOT (OLD.voucher_id IS NULL AND NEW.voucher_id IS NOT NULL
+  AND NEW.asset_code = OLD.asset_code
+  AND NEW.period_year_month = OLD.period_year_month
+  AND NEW.usage_amount = OLD.usage_amount
+  AND NEW.estimated_total IS OLD.estimated_total
+  AND NEW.operator = OLD.operator
+  AND NEW.created_at = OLD.created_at)
+BEGIN
+    SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止修改');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_dep_usage_immutable_delete
+BEFORE DELETE ON depreciation_usage_history
+BEGIN
+    SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止刪除');
+END;
 
 -- v9 種子資料：版本化稅率（INSERT ... WHERE NOT EXISTS，冪等）
 INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)

@@ -16,7 +16,10 @@
   `SessionContext.invalidateUserSessions`，撤銷世代＋1）；被撤銷者後續操作一律拒絕，
   不得退回測試身分；重新啟用後方可再次登入。
 - 租戶開啟採兩層授權（`tenant_acl`＋`user_tenants` 個人授權，缺一即拒絕）；
-  個人授權僅 ADMIN 可核發／撤銷（`grantUser`／`revokeUser`）。
+  個人授權僅 ADMIN 可核發／撤銷（`grantUser`／`revokeUser`）。ADMIN 於
+  管理畫面「租戶授權管理」可註冊租戶（`registerTenant`，自動核發操作者
+  個人授權）、逐一核發／撤銷使用者個人授權並查詢授權清單（2026-12-12
+  B2）；系統不做批次種子授權，新使用者開啟租戶庫前須由 ADMIN 核發。
 - 審計日誌記錄帳號新增／停用／重設密碼等人員管理操作。
 
 **程式未提供、企業制度面須另行落實：**
@@ -25,9 +28,15 @@
 - 定期權限覆核（程式不自動提醒、不自動產生覆核清單）。
 - 離職／調職資訊由人事單位主動通報的時效責任（程式無法得知人事異動）。
 - 密碼政策的實際執行（定期更換、不得共用）與示範帳號密碼的正式環境更換。
-- 已知限制：UI 以檔案路徑開啟帳套（`ClientSelectController.switchDatabase`）
-  之路徑不經租戶授權檢查，企業須以作業管制約束該路徑僅由授權人員在授權範圍內使用，
-  正式的授權檢查點為租戶編號登錄（`getForTenant`／`setCurrentTenant`）。
+- 以檔案路徑開啟帳套（UI 選帳套 `ClientSelectController`／主畫面切換，
+  經 `DbManager.switchDatabase`／`getForDb`）時，若目標為已註冊租戶的
+  資料庫（依 DB 內部 `system_meta.client_id` 優先、路徑檔名次之判定，
+  改檔名複製仍可辨識），同樣須通過 `tenant_acl`＋`user_tenants` 兩層
+  授權，ADMIN 亦須個人授權（2026-12-12 B1）。備份／還原已註冊租戶庫
+  亦須操作者（CHECKER）持有該租戶兩層授權。預設教學庫
+  `data/client_A.db`（client_a 為 legacy default 種子）與未註冊的本地
+  帳套維持原行為，不受租戶授權管制——正式租戶資料不得存放於預設教學庫
+  或未註冊帳套，企業仍須以作業管制約束帳套建立與檔案存取。
 
 ## 2. 目的
 

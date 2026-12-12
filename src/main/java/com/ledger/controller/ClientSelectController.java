@@ -79,7 +79,7 @@ public class ClientSelectController {
             Parent root = loader.load();
             Stage stage = (Stage) clientList.getScene().getWindow();
             stage.setTitle("系統管理員 — 人員帳號管理");
-            stage.setScene(new Scene(root, 720, 520));
+            stage.setScene(new Scene(root, 760, 780));
             stage.setResizable(true);
             stage.centerOnScreen();
         } catch (Exception e) {

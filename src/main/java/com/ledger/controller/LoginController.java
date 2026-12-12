@@ -47,7 +47,7 @@ public class LoginController {
                 FXMLLoader loader = new FXMLLoader(getClass().getResource("/fxml/admin.fxml"));
                 Parent root = loader.load();
                 stage.setTitle("系統管理員 — 人員帳號管理");
-                stage.setScene(new Scene(root, 720, 520));
+                stage.setScene(new Scene(root, 760, 780));
                 stage.setResizable(true);
             } else {
                 FXMLLoader loader = new FXMLLoader(getClass().getResource("/fxml/clientSelect.fxml"));

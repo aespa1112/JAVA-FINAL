@@ -1,12 +1,31 @@
 package com.ledger.controller.system;
 
 import com.ledger.config.SessionContext;
+import com.ledger.model.FixedAsset;
 import com.ledger.model.OperatorRole;
+import com.ledger.model.Voucher;
+import com.ledger.dao.RegulationVersionDao.RegulationVersion;
+import com.ledger.service.AdjustmentService;
+import com.ledger.service.FixedAssetService;
+import com.ledger.service.RegulationVersionService;
 import com.ledger.service.VoucherService;
+import com.ledger.util.MoneyUtil;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
+import javafx.scene.control.DatePicker;
 import javafx.scene.control.Label;
+import javafx.scene.control.ListView;
+import javafx.scene.control.TableColumn;
+import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.YearMonth;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 系統設定分頁：商業名稱（company_name）設定。
@@ -16,6 +35,24 @@ import javafx.scene.control.TextField;
  * 僅 CHECKER 可修改；其餘角色欄位唯讀（MAKER／AUDITOR 可見、ADMIN 不可見亦不可改）。</p>
  *
  * <p>系統設定分頁已接進 MainController／main.fxml（「系統設定」分頁）。</p>
+ *
+ * <p>C3：同分頁另含法規版本登記簿（現行版本列表、歷史查詢、新版本登記）。
+ * 登記僅限 CHECKER，由 {@link RegulationVersionService} 服務層強制；UI 只傳
+ * 目前登入操作者、不做自己的角色判斷，權限不足時顯示服務層訊息。
+ * 2026-07-03 修正內容待官方公告本文後登記，UI 不預填推測內容。</p>
+ *
+ * <p>C2：同分頁另含固定資產折舊方法與用量區塊（方法屬會計政策，故置於
+ * 系統設定）。方法選擇／變更（含用量型預估總量輸入）、預估總量變更
+ * true-up、每月用量登錄與依用量提列草稿。CHECKER 強制在
+ * {@link FixedAssetService} 服務層；UI 只傳目前登入操作者、不做自己的
+ * 角色判斷，權限不足時顯示服務層訊息。</p>
+ *
+ * <p>C4：同分頁折舊區塊後另含固定資產清單唯讀檢視（置於折舊區塊旁，
+ * 因尚無資產專頁且方法／用量操作以編號查詢，清單供對照編號與現況）。
+ * 資料沿用 {@link FixedAssetService#listAssets(String)} 既有唯讀查詢，
+ * 可依狀態篩選；不新增、不修改資產，金額以 minor units 經
+ * {@link MoneyUtil#format(long)} 顯示為元。清單查詢本身無角色限制，
+ * 沿用本頁慣例（法規／用量列表同為可見唯讀），不另創角色規則。</p>
  */
 public class SystemTabController {
 
@@ -23,12 +60,63 @@ public class SystemTabController {
     @FXML private Button saveCompanyNameButton;
     @FXML private Label companyNameHint;
 
+    @FXML private ListView<String> regulationCurrentList;
+    @FXML private ComboBox<String> regulationNameCombo;
+    @FXML private ListView<String> regulationHistoryList;
+    @FXML private TextField regulationVersionField;
+    @FXML private DatePicker regulationEffectiveDatePicker;
+    @FXML private TextField regulationApplicableYearField;
+    @FXML private TextField regulationPolicyVersionField;
+    @FXML private TextField regulationNoteField;
+    @FXML private Button registerRegulationButton;
+    @FXML private Label regulationHint;
+
+    @FXML private TextField depreciationAssetCodeField;
+    @FXML private Button depreciationQueryButton;
+    @FXML private Label depreciationCurrentLabel;
+    @FXML private ComboBox<String> depreciationMethodCombo;
+    @FXML private DatePicker depreciationEffectiveDatePicker;
+    @FXML private TextField depreciationEstimatedTotalField;
+    @FXML private Button changeDepreciationMethodButton;
+    @FXML private TextField depreciationNewTotalField;
+    @FXML private DatePicker depreciationTotalAsOfDatePicker;
+    @FXML private Button changeEstimatedTotalButton;
+    @FXML private TextField depreciationUsagePeriodField;
+    @FXML private TextField depreciationUsageField;
+    @FXML private Button recordUsageButton;
+    @FXML private DatePicker depreciationVoucherDatePicker;
+    @FXML private Button depreciateUsageAssetButton;
+    @FXML private ListView<String> depreciationUsageList;
+    @FXML private Label depreciationHint;
+
+    @FXML private ComboBox<String> assetStatusFilterCombo;
+    @FXML private Button refreshAssetListButton;
+    @FXML private Label assetListHint;
+    @FXML private TableView<FixedAsset> assetTable;
+    @FXML private TableColumn<FixedAsset, String> colAssetCode;
+    @FXML private TableColumn<FixedAsset, String> colAssetName;
+    @FXML private TableColumn<FixedAsset, String> colAssetAccount;
+    @FXML private TableColumn<FixedAsset, String> colAssetCost;
+    @FXML private TableColumn<FixedAsset, String> colAssetSalvage;
+    @FXML private TableColumn<FixedAsset, String> colAssetLife;
+    @FXML private TableColumn<FixedAsset, String> colAssetStartDate;
+    @FXML private TableColumn<FixedAsset, String> colAssetStatus;
+    @FXML private TableColumn<FixedAsset, String> colAssetMethod;
+    @FXML private TableColumn<FixedAsset, String> colAssetEstimatedTotal;
+
     private VoucherService voucherService;
+    private RegulationVersionService regulationService;
+    private FixedAssetService fixedAssetService;
 
     @FXML
     public void initialize() {
         voucherService = new VoucherService();
+        regulationService = new RegulationVersionService();
+        fixedAssetService = new FixedAssetService();
         refreshCompanyName();
+        initRegulationRegistry();
+        initDepreciationSection();
+        initAssetListSection();
     }
 
     /** 依目前登入者角色決定欄位是否可編輯；僅 CHECKER 可改。 */
@@ -71,6 +159,341 @@ public class SystemTabController {
             if (companyNameHint != null) {
                 companyNameHint.setText("儲存失敗：" + e.getMessage());
             }
+        }
+    }
+
+    // ---- 法規版本登記簿（C3） ----
+
+    private void initRegulationRegistry() {
+        regulationNameCombo.setItems(
+                FXCollections.observableArrayList(RegulationVersionService.KNOWN_REGULATIONS));
+        if (!RegulationVersionService.KNOWN_REGULATIONS.isEmpty()) {
+            regulationNameCombo.setValue(RegulationVersionService.KNOWN_REGULATIONS.get(0));
+        }
+        // 首次載入失敗（如資料庫尚未就緒）不阻擋分頁開啟，留待按「重新整理」重試。
+        try {
+            onRefreshRegulations();
+        } catch (Exception e) {
+            regulationHint.setText("法規版本載入失敗：" + e.getMessage());
+        }
+    }
+
+    private static String describe(RegulationVersion v) {
+        return v.regulationName() + " " + v.version()
+                + "（生效日 " + v.effectiveDate()
+                + (v.applicableYear() != null ? "，適用年度 " + v.applicableYear() : "")
+                + (v.policyVersion() != null && !v.policyVersion().isBlank()
+                        ? "，政策版本 " + v.policyVersion() : "")
+                + "）" + (v.transitionNote() != null ? " — " + v.transitionNote() : "");
+    }
+
+    /** 重新整理現行版本列表（每法規一列；未登記法規不在列內）。 */
+    @FXML
+    public void onRefreshRegulations() {
+        try {
+            List<String> rows = new ArrayList<>();
+            for (RegulationVersion v : regulationService.listAllCurrent()) {
+                rows.add(describe(v));
+            }
+            regulationCurrentList.setItems(FXCollections.observableArrayList(rows));
+            regulationHint.setText("現行版本共 " + rows.size()
+                    + " 部法規；2026-07-03 修正內容待官方公告本文後登記。");
+        } catch (Exception e) {
+            regulationHint.setText("法規版本載入失敗：" + e.getMessage());
+        }
+    }
+
+    /** 查詢所選法規全部歷史版本（最新在前，舊版保留）。 */
+    @FXML
+    public void onLoadRegulationHistory() {
+        String name = regulationNameCombo.getValue();
+        if (name == null || name.isBlank()) {
+            regulationHint.setText("請先選取或輸入法規名稱。");
+            return;
+        }
+        try {
+            List<String> rows = new ArrayList<>();
+            for (RegulationVersion v : regulationService.listHistory(name.trim())) {
+                rows.add(describe(v));
+            }
+            regulationHistoryList.setItems(FXCollections.observableArrayList(rows));
+            regulationHint.setText(rows.isEmpty()
+                    ? "「" + name.trim() + "」尚未登記任何版本。"
+                    : "「" + name.trim() + "」歷史版本共 " + rows.size() + " 筆（最新在前）。");
+        } catch (Exception e) {
+            regulationHint.setText("歷史版本查詢失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 登記新版本：傳目前登入操作者，CHECKER 強制與理由必填皆在服務層；
+     * UI 不做自己的角色判斷、不預填修正內容。
+     */
+    @FXML
+    public void onRegisterRegulation() {
+        try {
+            Integer applicableYear = null;
+            String yearText = regulationApplicableYearField.getText();
+            if (yearText != null && !yearText.isBlank()) {
+                applicableYear = Integer.parseInt(yearText.trim());
+            }
+            String policyVersion = regulationPolicyVersionField.getText();
+            RegulationVersion saved = regulationService.registerNewVersion(
+                    SessionContext.getUser(),
+                    regulationNameCombo.getValue(),
+                    regulationVersionField.getText(),
+                    regulationEffectiveDatePicker.getValue(),
+                    applicableYear,
+                    policyVersion == null || policyVersion.isBlank() ? null : policyVersion.trim(),
+                    regulationNoteField.getText());
+            onRefreshRegulations();
+            onLoadRegulationHistory();
+            regulationHint.setText("已登記：" + describe(saved) + "（舊版保留為歷史）");
+        } catch (NumberFormatException e) {
+            regulationHint.setText("適用年度格式錯誤，請輸入西元年（如 2026）或留空。");
+        } catch (Exception e) {
+            regulationHint.setText("登記失敗：" + e.getMessage());
+        }
+    }
+
+    // ---- 固定資產折舊方法與用量（C2） ----
+
+    private void initDepreciationSection() {
+        if (depreciationMethodCombo == null) {
+            return;
+        }
+        List<String> methods = new ArrayList<>();
+        for (FixedAsset.DepreciationMethod method : FixedAsset.DepreciationMethod.values()) {
+            methods.add(method.name() + " " + method.chineseName());
+        }
+        depreciationMethodCombo.setItems(FXCollections.observableArrayList(methods));
+        depreciationMethodCombo.setValue(methods.get(0));
+        LocalDate today = LocalDate.now();
+        depreciationEffectiveDatePicker.setValue(today);
+        depreciationTotalAsOfDatePicker.setValue(today);
+        depreciationVoucherDatePicker.setValue(today);
+        depreciationUsagePeriodField.setText(YearMonth.now().toString());
+    }
+
+    private String depreciationAssetCode() {
+        String code = depreciationAssetCodeField.getText();
+        return code == null ? "" : code.trim();
+    }
+
+    private static Long parseOptionalLong(String text) {
+        return text == null || text.isBlank() ? null : Long.parseLong(text.trim());
+    }
+
+    /** 查詢資產現行折舊方法、預估總量與每月用量歷史。 */
+    @FXML
+    public void onQueryDepreciationAsset() {
+        String code = depreciationAssetCode();
+        if (code.isBlank()) {
+            depreciationHint.setText("請先輸入資產編號。");
+            return;
+        }
+        try {
+            FixedAsset asset = fixedAssetService.findByCode(code).orElse(null);
+            if (asset == null) {
+                depreciationCurrentLabel.setText("");
+                depreciationUsageList.setItems(FXCollections.observableArrayList());
+                depreciationHint.setText("固定資產登記簿無此資產編號：" + code);
+                return;
+            }
+            Long total = asset.estimatedTotalForCurrentMethod();
+            depreciationCurrentLabel.setText(asset.assetCode() + " " + asset.name()
+                    + "｜" + asset.depreciationMethodName()
+                    + (total != null ? "｜預估總量 " + total : "")
+                    + "｜狀態 " + asset.status());
+            List<String> rows = new ArrayList<>();
+            for (AdjustmentService.DepreciationUsage row
+                    : fixedAssetService.listUsageHistory(code)) {
+                rows.add(row.periodYearMonth() + " 用量 "
+                        + row.usage().stripTrailingZeros().toPlainString()
+                        + (row.estimatedTotal() != null ? "（預估總量 "
+                                + row.estimatedTotal().stripTrailingZeros().toPlainString() + "）" : "")
+                        + " 登錄者 " + row.operator()
+                        + (row.voucherId() != null ? " 折舊草稿 #" + row.voucherId() : " 未提列"));
+            }
+            depreciationUsageList.setItems(FXCollections.observableArrayList(rows));
+            depreciationHint.setText("用量歷史共 " + rows.size() + " 筆。");
+        } catch (Exception e) {
+            depreciationHint.setText("查詢失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 變更折舊方法：傳目前登入操作者，CHECKER 強制在服務層；
+     * 用量型方法須填預估總量（持久化至主檔）。
+     */
+    @FXML
+    public void onChangeDepreciationMethod() {
+        try {
+            String selected = depreciationMethodCombo.getValue();
+            if (selected == null || selected.isBlank()) {
+                depreciationHint.setText("請先選取新折舊方法。");
+                return;
+            }
+            String methodCode = selected.trim().split("\\s+")[0];
+            LocalDate effective = depreciationEffectiveDatePicker.getValue();
+            if (effective == null) {
+                depreciationHint.setText("請先選取方法生效日。");
+                return;
+            }
+            fixedAssetService.changeDepreciationMethod(depreciationAssetCode(), methodCode,
+                    effective.toString(), SessionContext.getUser(),
+                    parseOptionalLong(depreciationEstimatedTotalField.getText()));
+            onQueryDepreciationAsset();
+            onRefreshAssetList();
+            depreciationHint.setText("已變更折舊方法為 " + selected
+                    + "（生效日 " + effective + "；生效日前已提列不重算）。");
+        } catch (NumberFormatException e) {
+            depreciationHint.setText("預估總量格式錯誤，請輸入正整數或留空。");
+        } catch (Exception e) {
+            depreciationHint.setText("變更折舊方法失敗：" + e.getMessage());
+        }
+    }
+
+    /** 變更預估總量：建立追補／迴轉草稿（制單人為目前操作者，過帳須另一位 CHECKER）。 */
+    @FXML
+    public void onChangeEstimatedTotal() {
+        try {
+            Long newTotal = parseOptionalLong(depreciationNewTotalField.getText());
+            if (newTotal == null) {
+                depreciationHint.setText("請先輸入新預估總量。");
+                return;
+            }
+            LocalDate asOf = depreciationTotalAsOfDatePicker.getValue();
+            if (asOf == null) {
+                depreciationHint.setText("請先選取變更日。");
+                return;
+            }
+            Voucher draft = fixedAssetService.changeEstimatedTotal(depreciationAssetCode(),
+                    newTotal, asOf.toString(), SessionContext.getUser());
+            onQueryDepreciationAsset();
+            onRefreshAssetList();
+            depreciationHint.setText(draft == null
+                    ? "預估總量已更新為 " + newTotal + "（無須追補／迴轉）。"
+                    : "預估總量已更新為 " + newTotal + "，true-up 草稿 " + draft.voucherNo()
+                            + " 已建立，請由另一位 CHECKER 過帳。");
+        } catch (NumberFormatException e) {
+            depreciationHint.setText("新預估總量格式錯誤，請輸入正整數。");
+        } catch (Exception e) {
+            depreciationHint.setText("變更預估總量失敗：" + e.getMessage());
+        }
+    }
+
+    /** 登錄每月用量（寫入用量歷史，登錄後不可改寫）。 */
+    @FXML
+    public void onRecordUsage() {
+        try {
+            String usageText = depreciationUsageField.getText();
+            if (usageText == null || usageText.isBlank()) {
+                depreciationHint.setText("請先輸入本期用量。");
+                return;
+            }
+            fixedAssetService.recordUsage(depreciationAssetCode(),
+                    depreciationUsagePeriodField.getText(),
+                    new BigDecimal(usageText.trim()), SessionContext.getUser());
+            onQueryDepreciationAsset();
+            depreciationHint.setText("已登錄 " + depreciationUsagePeriodField.getText().trim()
+                    + " 用量 " + usageText.trim() + "（不可改寫）。");
+        } catch (NumberFormatException e) {
+            depreciationHint.setText("本期用量格式錯誤，請輸入數字。");
+        } catch (Exception e) {
+            depreciationHint.setText("登錄用量失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 依用量提列折舊草稿：本期用量欄位有值時以該值提列並寫入用量歷史，
+     * 留空時用已登錄的當月用量；預估總量欄位留空時用主檔現行估計。
+     */
+    @FXML
+    public void onDepreciateUsageAsset() {
+        try {
+            LocalDate voucherDate = depreciationVoucherDatePicker.getValue();
+            if (voucherDate == null) {
+                depreciationHint.setText("請先選取提列日期。");
+                return;
+            }
+            String usageText = depreciationUsageField.getText();
+            BigDecimal usage = usageText == null || usageText.isBlank()
+                    ? null : new BigDecimal(usageText.trim());
+            String totalText = depreciationEstimatedTotalField.getText();
+            BigDecimal total = totalText == null || totalText.isBlank()
+                    ? null : new BigDecimal(totalText.trim());
+            Voucher draft = fixedAssetService.depreciateAsset(voucherDate.toString(),
+                    SessionContext.getUser(), depreciationAssetCode(), usage, total);
+            onQueryDepreciationAsset();
+            depreciationHint.setText("折舊草稿 " + draft.voucherNo() + " 已建立："
+                    + draft.summary() + "，請由另一位 CHECKER 過帳。");
+        } catch (NumberFormatException e) {
+            depreciationHint.setText("用量／預估總量格式錯誤，請輸入數字或留空。");
+        } catch (Exception e) {
+            depreciationHint.setText("提列折舊失敗：" + e.getMessage());
+        }
+    }
+
+    // ---- 固定資產清單唯讀檢視（C4） ----
+
+    private void initAssetListSection() {
+        if (assetTable == null) {
+            return;
+        }
+        assetStatusFilterCombo.setItems(FXCollections.observableArrayList(
+                "全部", "ACTIVE 使用中", "DISPOSED 已處分", "RETIRED 已報廢"));
+        assetStatusFilterCombo.setValue("全部");
+        assetStatusFilterCombo.setOnAction(e -> onRefreshAssetList());
+        colAssetCode.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().assetCode()));
+        colAssetName.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().name()));
+        colAssetAccount.setCellValueFactory(
+                d -> new SimpleStringProperty(d.getValue().assetAccountCode()));
+        colAssetCost.setCellValueFactory(
+                d -> new SimpleStringProperty(MoneyUtil.format(d.getValue().costMinor())));
+        colAssetSalvage.setCellValueFactory(
+                d -> new SimpleStringProperty(MoneyUtil.format(d.getValue().salvageValueMinor())));
+        colAssetLife.setCellValueFactory(
+                d -> new SimpleStringProperty(describeUsefulLife(d.getValue().usefulLifeMonths())));
+        colAssetStartDate.setCellValueFactory(
+                d -> new SimpleStringProperty(d.getValue().startDate()));
+        colAssetStatus.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().status()));
+        colAssetMethod.setCellValueFactory(
+                d -> new SimpleStringProperty(d.getValue().depreciationMethodName()));
+        colAssetEstimatedTotal.setCellValueFactory(d -> {
+            Long total = d.getValue().estimatedTotalForCurrentMethod();
+            return new SimpleStringProperty(total == null ? "—" : String.valueOf(total));
+        });
+        // 首次載入失敗（如資料庫尚未就緒）不阻擋分頁開啟，留待按「重新整理」重試。
+        try {
+            onRefreshAssetList();
+        } catch (Exception e) {
+            assetListHint.setText("資產清單載入失敗：" + e.getMessage());
+        }
+    }
+
+    /** 耐用年限顯示：月數為主，整年時附年數（如「60 個月（5 年）」）。 */
+    static String describeUsefulLife(int usefulLifeMonths) {
+        return usefulLifeMonths % 12 == 0
+                ? usefulLifeMonths + " 個月（" + (usefulLifeMonths / 12) + " 年）"
+                : usefulLifeMonths + " 個月";
+    }
+
+    /** 重新整理資產清單（唯讀；依狀態篩選，全部時不篩選）。 */
+    @FXML
+    public void onRefreshAssetList() {
+        if (assetTable == null) {
+            return;
+        }
+        try {
+            String selected = assetStatusFilterCombo.getValue();
+            String filter = selected == null || selected.startsWith("全部")
+                    ? null : selected.trim().split("\\s+")[0];
+            List<FixedAsset> assets = fixedAssetService.listAssets(filter);
+            assetTable.setItems(FXCollections.observableArrayList(assets));
+            assetListHint.setText("共 " + assets.size() + " 筆資產（唯讀）。");
+        } catch (Exception e) {
+            assetListHint.setText("資產清單載入失敗：" + e.getMessage());
         }
     }
 

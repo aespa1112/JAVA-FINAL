@@ -4,6 +4,7 @@ import com.ledger.config.DbManager;
 import com.ledger.dao.AuditDao;
 import com.ledger.exception.BusinessException;
 import com.ledger.config.SessionContext;
+import com.ledger.config.TenantSecurityService;
 import com.ledger.model.OperatorRole;
 import java.io.IOException;
 import java.io.InputStream;
@@ -37,6 +38,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.EnumSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
@@ -153,6 +155,12 @@ public class BackupService {
         //（舊版僅擋 AUDITOR，ADMIN/MAKER 可備份，現收緊為白名單）。
         SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
 
+        // 租戶授權閘門（B1）：備份來源若為已註冊租戶庫，操作者（CHECKER）
+        // 亦須持有該租戶的 tenant_acl＋user_tenants 兩層授權，不得以備份
+        // 方式取得未授權租戶資料。預設教學庫 data/client_A.db 豁免同
+        // DbManager 規則；非租戶本地庫不受影響。
+        requireTenantAuthorizationForOperator(dbFile, dbFile.toString(), normOp, "備份");
+
         // 異地目錄為帳套級設定（system_meta），先讀出；讀不到視為未設定，不影響主備份。
         String offsiteDirStr = getOffsiteDir();
 
@@ -262,6 +270,16 @@ public class BackupService {
                     throw new IOException("待還原備份檔案完整性校驗未通過，中止還原！");
                 }
             }
+
+            // 1e. 租戶授權閘門（B1）：還原來源內容／備份檔名／既有目標庫
+            // 任一對應已註冊租戶時，操作者（CHECKER）須持有該租戶的
+            // tenant_acl＋user_tenants 兩層授權，否則在覆蓋目標庫之前拒絕，
+            // 還原不得成為繞過租戶授權的途徑（例如把租戶備份還原到未註冊
+            // 路徑再開啟，或覆蓋未授權租戶的現行庫）。預設教學庫
+            // data/client_A.db 的 client_a 豁免同 DbManager 規則；非租戶
+            // 本地庫還原維持原行為。還原後 switchDatabase 另以目前登入
+            // 使用者驗證（正式環境登入者即操作者，兩者一致）。
+            requireRestoreTenantAuthorization(plainSource, backupFile, targetDbFile, normOp);
 
             // 2. 還原前先合併目標庫 WAL，並建立安全快照
             Path safetyBackup = null;
@@ -750,6 +768,59 @@ public class BackupService {
                     "File: " + sourceFile.getFileName(), "異地複製失敗: " + e.getMessage());
             LOG.warning("異地備份複製失敗（主備份不受影響）: " + e.getMessage());
             return new OffsiteResult(null, false);
+        }
+    }
+
+    // ---------- 租戶授權閘門（B1） ----------
+
+    /**
+     * 備份／還原的租戶授權檢查：內容檔內部 client_id 與檔名推導身分任一
+     * 對應已註冊租戶時，操作者須通過兩層授權（fail-closed，拒絕訊息明確）。
+     */
+    private void requireTenantAuthorizationForOperator(Path contentFile, String namePath,
+                                                       String operator, String action) {
+        for (String tenantId : DbManager.registeredTenantsRequiringAuthorization(contentFile, namePath)) {
+            try {
+                TenantSecurityService.requireAuthorizedForUser(operator, tenantId);
+            } catch (SecurityException e) {
+                throw new BusinessException(action + "拒絕：資料庫為已註冊租戶 [" + tenantId
+                        + "] 所有，操作者 [" + operator + "] 須同時通過租戶授權（tenant_acl）"
+                        + "與個人授權（user_tenants）方可" + action + "：" + e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 還原專用：來源內容（解密後明文）、備份檔名（去 .enc 後綴）、既有
+     * 目標庫內容與目標路徑四者辨識出的已註冊租戶皆須授權。目標為預設
+     * 教學庫路徑時 client_a 豁免（由 DbManager 規則處理）；來源為
+     * client_a 備份但目標非預設路徑時，client_a 仍受管制。
+     */
+    private void requireRestoreTenantAuthorization(Path plainSource, Path backupFile,
+                                                   Path targetDbFile, String operator) {
+        Set<String> tenants = new LinkedHashSet<>();
+        tenants.addAll(DbManager.registeredTenantsRequiringAuthorization(
+                plainSource, stripEncryptedSuffix(backupFile).toString()));
+        tenants.addAll(DbManager.registeredTenantsRequiringAuthorization(
+                targetDbFile, targetDbFile.toString()));
+        // 來源內容屬 client_a、目標為預設教學庫時，來源辨識（以備份檔名
+        // 推導，非預設路徑）會列入 client_a；此為預設庫自身備份還原，
+        // 依預設教學庫豁免不予管制。
+        String targetNorm = targetDbFile.toString().replace('\\', '/');
+        while (targetNorm.startsWith("./")) {
+            targetNorm = targetNorm.substring(2);
+        }
+        if (DbManager.DEFAULT_DB_PATH.equals(targetNorm)) {
+            tenants.remove(DbManager.DEFAULT_CLIENT_ID);
+        }
+        for (String tenantId : tenants) {
+            try {
+                TenantSecurityService.requireAuthorizedForUser(operator, tenantId);
+            } catch (SecurityException e) {
+                throw new BusinessException("還原拒絕：還原來源／目標為已註冊租戶 [" + tenantId
+                        + "] 的資料庫，操作者 [" + operator + "] 須同時通過租戶授權（tenant_acl）"
+                        + "與個人授權（user_tenants）方可還原：" + e.getMessage());
+            }
         }
     }
 

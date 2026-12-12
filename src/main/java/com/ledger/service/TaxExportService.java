@@ -44,7 +44,8 @@ public class TaxExportService {
 
     /** 匯出檔定位文字：每份檔案檔頭皆載明。 */
     public static final String EXPORT_POSITIONING =
-            "供外部官方申報系統使用的資料檔，非申報本身；正式申報須在財政部／國稅局官方申報系統辦理。";
+            "供外部官方申報系統使用的資料檔，非申報本身；正式申報須在財政部／國稅局官方申報系統辦理。"
+            + "格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY）。";
 
     private static final Pattern GUI_PATTERN = Pattern.compile("^\\d{8}$");
     private static final DateTimeFormatter DATE_BASIC = DateTimeFormatter.BASIC_ISO_DATE;

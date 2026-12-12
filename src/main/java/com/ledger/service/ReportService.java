@@ -28,11 +28,13 @@ import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.Font;
 import org.apache.poi.ss.usermodel.Row;
-import org.apache.poi.ss.usermodel.Sheet;
-import org.apache.poi.ss.usermodel.Workbook;
-import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.xssf.streaming.SXSSFSheet;
+import org.apache.poi.xssf.streaming.SXSSFWorkbook;
 
 public class ReportService {
+
+    /** SXSSF 串流視窗：記憶體保留的最近列數（C5），其餘列 flush 至暫存檔。 */
+    static final int ROW_ACCESS_WINDOW = 100;
 
     private final ReportDao reportDao;
     private final ReportDaoExtra reportDaoExtra;
@@ -698,7 +700,11 @@ public class ReportService {
                            String[] headers, List<Object[]> rows, Integer notesFiscalYear) throws IOException {
         Path parent = targetFile.toAbsolutePath().getParent();
         Path tmp = Files.createTempFile(parent, targetFile.getFileName().toString(), ".tmp");
-        try (Workbook wb = new XSSFWorkbook()) {
+        // C5：SXSSF 串流寫入——記憶體僅保留最近 ROW_ACCESS_WINDOW 列，
+        // 已 flush 的列落入暫存檔；本方法逐列循序建立、不回頭存取舊列，
+        // 與 SXSSF 相容。dispose() 釋放暫存檔，close() 釋放工作簿資源。
+        SXSSFWorkbook wb = new SXSSFWorkbook(ROW_ACCESS_WINDOW);
+        try {
             Font headerFont = wb.createFont();
             headerFont.setBold(true);
             CellStyle headerStyle = wb.createCellStyle();
@@ -707,7 +713,10 @@ public class ReportService {
             CellStyle moneyStyle = wb.createCellStyle();
             moneyStyle.setDataFormat(wb.createDataFormat().getFormat("#,##0.00"));
 
-            Sheet sheet = wb.createSheet(sheetName);
+            SXSSFSheet sheet = wb.createSheet(sheetName);
+            // SXSSF 的 autoSizeColumn 須在寫列前啟用欄寬追蹤，否則僅量測
+            // 仍在視窗內的列；追蹤成本為每欄一個最大寬度，與列數無關。
+            sheet.trackAllColumnsForAutoSizing();
             int rowIdx = 0;
             if (title != null) {
                 Row titleRow = sheet.createRow(rowIdx++);
@@ -748,6 +757,9 @@ public class ReportService {
         } catch (IOException | RuntimeException e) {
             Files.deleteIfExists(tmp);
             throw e;
+        } finally {
+            wb.dispose();
+            wb.close();
         }
         try {
             Files.move(tmp, targetFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -772,8 +784,9 @@ public class ReportService {
      * 另於末列附上流動與非流動分類標準揭露文字（人工版優先，否則為預設文字，
      * 供資產負債表以外的報表匯出亦可查閱分類標準）。
      */
-    private void addNotesSheet(Workbook wb, CellStyle headerStyle, int fiscalYear) {
-        Sheet sheet = wb.createSheet("附註");
+    private void addNotesSheet(SXSSFWorkbook wb, CellStyle headerStyle, int fiscalYear) {
+        SXSSFSheet sheet = wb.createSheet("附註");
+        sheet.trackAllColumnsForAutoSizing();
         String[] headers = {"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容"};
         Row headerRow = sheet.createRow(0);
         for (int i = 0; i < headers.length; i++) {

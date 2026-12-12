@@ -11,6 +11,9 @@ import com.ledger.model.TrialBalanceItem;
 import com.ledger.service.ReportNoteService;
 import com.ledger.service.ReportReconciliationService;
 import com.ledger.service.ReportService;
+import com.ledger.service.TaxExportAssemblyService;
+import com.ledger.service.TaxExportService;
+import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
@@ -90,11 +93,30 @@ public class ReportTabController {
 @FXML private Label noteVersionLabel;
 @FXML private ListView<String> noteHistoryList;
 
+/** 稅務匯出（C1）：401／營所稅自動組裝＋扣繳單筆人工輸入，見稅務匯出子分頁。 */
+@FXML private TextField taxGuiField;
+@FXML private TextField taxCompanyField;
+@FXML private TextField vatRocYearField;
+@FXML private ComboBox<String> vatPeriodCombo;
+@FXML private TextField citYearField;
+@FXML private TextField citNonDeductibleField;
+@FXML private TextField citExemptField;
+@FXML private TextField citLossField;
+@FXML private TextField whPayeeNameField;
+@FXML private TextField whPayeeIdField;
+@FXML private TextField whCategoryField;
+@FXML private DatePicker whPaymentDatePicker;
+@FXML private TextField whGrossField;
+@FXML private TextField whWithheldField;
+@FXML private Label taxExportResultLabel;
+
 private TabHost host;
 
 private ReportService reportService;
 private ReportReconciliationService reconciliationService;
 private ReportNoteService noteService;
+private TaxExportService taxExportService;
+private TaxExportAssemblyService taxAssemblyService;
 /** 版本歷史列對應的附註版本（與 noteHistoryList 逐列對齊）。 */
 private final List<ReportNote> noteHistoryNotes = new ArrayList<>();
 
@@ -107,7 +129,10 @@ public void initialize() {
 reportService = new ReportService();
 reconciliationService = new ReportReconciliationService();
 noteService = new ReportNoteService();
+taxExportService = new TaxExportService();
+taxAssemblyService = new TaxExportAssemblyService();
 initReportColumns();
+initTaxExport();
 initNoteEditor();
 
 // 預設報表查詢區間為當月 1 日 ~ 今天，提升使用體驗
@@ -519,6 +544,160 @@ host.showError("匯出失敗", e.getMessage());
                 "現金流量表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
                 target -> reportService.exportCashFlowComparisonXlsx(start, end, priorStart, priorEnd, target));
     }
+
+    // ------------------------------------------------------------------
+    // 稅務匯出（C1）：401／營所稅結算由已過帳傳票自動組裝
+    // （TaxExportAssemblyService），扣繳所得人資料帳上無來源、單筆人工
+    // 輸入。格式自訂、未對照財政部現行格式，僅供內部試算
+    // （INTERNAL_ESTIMATE_ONLY），非申報本身。匯出權限沿用本分頁既有
+    // 匯出按鈕慣例：無角色限制（不自創權限模型）。
+    // ------------------------------------------------------------------
+
+    private void initTaxExport() {
+        LocalDate today = LocalDate.now();
+        vatRocYearField.setText(String.valueOf(today.getYear() - 1911));
+        vatPeriodCombo.setItems(FXCollections.observableArrayList(
+                "第1期（1-2月）", "第2期（3-4月）", "第3期（5-6月）",
+                "第4期（7-8月）", "第5期（9-10月）", "第6期（11-12月）"));
+        vatPeriodCombo.setValue(vatPeriodCombo.getItems().get((today.getMonthValue() - 1) / 2));
+        citYearField.setText(String.valueOf(today.getYear()));
+        whPaymentDatePicker.setValue(today);
+        // 公司名稱預填 system_meta company_name（可能為空，使用者可修改）；
+        // 統一編號帳上無設定，維持人工輸入。讀取失敗不阻擋分頁開啟。
+        try {
+            taxCompanyField.setText(new VoucherService().getCompanyName());
+        } catch (Exception ignored) {
+            taxCompanyField.setText("");
+        }
+    }
+
+    private int parseIntField(TextField field, String label) {
+        try {
+            return Integer.parseInt(field.getText().trim());
+        } catch (Exception e) {
+            throw new IllegalArgumentException(label + "格式錯誤: " + field.getText());
+        }
+    }
+
+    private long parseMoneyField(TextField field, String label) {
+        try {
+            return MoneyUtil.toMinor(field.getText());
+        } catch (Exception e) {
+            throw new IllegalArgumentException(label + "金額格式錯誤（元）: " + field.getText());
+        }
+    }
+
+    private interface TaxFileExporter {
+        void export(java.nio.file.Path target) throws Exception;
+    }
+
+    /** 稅務匯出共用流程：FileChooser → 匯出 → 結果標籤＋定位警語提示。 */
+    private void exportTaxFile(String title, String initialFileName, String extDesc, String ext,
+                               String summary, TaxFileExporter exporter) {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle(title);
+        chooser.setInitialFileName(initialFileName);
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter(extDesc, ext));
+        File file = chooser.showSaveDialog(null);
+        if (file == null) {
+            return;
+        }
+        try {
+            exporter.export(file.toPath());
+            taxExportResultLabel.setText(summary + "；已匯出至 " + file.getAbsolutePath()
+                    + "（INTERNAL_ESTIMATE_ONLY，非申報本身）");
+            host.showInfo("匯出成功", summary + "\n已成功匯出至:\n" + file.getAbsolutePath()
+                    + "\n\n" + TaxExportService.EXPORT_POSITIONING);
+        } catch (Exception e) {
+            taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
+            host.showError("匯出失敗", e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onExportVat401Csv() {
+        try {
+            int rocYear = parseIntField(vatRocYearField, "401 申報民國年");
+            int period = vatPeriodCombo.getSelectionModel().getSelectedIndex() + 1;
+            var data = taxAssemblyService.assembleVat401(
+                    taxGuiField.getText(), taxCompanyField.getText(), rocYear, period);
+            String summary = "401 民國" + rocYear + "年第" + period + "期：銷售額 "
+                    + MoneyUtil.format(data.salesMinor()) + "、銷項稅額 "
+                    + MoneyUtil.format(data.outputVatMinor()) + "、可扣抵進項 "
+                    + MoneyUtil.format(data.deductibleInputVatMinor()) + "、上期留抵 "
+                    + MoneyUtil.format(data.priorCreditMinor()) + "、應納 "
+                    + MoneyUtil.format(data.taxPayableMinor()) + "、留抵 "
+                    + MoneyUtil.format(data.carryforwardMinor()) + "（元）";
+            exportTaxFile("匯出 401 營業稅資料檔 CSV",
+                    "vat401-" + rocYear + "0" + period + ".csv", "CSV 檔案 (*.csv)", "*.csv",
+                    summary, target -> taxExportService.exportVat401CsvToFile(data, target));
+        } catch (Exception e) {
+            taxExportResultLabel.setText("組裝失敗：" + e.getMessage());
+            host.showError("401 組裝失敗", e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onExportCitCsv() {
+        try {
+            int taxYear = parseIntField(citYearField, "營所稅課稅年度");
+            var data = taxAssemblyService.assembleCit(
+                    taxGuiField.getText(), taxCompanyField.getText(), taxYear,
+                    parseMoneyField(citNonDeductibleField, "不可扣抵費用"),
+                    parseMoneyField(citExemptField, "免稅所得"),
+                    parseMoneyField(citLossField, "虧損扣抵"));
+            String summary = "營所稅 " + taxYear + " 年度：帳面淨利 "
+                    + MoneyUtil.format(data.bookNetIncomeMinor()) + "、課稅所得額 "
+                    + MoneyUtil.format(data.taxableIncomeMinor()) + "、應納稅額 "
+                    + MoneyUtil.format(data.taxPayableMinor()) + "（元）";
+            exportTaxFile("匯出營所稅結算資料檔 CSV", "cit-" + taxYear + ".csv",
+                    "CSV 檔案 (*.csv)", "*.csv", summary,
+                    target -> taxExportService.exportCitCsvToFile(data, target));
+        } catch (Exception e) {
+            taxExportResultLabel.setText("組裝失敗：" + e.getMessage());
+            host.showError("營所稅組裝失敗", e.getMessage());
+        }
+    }
+
+    private List<TaxExportService.WithholdingRow> withholdingInput() {
+        if (whPaymentDatePicker.getValue() == null) {
+            throw new IllegalArgumentException("請選取扣繳給付日期");
+        }
+        return List.of(new TaxExportService.WithholdingRow(
+                taxGuiField.getText() == null ? "" : taxGuiField.getText().trim(),
+                taxCompanyField.getText() == null ? "" : taxCompanyField.getText().trim(),
+                whPayeeNameField.getText(), whPayeeIdField.getText(), whCategoryField.getText(),
+                whPaymentDatePicker.getValue(),
+                parseMoneyField(whGrossField, "給付總額"),
+                parseMoneyField(whWithheldField, "扣繳稅額")));
+    }
+
+    @FXML
+    public void onExportWithholdingCsv() {
+        try {
+            var rows = withholdingInput();
+            exportTaxFile("匯出扣繳憑單資料檔 CSV", "withholding-" + LocalDate.now() + ".csv",
+                    "CSV 檔案 (*.csv)", "*.csv", "扣繳憑單資料檔（單筆人工輸入）",
+                    target -> taxExportService.exportWithholdingCsvToFile(rows, target));
+        } catch (Exception e) {
+            taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
+            host.showError("扣繳匯出失敗", e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onExportWithholdingFixedWidth() {
+        try {
+            var rows = withholdingInput();
+            exportTaxFile("匯出扣繳憑單固定格式文字檔", "withholding-" + LocalDate.now() + ".txt",
+                    "文字檔 (*.txt)", "*.txt", "扣繳憑單固定格式文字檔（單筆人工輸入）",
+                    target -> taxExportService.exportWithholdingFixedWidthToFile(rows, target));
+        } catch (Exception e) {
+            taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
+            host.showError("扣繳匯出失敗", e.getMessage());
+        }
+    }
+
 
 @FXML
 public void onReconcileReports() {
