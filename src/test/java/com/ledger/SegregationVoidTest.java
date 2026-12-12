@@ -209,7 +209,9 @@ public class SegregationVoidTest {
         assertTrue(draft.isDraft(), "期初匯入後應為 DRAFT，不可直接 POSTED");
         assertTrue(draft.summary().contains("[OPENING BALANCE]"));
 
-        openingBalanceService.postOpeningBalance(id, "Bob");
+        // 期初傳票日期 2026-01-01 已逾兩個月登帳期限（P1-04）：
+        // 不再以固定理由自動放行，CHECKER 須明確提供例外理由（A2 行為變更）。
+        openingBalanceService.postOpeningBalance(id, "Bob", "系統上線期初建置，經核准補登");
         Voucher posted = voucherDao.findById(id).orElseThrow();
         assertTrue(posted.isPosted());
         assertEquals("Bob", posted.reviewer());

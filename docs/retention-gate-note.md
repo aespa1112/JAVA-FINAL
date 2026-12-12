@@ -46,7 +46,9 @@
 - 禁止直接覆寫已登錄日期：已登錄者拋錯並指引走
   `correctAnnualClosingCompletion` 正式更正流程（僅能往後延、須附理由、
   留存更正歷程）；寫入改為 plain INSERT，不再以 upsert 覆寫。
-- 日期規則不變：完成日必須晚於該年 12 月 31 日。
+- 日期規則與新 API 統一：完成日不得早於該年 12 月 31 日（12 月 31 日當日
+  可接受，與 `recordAnnualClosingCompletion` 同一規則；2026-12-12 A 批統一，
+  原舊 API「必須晚於 12/31」的嚴格規則已廢止）。
 
 ## 登記前未結檢查擴大（`hasUnsettledMattersForYear`）
 

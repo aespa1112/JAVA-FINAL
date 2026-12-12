@@ -208,6 +208,17 @@ public class YearEndClosingService {
     }
 
     public long reviewAndPostYearEnd(int year, String reviewer) {
+        return reviewAndPostYearEnd(year, reviewer, null);
+    }
+
+    /**
+     * 審核並過帳年度結帳草稿，附例外理由（P1-04 登帳期限）。
+     * 結帳傳票日期為該年度 12 月 31 日；結帳作業延遲至次年逾兩個月
+     * （即次年 3 月起）才審核過帳時，CHECKER 須提供例外理由方可過帳，
+     * 理由寫入審計紀錄（與 {@code VoucherService.post} 例外行為一致）；
+     * 無理由時逾期結帳傳票將被拒絕，不再硬擋而無例外通道。
+     */
+    public long reviewAndPostYearEnd(int year, String reviewer, String exceptionReason) {
         String normRev = SessionContext.resolveOperator(reviewer);
         if (OperatorRole.resolve(normRev) != OperatorRole.CHECKER) {
             throw new BusinessException("年度結帳審核人必須為會計師（CHECKER）");
@@ -249,7 +260,7 @@ public class YearEndClosingService {
             conn.setAutoCommit(false);
             try {
                 if (!voucher.isPosted()) {
-                    voucherService.post(conn, voucherId, normRev);
+                    voucherService.post(conn, voucherId, normRev, exceptionReason);
                 }
 
                 Voucher checked = voucherDao.findById(conn, voucherId)
@@ -290,11 +301,16 @@ public class YearEndClosingService {
     }
 
     public List<Long> closeYear(int year, String preparer, String reviewer) {
+        return closeYear(year, preparer, reviewer, null);
+    }
+
+    /** 完整雙人結帳流程，附登帳期限例外理由（見 {@link #reviewAndPostYearEnd(int, String, String)}）。 */
+    public List<Long> closeYear(int year, String preparer, String reviewer, String exceptionReason) {
         if (preparer != null && reviewer != null && preparer.trim().equalsIgnoreCase(reviewer.trim())) {
             throw new BusinessException("職責分離原則：制單人與審核人不可為同一人");
         }
         createYearEndDraft(year, preparer);
-        long postedId = reviewAndPostYearEnd(year, reviewer);
+        long postedId = reviewAndPostYearEnd(year, reviewer, exceptionReason);
         return List.of(postedId);
     }
 
@@ -343,6 +359,16 @@ public class YearEndClosingService {
     }
 
     public long confirmReopenYear(int year, String reviewer) {
+        return confirmReopenYear(year, reviewer, null);
+    }
+
+    /**
+     * 確認年度反結帳（審核過帳沖銷傳票），附例外理由（P1-04 登帳期限）。
+     * 沖銷傳票日期為該年度 12 月 31 日；反結確認延遲至次年逾兩個月才執行時，
+     * CHECKER 須提供例外理由方可過帳，理由寫入審計紀錄
+     * （與 {@code VoucherService.post} 例外行為一致）。
+     */
+    public long confirmReopenYear(int year, String reviewer, String exceptionReason) {
         String normRev = SessionContext.resolveOperator(reviewer);
         if (OperatorRole.resolve(normRev) != OperatorRole.CHECKER) {
             throw new BusinessException("年度反結帳審核人必須為會計師");
@@ -362,7 +388,7 @@ public class YearEndClosingService {
             boolean ac = conn.getAutoCommit();
             conn.setAutoCommit(false);
             try {
-                long revVoucherId = reversalService.confirmReopenYear(conn, year, normRev);
+                long revVoucherId = reversalService.confirmReopenYear(conn, year, normRev, exceptionReason);
                 conn.commit();
                 return revVoucherId;
             } catch (Exception e) {
@@ -380,11 +406,16 @@ public class YearEndClosingService {
     }
 
     public long reopenYear(int year, String initiator, String reviewer, String reason) {
+        return reopenYear(year, initiator, reviewer, reason, null);
+    }
+
+    /** 完整雙人反結帳流程，附登帳期限例外理由（見 {@link #confirmReopenYear(int, String, String)}）。 */
+    public long reopenYear(int year, String initiator, String reviewer, String reason, String exceptionReason) {
         if (initiator != null && reviewer != null && initiator.trim().equalsIgnoreCase(reviewer.trim())) {
             throw new BusinessException("職責分離原則：反結發起人與審核人不可為同一人");
         }
         initiateReopenYear(year, initiator, reason);
-        return confirmReopenYear(year, reviewer);
+        return confirmReopenYear(year, reviewer, exceptionReason);
     }
 
     public long reopenYear(int year, String operator, String reason) {

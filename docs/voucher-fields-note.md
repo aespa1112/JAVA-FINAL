@@ -18,9 +18,9 @@
 - 設定位置：系統分頁「商業名稱」欄位；僅 **CHECKER** 可改，其餘角色唯讀。
 - 用途：傳票 CSV／xlsx 匯出表頭帶出商業名稱。
 - 程式：`VoucherService.getCompanyName()`／`setCompanyName(name, operator)`。
-- 注意：系統分頁控制器 `SystemTabController`／`system-tab.fxml` 已建好，
-  但尚未接進 `MainController`／`main.fxml`（接線在總協調員手上）；
-  在接線完成前，可由程式呼叫上述方法設定。
+- 注意：系統分頁控制器 `SystemTabController`／`system-tab.fxml` 已接進
+  `main.fxml`（`<fx:include fx:id="systemTab" source="system-tab.fxml"/>`），
+  可直接在系統分頁設定；亦可由程式呼叫上述方法設定。
 
 ## 3. 簽名／蓋章（簽核歷程，不做影像簽名）
 
@@ -72,10 +72,14 @@
 
 ## 7. 已過帳附件作廢閘門
 
-- `AttachmentService.voidAttachment`：所屬傳票已過帳時，須走與核准銷毀
-  （`deleteAttachment` 三參數）一致的檢查——僅 CHECKER、理由必填，
-  並通過保存年限閘門（商業會計法第 38 條：年限屆滿且未了結＝否），
-  未通過即拒絕。草稿傳票附件維持原規則（MAKER／CHECKER、理由必填）。
+- `AttachmentService.voidAttachment`：所屬傳票已過帳時，作廢僅限 CHECKER、
+  理由必填，並寫入 `ATTACH_VOID` 審計紀錄；檔案保留、狀態改為 `VOID`、
+  歷程可查。作廢不是銷毀，**不經保存年限屆滿閘門**——保存年限閘門
+  （商業會計法第 38 條）只約束真正刪除檔案的核准銷毀路徑
+  （`deleteAttachment` 三參數版，CHECKER＋理由＋保存年限閘門）。
+  若作廢也要等保存年限屆滿，已過帳傳票的錯寫憑證（如發票字軌繕寫錯誤）
+  在屆滿前將永遠無法作廢更正，故作廢與銷毀分開把關。
+  草稿傳票附件維持原規則（MAKER／CHECKER、理由必填）。
 
 ## 8. 登帳期限（最遲兩個月）
 
@@ -89,4 +93,13 @@
   並可由 `VoucherService.postingDeadlineWarning(voucherDate)` 取得警告文字供 UI 顯示。
 - `post` 阻擋時，CHECKER 可以例外核准：`post(id, reviewer, exceptionReason)`，
   例外理由必填，寫入審計紀錄（`POST_DEADLINE_EXCEPTION`）。
+- 例外通道涵蓋所有過帳路徑（檢查都在 `VoucherService.post` 內）：
+  調整分錄 `AdjustmentService.postAdjustment(id, checker, exceptionReason)`、
+  年度結帳 `YearEndClosingService.reviewAndPostYearEnd(year, reviewer, exceptionReason)`
+  （含 `closeYear` 四參數版）、年度反結帳
+  `confirmReopenYear(year, reviewer, exceptionReason)`（含 `reopenYear` 五參數版）、
+  期初餘額 `OpeningBalanceService.postOpeningBalance(id, reviewer, exceptionReason)`。
+  結帳／反結傳票日期為該年度 12 月 31 日，作業延遲至次年逾兩個月才過帳時
+  須附例外理由；期間分頁審核年結／反結遇此情形會提示輸入理由後重試。
+  期初餘額不再以固定字串理由自動滿足例外，逾期時須由 CHECKER 明確提供理由。
 - 不回溯阻擋既有已過帳傳票（只在 `post` 當下檢查）。
