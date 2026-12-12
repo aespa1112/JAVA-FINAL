@@ -272,7 +272,8 @@ public class RetentionPolicyService {
 
     /**
      * 登記某會計年度的決算程序辦理終了日（實際股東常會承認財務報表之日）。
-     * 決算程序不可能在該會計年度終了前完成，故終了日必須晚於該年 12 月 31 日。
+     * 決算程序不可能在該會計年度終了前完成，故終了日不得早於該年 12 月 31 日
+     * （12 月 31 日當日可接受，與 {@link #recordAnnualClosingCompletion} 同一規則）。
      *
      * <p>P0-05 舊 API 封堵：本方法現為正式寫入路徑，僅 CHECKER 可呼叫
      * （以 {@link SessionContext#requireOperatorRole} 強制，與
@@ -285,8 +286,8 @@ public class RetentionPolicyService {
         if (closingCompletedDate == null) {
             throw new BusinessException("決算程序終了日不可為空");
         }
-        if (!closingCompletedDate.isAfter(RetentionPolicy.fiscalYearEnd(fiscalYear))) {
-            throw new BusinessException("決算程序終了日必須晚於會計年度終了日 "
+        if (closingCompletedDate.isBefore(RetentionPolicy.fiscalYearEnd(fiscalYear))) {
+            throw new BusinessException("決算程序終了日不得早於會計年度終了日 "
                     + RetentionPolicy.fiscalYearEnd(fiscalYear) + "，實際為: " + closingCompletedDate);
         }
         if (operator == null || operator.isBlank()) {
@@ -324,7 +325,7 @@ public class RetentionPolicyService {
      * 僅 CHECKER 可登錄；已登錄之年度不得直接覆寫或縮短（須走
      * {@link #correctAnnualClosingCompletion} 並留存原因）；該年度仍有未結年結事項時拒絕。
      * 完成日不得早於該會計年度終了日（12 月 31 日當日可接受，與 r13 一致；
-     * 與 {@link #setClosingCompletionDate} 的嚴格晚於 12/31 不同）。
+     * 與 {@link #setClosingCompletionDate} 同一規則）。
      */
     public void recordAnnualClosingCompletion(int fiscalYear, LocalDate completionDate, String operator) {
         String norm = SessionContext.resolveOperator(operator);

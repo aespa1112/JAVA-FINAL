@@ -103,10 +103,13 @@ public class YearEndReversalService {
     /**
      * 確認反結（須在門面開啟的交易內呼叫）。
      * {@code normRev} 為已解析之審核人（CHECKER）。
+     * {@code exceptionReason} 為登帳期限例外理由（P1-04）：沖銷傳票日期為
+     * 該年度 12 月 31 日，確認反結延遲至次年逾兩個月時，CHECKER 須附理由
+     * 方可過帳，理由由 {@code VoucherService.post} 寫入審計紀錄。
      *
      * @return 已過帳之反結沖銷傳票 ID
      */
-    public long confirmReopenYear(Connection conn, int year, String normRev) throws SQLException {
+    public long confirmReopenYear(Connection conn, int year, String normRev, String exceptionReason) throws SQLException {
         YearEndClosingRecord draft = stateMachine.findReopenDraft(conn, year);
         if (draft == null) {
             String latestStatus = stateMachine.findLatestStatus(conn, year);
@@ -132,7 +135,7 @@ public class YearEndReversalService {
                 .orElseThrow(() -> new BusinessException("沖銷傳票不存在 ID " + revVoucherId));
 
         if (!rv.isPosted()) {
-            voucherService.post(conn, revVoucherId, normRev);
+            voucherService.post(conn, revVoucherId, normRev, exceptionReason);
         }
 
         Voucher checked = voucherDao.findById(conn, revVoucherId)

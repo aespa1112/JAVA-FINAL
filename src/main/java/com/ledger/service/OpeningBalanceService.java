@@ -119,8 +119,24 @@ public class OpeningBalanceService {
      * 審核過帳期初餘額草稿（CHECKER 專用，且不得為制單人）。
      * 僅接受標記 [OPENING BALANCE] 的 DRAFT 傳票；過帳規則（CHECKER 白名單、
      * maker != checker、借貸平衡）由 {@link VoucherService#post} 執行。
+     *
+     * <p>登帳期限（P1-04）：期初傳票日期逾兩個月期限時，本方法不再以固定
+     * 字串理由默默滿足例外；CHECKER 須改用
+     * {@link #postOpeningBalance(long, String, String)} 明確提供例外理由，
+     * 理由寫入審計紀錄後方可過帳。</p>
      */
     public void postOpeningBalance(long voucherId, String reviewer) {
+        postOpeningBalance(voucherId, reviewer, null);
+    }
+
+    /**
+     * 審核過帳期初餘額草稿，附例外理由（P1-04 登帳期限／P0-02 附件規則）。
+     * 期初傳票日期逾兩個月登帳期限時（例如年初建置、年中才審核過帳），
+     * CHECKER 須提供例外理由，理由寫入審計紀錄（與
+     * {@code VoucherService.post} 例外行為一致）；無理由時逾期期初傳票
+     * 將被拒絕，不再以固定理由自動放行。
+     */
+    public void postOpeningBalance(long voucherId, String reviewer, String exceptionReason) {
         String norm = SessionContext.resolveOperator(reviewer);
         SessionContext.requireOperatorRole(norm, OperatorRole.CHECKER);
         try (Connection conn = DbManager.get()) {
@@ -132,8 +148,9 @@ public class OpeningBalanceService {
                 if (!voucher.summary().contains("[OPENING BALANCE]")) {
                     throw new BusinessException("傳票 " + voucher.voucherNo() + " 非期初餘額傳票，不得以期初流程過帳");
                 }
-                // 期初餘額匯入屬系統初始建置，非遲延登帳：以 CHECKER 例外理由過帳（P1-04）。
-                voucherService.post(conn, voucherId, norm, "期初餘額匯入");
+                // 登帳期限例外理由由 CHECKER 明確提供並留審計紀錄；
+                // 不再以固定字串「期初餘額匯入」默默滿足例外而無審查（P1-04）。
+                voucherService.post(conn, voucherId, norm, exceptionReason);
                 auditDao.log(conn, "OPENING_BALANCE_POSTED", "vouchers", voucherId, norm, "DRAFT", "POSTED");
                 conn.commit();
             } catch (Exception e) {

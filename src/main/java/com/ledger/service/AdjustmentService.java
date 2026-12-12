@@ -528,7 +528,17 @@ return voucherService.createDraft(requireDate(voucherDate), summary, maker, entr
 
 /** 由 CHECKER 過帳一張調整分錄草稿（職責分離：制單人不得自行過帳）。 */
 public void postAdjustment(long voucherId, String checker) {
-voucherService.post(voucherId, checker);
+postAdjustment(voucherId, checker, null);
+}
+
+/**
+* 由 CHECKER 過帳一張調整分錄草稿，附例外理由（P1-04 登帳期限／P0-02 附件規則）。
+* 調整分錄日期逾兩個月登帳期限時，CHECKER 須提供例外理由方可過帳，
+* 理由寫入審計紀錄（與 {@code VoucherService.post} 例外行為一致）；
+* 無理由時逾期調整分錄將被拒絕，不再硬擋而無例外通道。
+*/
+public void postAdjustment(long voucherId, String checker, String exceptionReason) {
+voucherService.post(voucherId, checker, exceptionReason);
 }
 
 // =========================================================================

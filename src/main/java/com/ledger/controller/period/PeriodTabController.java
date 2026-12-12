@@ -125,6 +125,22 @@ host.showError("反結帳失敗", e.getMessage());
 }
 }
 
+/**
+* 例外核准理由輸入（P1-04 登帳期限）：比照傳票分頁過帳流程，
+* 理由將寫入審計紀錄；取消或空白時回傳 empty。
+*/
+private Optional<String> promptExceptionReason(String headerMessage) {
+TextInputDialog reasonDialog = new TextInputDialog();
+reasonDialog.setTitle("例外核准");
+reasonDialog.setHeaderText(headerMessage);
+reasonDialog.setContentText("例外理由（將寫入審計紀錄）:");
+Optional<String> input = reasonDialog.showAndWait();
+if (input.isEmpty() || input.get().isBlank()) {
+return Optional.empty();
+}
+return Optional.of(input.get().trim());
+}
+
 @FXML
 public void onYearEndClose() {
 String sessionUser = SessionContext.isLoggedIn()? SessionContext.getUser(): host.getOperator();
@@ -147,8 +163,17 @@ if (sr == OperatorRole.MAKER) {
 long draftId = yearEndClosingService.createYearEndDraft(year, sessionUser);
 host.showInfo("年度結帳草稿已建立", "已成功建立 " + year + " 年度結帳草稿（傳票 ID: " + draftId + "）。\n狀態已持久化為 DRAFT。\n依內控職責分離原則，請由審核會計師（CHECKER）登入系統審核並過帳。");
 } else {
+try {
 long postedId = yearEndClosingService.reviewAndPostYearEnd(year, sessionUser);
 host.showInfo("年度結帳完成", year + " 年度結帳傳票（ID: " + postedId + "）已審核過帳！\n全年度（1～12月）期間已全數鎖定（CLOSED）。");
+} catch (Exception ex) {
+// 結帳傳票逾兩個月登帳期限：提示 CHECKER 輸入例外理由後以例外核准重試一次（P1-04）。
+if (ex.getMessage() == null || !ex.getMessage().contains("例外理由")) throw ex;
+Optional<String> reason = promptExceptionReason(ex.getMessage());
+if (reason.isEmpty()) { host.showWarn("提示", "未填寫例外理由，年度結帳已取消。"); return; }
+long postedId = yearEndClosingService.reviewAndPostYearEnd(year, sessionUser, reason.get());
+host.showInfo("年度結帳完成（例外核准）", year + " 年度結帳傳票（ID: " + postedId + "）已審核過帳！\n全年度（1～12月）期間已全數鎖定（CLOSED）。\n例外理由已寫入審計紀錄。");
+}
 }
 loadPeriods();
 host.refreshVouchers();
@@ -195,8 +220,17 @@ confirm.setHeaderText("已存在 " + year + " 年度待審核之紅字沖銷草�
 confirm.setContentText("是否以目前登入之會計師（" + sessionUser + "）完成審核過帳並解鎖該年度期間？");
 var res = confirm.showAndWait();
 if (res.isPresent() && res.get() == ButtonType.OK) {
+try {
 long revId = yearEndClosingService.confirmReopenYear(year, sessionUser);
 host.showInfo("年度反結帳完成", year + " 年反結沖銷傳票（ID: " + revId + "）已過帳！\n該年度期間已重新開放（OPEN）。");
+} catch (Exception ex) {
+// 沖銷傳票逾兩個月登帳期限：提示 CHECKER 輸入例外理由後以例外核准重試一次（P1-04）。
+if (ex.getMessage() == null || !ex.getMessage().contains("例外理由")) throw ex;
+Optional<String> reason = promptExceptionReason(ex.getMessage());
+if (reason.isEmpty()) { host.showWarn("提示", "未填寫例外理由，年度反結帳已取消。"); return; }
+long revId = yearEndClosingService.confirmReopenYear(year, sessionUser, reason.get());
+host.showInfo("年度反結帳完成（例外核准）", year + " 年反結沖銷傳票（ID: " + revId + "）已過帳！\n該年度期間已重新開放（OPEN）。\n例外理由已寫入審計紀錄。");
+}
 loadPeriods();
 host.refreshVouchers();
 host.refreshAudits();

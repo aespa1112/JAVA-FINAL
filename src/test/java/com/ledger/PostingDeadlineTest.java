@@ -10,7 +10,11 @@ import com.ledger.exception.BusinessException;
 import com.ledger.model.Account;
 import com.ledger.model.Voucher;
 import com.ledger.model.VoucherEntry;
+import com.ledger.service.AdjustmentService;
+import com.ledger.service.ClosingService;
+import com.ledger.service.OpeningBalanceService;
 import com.ledger.service.VoucherService;
+import com.ledger.service.YearEndClosingService;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -62,6 +66,7 @@ public class PostingDeadlineTest {
 
     @AfterEach
     void tearDown() {
+        VoucherService.todayOverrideForTest = null;
         SessionContext.clear();
         DbManager.closeCurrent();
     }
@@ -167,5 +172,133 @@ public class PostingDeadlineTest {
         BusinessException blocked = assertThrows(BusinessException.class,
                 () -> voucherService.post(recent.id(), "Bob"));
         assertTrue(blocked.getMessage().contains("兩個月"), blocked.getMessage());
+    }
+
+    // ---------- A2：調整／年結／期初路徑的例外通道 ----------
+
+    private VoucherEntry entry(String accountCode, String debitStr, String creditStr) throws SQLException {
+        Account acc = accountDao.findByCode(accountCode).orElseThrow();
+        return new VoucherEntry(0, acc.id(), "測試分錄",
+                new BigDecimal(debitStr), new BigDecimal(creditStr));
+    }
+
+    /** 2026 年 11 月收入／費用各一筆並過帳（期限內），供年結路徑測試。 */
+    private void postRevenueExpense2026() throws SQLException {
+        Voucher rev = voucherService.createDraft("2026-11-05", "銷貨收入", "Amy", List.of(
+                entry("1101", "1000.00", "0"), entry("4101", "0", "1000.00")));
+        voucherService.post(rev.id(), "Bob");
+        Voucher exp = voucherService.createDraft("2026-11-06", "銷貨成本", "Amy", List.of(
+                entry("5101", "400.00", "0"), entry("1101", "0", "400.00")));
+        voucherService.post(exp.id(), "Bob");
+    }
+
+    private void closeMonths1to11(int year) throws SQLException {
+        FiscalPeriodDao periodDao = new FiscalPeriodDao();
+        try (Connection conn = DbManager.get()) {
+            for (int m = 1; m <= 12; m++) {
+                periodDao.getOrCreate(conn, year, m);
+            }
+        }
+        ClosingService closingService = new ClosingService(periodDao, new AuditDao());
+        for (int m = 1; m <= 11; m++) {
+            closingService.closePeriod(year, m, "Bob");
+        }
+    }
+
+    @Test
+    @DisplayName("PD-07: 調整分錄逾期無例外理由被擋；CHECKER 附理由放行並留稽核")
+    void testPd07_AdjustmentOverdueExceptionChannel() throws SQLException {
+        AdjustmentService adjustmentService = new AdjustmentService(voucherService, accountDao);
+        String overdue = LocalDate.now().minusMonths(3).toString();
+        Voucher adj = adjustmentService.createAccruedExpenseDraft(
+                overdue, "Amy", "5101", "2122", 50_000L, "逾期應計費用");
+
+        BusinessException blocked = assertThrows(BusinessException.class,
+                () -> adjustmentService.postAdjustment(adj.id(), "Bob"));
+        assertTrue(blocked.getMessage().contains("兩個月"), blocked.getMessage());
+        assertTrue(voucherDao.findById(adj.id()).orElseThrow().isDraft(), "被擋後仍為草稿");
+
+        adjustmentService.postAdjustment(adj.id(), "Bob", "供應商發票遲到，經核准補登調整");
+        assertTrue(voucherDao.findById(adj.id()).orElseThrow().isPosted());
+        Optional<String> detail = auditDetail("POST_DEADLINE_EXCEPTION", adj.id());
+        assertTrue(detail.isPresent(), "例外過帳應寫入 POST_DEADLINE_EXCEPTION 審計紀錄");
+        assertTrue(detail.get().contains("供應商發票遲到"), detail.get());
+    }
+
+    @Test
+    @DisplayName("PD-08: 年結審核逾期無例外理由被擋；CHECKER 附理由放行並留稽核")
+    void testPd08_YearEndCloseOverdueExceptionChannel() throws SQLException {
+        int year = 2026;
+        postRevenueExpense2026();
+        closeMonths1to11(year);
+        YearEndClosingService ye = new YearEndClosingService();
+        long draftId = ye.createYearEndDraft(year, "Amy");
+
+        // 結帳傳票日期固定為 2026-12-31；模擬結帳作業延遲至次年 5 月才審核（逾兩個月）。
+        VoucherService.todayOverrideForTest = LocalDate.of(2027, 5, 1);
+        try {
+            BusinessException blocked = assertThrows(BusinessException.class,
+                    () -> ye.reviewAndPostYearEnd(year, "Bob"));
+            assertTrue(blocked.getMessage().contains("兩個月"), blocked.getMessage());
+            assertTrue(voucherDao.findById(draftId).orElseThrow().isDraft(), "被擋後結帳傳票仍為草稿");
+
+            long postedId = ye.reviewAndPostYearEnd(year, "Bob", "年結作業延遲，經核准補登");
+            assertEquals(draftId, postedId);
+            assertTrue(voucherDao.findById(draftId).orElseThrow().isPosted());
+            Optional<String> detail = auditDetail("POST_DEADLINE_EXCEPTION", draftId);
+            assertTrue(detail.isPresent(), "例外過帳應寫入 POST_DEADLINE_EXCEPTION 審計紀錄");
+            assertTrue(detail.get().contains("年結作業延遲"), detail.get());
+        } finally {
+            VoucherService.todayOverrideForTest = null;
+        }
+    }
+
+    @Test
+    @DisplayName("PD-09: 反結確認逾期無例外理由被擋；CHECKER 附理由放行並留稽核")
+    void testPd09_YearEndReopenOverdueExceptionChannel() throws SQLException {
+        int year = 2026;
+        postRevenueExpense2026();
+        closeMonths1to11(year);
+        YearEndClosingService ye = new YearEndClosingService();
+        ye.closeYear(year, "Amy", "Bob");
+        long revDraftId = ye.initiateReopenYear(year, "Bob", "帳務更正");
+
+        // 沖銷傳票日期固定為 2026-12-31；模擬反結確認延遲至次年 5 月（逾兩個月）。
+        VoucherService.todayOverrideForTest = LocalDate.of(2027, 5, 1);
+        try {
+            BusinessException blocked = assertThrows(BusinessException.class,
+                    () -> ye.confirmReopenYear(year, "David"));
+            assertTrue(blocked.getMessage().contains("兩個月"), blocked.getMessage());
+            assertTrue(voucherDao.findById(revDraftId).orElseThrow().isDraft(), "被擋後沖銷傳票仍為草稿");
+
+            long revId = ye.confirmReopenYear(year, "David", "反結確認延遲，經核准補登");
+            assertEquals(revDraftId, revId);
+            assertTrue(voucherDao.findById(revDraftId).orElseThrow().isPosted());
+            Optional<String> detail = auditDetail("POST_DEADLINE_EXCEPTION", revDraftId);
+            assertTrue(detail.isPresent(), "例外過帳應寫入 POST_DEADLINE_EXCEPTION 審計紀錄");
+            assertTrue(detail.get().contains("反結確認延遲"), detail.get());
+        } finally {
+            VoucherService.todayOverrideForTest = null;
+        }
+    }
+
+    @Test
+    @DisplayName("PD-10: 期初餘額逾期不再以固定理由自動放行；CHECKER 附理由才可過帳並留稽核")
+    void testPd10_OpeningBalanceOverdueRequiresExplicitReason() throws SQLException {
+        OpeningBalanceService opening = new OpeningBalanceService();
+        long id = opening.importOpening("2026-01-01", List.of(
+                new OpeningBalanceService.OpeningLine("1101", 10_000_000L, 0, "期初現金"),
+                new OpeningBalanceService.OpeningLine("3101", 0, 10_000_000L, "期初股本")), "Amy");
+
+        BusinessException blocked = assertThrows(BusinessException.class,
+                () -> opening.postOpeningBalance(id, "Bob"));
+        assertTrue(blocked.getMessage().contains("兩個月"), blocked.getMessage());
+        assertTrue(voucherDao.findById(id).orElseThrow().isDraft(), "被擋後期初傳票仍為草稿");
+
+        opening.postOpeningBalance(id, "Bob", "系統上線期初建置，經核准補登");
+        assertTrue(voucherDao.findById(id).orElseThrow().isPosted());
+        Optional<String> detail = auditDetail("POST_DEADLINE_EXCEPTION", id);
+        assertTrue(detail.isPresent(), "例外過帳應寫入 POST_DEADLINE_EXCEPTION 審計紀錄");
+        assertTrue(detail.get().contains("系統上線期初建置"), detail.get());
     }
 }

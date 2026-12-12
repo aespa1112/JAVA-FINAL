@@ -216,6 +216,27 @@ public class VoucherService implements VoucherCommandService {
     public static final LocalDate POSTING_DEADLINE_EFFECTIVE_DATE = LocalDate.of(2026, 1, 1);
 
     /**
+     * 測試專用「今天」覆寫（登帳期限判定基準日）。僅在測試模式
+     * （{@link SessionContext#isTestMode()}，即 ledger.test／LEDGER_ENV=TEST）
+     * 下生效，正式環境一律忽略、永遠以 {@code LocalDate.now()} 判定，
+     * 不得用來繞過期限檢查。用途：年結／反結傳票日期固定為該年度 12 月 31 日，
+     * 「結帳作業延遲至次年逾兩個月才過帳」的逾期情境在真實日期到達前
+     * 無法以公開 API 構造，測試以此模擬時間經過。與
+     * {@code YearEndClosingService.simulateFailure*} 故障注入標記同一慣例；
+     * 測試用畢必須還原為 {@code null}，避免污染同 JVM 後續測試。
+     */
+    public static volatile LocalDate todayOverrideForTest = null;
+
+    /** 登帳期限判定的基準日「今天」；測試模式下可被 {@link #todayOverrideForTest} 覆寫。 */
+    static LocalDate today() {
+        LocalDate override = todayOverrideForTest;
+        if (override != null && SessionContext.isTestMode()) {
+            return override;
+        }
+        return LocalDate.now();
+    }
+
+    /**
      * 傳票日期是否已逾兩個月登帳期限（僅計「過去」逾期的情形）。
      * 判定：voucherDate 早於 asOf 往前推兩個月之日（嚴格小於 asOf.minusMonths(2)）。
      * 未來日期不視為逾期（法條針對「遲延登帳」，非未來日期）；恰滿兩個月當日不逾期。
@@ -234,7 +255,7 @@ public class VoucherService implements VoucherCommandService {
 
     /** 以今天為基準日的逾期警告訊息；未逾期時回傳空 Optional。 */
     public static Optional<String> postingDeadlineWarning(String voucherDate) {
-        return postingDeadlineWarning(voucherDate, LocalDate.now());
+        return postingDeadlineWarning(voucherDate, today());
     }
 
     /** 供測試指定基準日的逾期警告訊息；未逾期時回傳空 Optional。 */
@@ -690,7 +711,7 @@ public class VoucherService implements VoucherCommandService {
 
             // P1-04 登帳期限（商會法第 34 條）：傳票日期距今天超過兩個月者阻擋過帳；
             // CHECKER 填寫例外理由可核准（理由寫入審計紀錄）。不回溯既有已過帳傳票。
-            if (isOverdueForPosting(voucher.voucherDate(), LocalDate.now())) {
+            if (isOverdueForPosting(voucher.voucherDate(), today())) {
                 if (normExceptionReason == null || normExceptionReason.isEmpty()) {
                     throw new BusinessException(
                             "拒絕過帳：傳票 " + voucher.voucherNo() + " 日期 " + voucher.voucherDate()

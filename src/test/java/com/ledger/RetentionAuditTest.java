@@ -325,12 +325,15 @@ public class RetentionAuditTest {
     }
 
     @Test
-    @DisplayName("C09c: 決算終了日不得早於或等於該年 12 月 31 日")
+    @DisplayName("C09c: 決算終了日不得早於該年 12 月 31 日（12/31 當日可接受，與新 API 統一）")
     void testC09c_InvalidClosingCompletionDateRejected() {
         assertThrows(BusinessException.class, () ->
-                retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 31), "Bob"));
+                retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 30), "Bob"));
         assertThrows(BusinessException.class, () ->
                 retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 6, 30), "Bob"));
+        // A3 統一後 12/31 當日可接受（原舊 API 嚴格晚於 12/31 規則已廢止）。
+        retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 31), "Bob");
+        assertEquals(LocalDate.of(2025, 12, 31), retentionService.getClosingCompletionDate(2025));
     }
 
     // ---------- 4. 審計雜湊鏈 ----------

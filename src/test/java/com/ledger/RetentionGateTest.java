@@ -246,13 +246,41 @@ public class RetentionGateTest {
     }
 
     @Test
-    @DisplayName("G07: setClosingCompletionDate 日期規則不變（不得早於或等於 12/31）")
-    void testG07_SetClosingDateInvalidDateStillRejected() {
+    @DisplayName("G07: setClosingCompletionDate 日期規則與新 API 統一（不得早於 12/31，12/31 當日可接受）")
+    void testG07_SetClosingDateUnifiedRule() {
+        // 12/30 早於年度終了日：拒絕，且未登錄。
         assertThrows(BusinessException.class, () ->
-                retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 31), "Bob"));
+                retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 30), "Bob"));
         assertThrows(BusinessException.class, () ->
                 retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 6, 30), "Bob"));
         assertFalse(retentionService.isClosingCompletionDateRegistered(2025));
+
+        // 12/31 當日：A3 統一後與 recordAnnualClosingCompletion 一致，可接受。
+        retentionService.setClosingCompletionDate(2025, LocalDate.of(2025, 12, 31), "Bob");
+        assertTrue(retentionService.isClosingCompletionDateRegistered(2025));
+        assertEquals(LocalDate.of(2025, 12, 31), retentionService.getClosingCompletionDate(2025));
+    }
+
+    @Test
+    @DisplayName("G11: 新舊 API 日期邊界一致（12/30 拒絕、12/31 接受、次年 1/1 接受）")
+    void testG11_ClosingDateBoundaryConsistentAcrossApis() {
+        // 舊 API：12/30 拒絕、12/31 接受。
+        assertThrows(BusinessException.class, () ->
+                retentionService.setClosingCompletionDate(2024, LocalDate.of(2024, 12, 30), "Bob"));
+        retentionService.setClosingCompletionDate(2024, LocalDate.of(2024, 12, 31), "Bob");
+        assertEquals(LocalDate.of(2024, 12, 31), retentionService.getClosingCompletionDate(2024));
+
+        // 新 API：12/30 拒絕、12/31 接受。
+        assertThrows(BusinessException.class, () ->
+                retentionService.recordAnnualClosingCompletion(2023, LocalDate.of(2023, 12, 30), "Bob"));
+        retentionService.recordAnnualClosingCompletion(2023, LocalDate.of(2023, 12, 31), "Bob");
+        assertEquals(LocalDate.of(2023, 12, 31), retentionService.getClosingCompletionDate(2023));
+
+        // 次年 1/1：兩個 API 皆接受。
+        retentionService.setClosingCompletionDate(2022, LocalDate.of(2023, 1, 1), "Bob");
+        assertEquals(LocalDate.of(2023, 1, 1), retentionService.getClosingCompletionDate(2022));
+        retentionService.recordAnnualClosingCompletion(2021, LocalDate.of(2022, 1, 1), "Bob");
+        assertEquals(LocalDate.of(2022, 1, 1), retentionService.getClosingCompletionDate(2021));
     }
 
     // ---------- 3. 登記前未結檢查擴大：DRAFT 草稿傳票阻擋登記 ----------
