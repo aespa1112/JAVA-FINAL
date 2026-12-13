@@ -361,4 +361,127 @@ public class VoucherFieldsTest {
         attachmentService.voidAttachment(att2.id(), "繕寫錯誤重開", "Bob");
         assertEquals("VOID", attachmentService.listByVoucher(posted.id()).get(0).status());
     }
+
+    // ------------------------------------------------------------------
+    // VF-12：公司名稱逐張快照（E1／E2）
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("VF-12: 建立傳票快照公司名稱，公司改名不影響舊傳票；未設定只警告不擋")
+    void testVF12_CompanyNameSnapshot() throws Exception {
+        String today = LocalDate.now().toString();
+
+        // 未設定：警告存在、建立不被阻擋、快照為空、警告寫入審計
+        assertTrue(voucherService.companyNameWarning().isPresent(), "未設定應有警告");
+        Voucher noName = voucherService.createDraft(today, "VF12 未設定公司名稱", VoucherKind.TRANSFER, "Amy",
+                List.of(entry("1101", "1000.00", "0"), entry("4101", "0", "1000.00")));
+        assertEquals("", noName.companyName(), "未設定時快照為空字串");
+        assertTrue(auditHas("COMPANY_NAME_MISSING_WARNING", noName.id()), "警告應寫入審計");
+
+        // 設定後建立：快照帶入、無警告
+        voucherService.setCompanyName("甲公司股份有限公司", "Bob");
+        assertTrue(voucherService.companyNameWarning().isEmpty(), "已設定不應警告");
+        Voucher withName = voucherService.createDraft(today, "VF12 已設定公司名稱", VoucherKind.RECEIPT, "Amy",
+                List.of(entry("1101", "2000.00", "0"), entry("4101", "0", "2000.00")));
+        assertEquals("甲公司股份有限公司", withName.companyName());
+        assertEquals("甲公司股份有限公司",
+                voucherDao.findById(withName.id()).orElseThrow().companyName(), "DAO 讀回快照");
+
+        // 公司改名後：舊傳票快照不變，新傳票用新名稱
+        voucherService.setCompanyName("乙公司股份有限公司", "Bob");
+        assertEquals("甲公司股份有限公司",
+                voucherDao.findById(withName.id()).orElseThrow().companyName(), "改名不影響舊傳票");
+        Voucher renamed = voucherService.createDraft(today, "VF12 改名後", VoucherKind.PAYMENT, "Amy",
+                List.of(entry("1101", "3000.00", "0"), entry("4101", "0", "3000.00")));
+        assertEquals("乙公司股份有限公司", renamed.companyName());
+    }
+
+    // ------------------------------------------------------------------
+    // VF-13：voucher_type 貫穿 Model／DAO 查詢（E3）
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("VF-13: voucher_type 進 Model／DAO 讀寫與查詢過濾，傳票種類並存")
+    void testVF13_VoucherTypeThroughDao() throws Exception {
+        String today = LocalDate.now().toString();
+        voucherService.setCompanyName("丙公司", "Bob");
+        Voucher normal = voucherService.createDraft(today, "VF13 一般傳票", VoucherKind.RECEIPT, "Amy",
+                List.of(entry("1101", "1000.00", "0"), entry("4101", "0", "1000.00")));
+        assertEquals("NORMAL", normal.voucherType());
+        assertEquals("收款傳票", normal.voucherName());
+
+        // 模擬年結傳票（內部類型由年結流程寫入；此處直接標記草稿驗證 DAO 貫穿）
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE vouchers SET voucher_type = 'YEAR_END_CLOSE' WHERE id = ?")) {
+            ps.setLong(1, normal.id());
+            ps.executeUpdate();
+        }
+        Voucher reloaded = voucherDao.findById(normal.id()).orElseThrow();
+        assertEquals("YEAR_END_CLOSE", reloaded.voucherType(), "DAO 讀回 voucher_type");
+        assertEquals("收款傳票", reloaded.voucherName(), "種類名稱與內部類型並存");
+        assertEquals("丙公司", reloaded.companyName());
+
+        try (Connection conn = DbManager.get()) {
+            List<Voucher> closes = voucherDao.findAll(conn, null, null, null, null, "YEAR_END_CLOSE");
+            assertEquals(1, closes.size(), "以 voucher_type 過濾應只回年結傳票");
+            assertEquals(normal.id(), closes.get(0).id());
+            List<Voucher> normals = voucherDao.findAll(conn, null, null, null, null, "NORMAL");
+            assertTrue(normals.stream().noneMatch(v -> v.id().equals(normal.id())),
+                    "NORMAL 過濾不應含年結傳票");
+        }
+        assertEquals("NORMAL", Voucher.normalizeVoucherType("bogus"), "未知類型正規化為 NORMAL");
+        assertEquals("NORMAL", Voucher.normalizeVoucherType(null));
+    }
+
+    // ------------------------------------------------------------------
+    // VF-14：批次匯出（E4）
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("VF-14: 批次匯出 CSV／xlsx 含公司名稱快照、種類、voucher_type，公式注入防護")
+    void testVF14_BatchExport() throws Exception {
+        voucherService.setCompanyName("丁公司股份有限公司", "Bob");
+        String today = LocalDate.now().toString();
+        String yesterday = LocalDate.now().minusDays(1).toString();
+        voucherService.createDraft(yesterday, "VF14 收款", VoucherKind.RECEIPT, "Amy",
+                List.of(memoEntry("1101", "=2+2 公式注入測試", "1000.00", "0"),
+                        entry("4101", "0", "1000.00")));
+        voucherService.createDraft(today, "VF14 付款", VoucherKind.PAYMENT, "Amy",
+                List.of(entry("5101", "500.00", "0"), entry("1101", "0", "500.00")));
+        // 區間外傳票不應入檔
+        voucherService.createDraft(LocalDate.now().minusDays(40).toString(), "VF14 區間外",
+                VoucherKind.TRANSFER, "Amy",
+                List.of(entry("1101", "100.00", "0"), entry("4101", "0", "100.00")));
+
+        VoucherExportService exportService = new VoucherExportService(voucherDao, voucherService);
+        Path csv = tempDir.resolve("batch.csv");
+        int count = exportService.exportVouchersCsv(yesterday, today, csv);
+        assertEquals(2, count, "區間內應匯出 2 張");
+        String csvText = Files.readString(csv);
+        assertTrue(csvText.contains("丁公司股份有限公司"), "CSV 應含公司名稱快照");
+        assertTrue(csvText.contains("收款傳票") && csvText.contains("付款傳票"), "CSV 應含傳票種類");
+        assertTrue(csvText.contains("NORMAL"), "CSV 應含 voucher_type");
+        assertTrue(csvText.contains("公司名稱") && csvText.contains("傳票類型"), "CSV 應含表頭列");
+        assertFalse(csvText.contains("VF14 區間外"), "區間外傳票不應入檔");
+        assertTrue(csvText.contains("\t=2+2"), "公式注入應以 tab 前綴中和");
+
+        Path xlsx = tempDir.resolve("batch.xlsx");
+        assertEquals(2, exportService.exportVouchersXlsx(yesterday, today, xlsx));
+        try (Workbook wb = WorkbookFactory.create(xlsx.toFile())) {
+            var sheet = wb.getSheetAt(0);
+            StringBuilder all = new StringBuilder();
+            sheet.forEach(row -> row.forEach(cell -> all.append(cell.toString()).append("|")));
+            assertTrue(all.toString().contains("丁公司股份有限公司"), "xlsx 應含公司名稱快照");
+            assertTrue(all.toString().contains("NORMAL"), "xlsx 應含 voucher_type");
+            assertTrue(all.toString().contains("'=2+2"), "xlsx 公式注入應以單引號中和");
+        }
+
+        // 空區間：回傳 0、檔案僅含表頭；不合法區間拒絕
+        Path empty = tempDir.resolve("empty.csv");
+        assertEquals(0, exportService.exportVouchersCsv("2020-01-01", "2020-01-31", empty));
+        assertTrue(Files.readString(empty).contains("公司名稱"));
+        assertThrows(BusinessException.class,
+                () -> exportService.exportVouchersCsv(today, yesterday, tempDir.resolve("bad.csv")));
+    }
 }

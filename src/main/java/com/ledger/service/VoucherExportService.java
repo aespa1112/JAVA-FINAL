@@ -26,19 +26,26 @@ import org.apache.poi.xssf.streaming.SXSSFSheet;
 import org.apache.poi.xssf.streaming.SXSSFWorkbook;
 
 /**
- * 傳票列印／匯出（商業會計處理準則第 6 條：記帳憑證應載明商業名稱、
+ * 傳票匯出（商業會計處理準則第 6 條：記帳憑證應載明商業名稱、
  * 憑證種類名稱、日期、編號、會計項目、摘要、金額及簽核人員）。
  *
- * <p>表頭帶出商業名稱、傳票名稱、日期、傳票號碼、會計項目、摘要、金額、
- * 制單／審核／核准人。公式注入防護沿用 {@code ReportService} 模式：
- * CSV 以 tab 前綴中和 {@code =、+、-、@} 開頭文字並加引號；
- * xlsx 一律以 STRING 儲存格寫入文字、危險開頭加單引號，永不建立公式儲存格。</p>
+ * <p>單張匯出與批次匯出（E4：依日期區間，表頭列加明細列同一檔案）共用
+ * 列建構與公式注入防護。商業名稱採逐張傳票快照（E1，v11
+ * vouchers.company_name），不以目前 system_meta 設定回填舊傳票；
+ * 快照為空時如實顯示未設定。列印與簽名圖檔本批不做（延後，見
+ * docs/voucher-fields-note.md）。</p>
+ *
+ * <p>公式注入防護沿用 {@code ReportService} 模式：CSV 以 tab 前綴中和
+ * {@code =、+、-、@} 開頭文字並加引號；xlsx 一律以 STRING 儲存格寫入
+ * 文字、危險開頭加單引號，永不建立公式儲存格。xlsx 以 SXSSF 串流寫入
+ * （C5），先寫暫存檔再原子移動。</p>
  */
 public class VoucherExportService {
 
     private static final String[] HEADERS = {
-            "傳票號碼", "傳票日期", "傳票名稱", "科目代碼", "科目名稱",
-            "摘要", "借方金額", "貸方金額", "制單人", "審核人", "核准人"
+            "公司名稱", "傳票號碼", "傳票日期", "傳票名稱", "傳票類型", "狀態",
+            "科目代碼", "科目名稱", "摘要", "借方金額", "貸方金額",
+            "制單人", "審核人", "核准人"
     };
 
     private final VoucherDao voucherDao;
@@ -56,10 +63,51 @@ public class VoucherExportService {
     /** 匯出一張傳票為 CSV（UTF-8，含 BOM 以利 Excel 直接開啟）。 */
     public void exportVoucherCsv(long voucherId, Path targetFile) throws IOException {
         Voucher voucher = loadVoucher(voucherId);
-        List<Object[]> rows = buildRows(voucher);
+        writeCsv(List.of(
+                "商業名稱：" + displayCompanyName(voucher),
+                "傳票：" + voucher.voucherNo() + "（" + voucher.voucherName() + "）"),
+                buildRows(voucher), targetFile);
+    }
+
+    /**
+     * 批次匯出日期區間內傳票為單一 CSV（E4）：表頭列加明細列同一檔案，
+     * 每列帶公司名稱快照、傳票名稱與 voucher_type。區間含起訖日；
+     * 無傳票時仍產生僅含表頭的檔案並回傳 0，由 UI 告知使用者。
+     *
+     * @return 匯出的傳票張數
+     */
+    public int exportVouchersCsv(String startDate, String endDate, Path targetFile) throws IOException {
+        List<Voucher> vouchers = loadVouchersInRange(startDate, endDate);
+        List<Object[]> rows = new ArrayList<>();
+        for (Voucher v : vouchers) {
+            rows.addAll(buildRows(v));
+        }
+        writeCsv(List.of("傳票批次匯出", "日期區間：" + startDate + " 至 " + endDate
+                + "，共 " + vouchers.size() + " 張"), rows, targetFile);
+        return vouchers.size();
+    }
+
+    /**
+     * 批次匯出日期區間內傳票為單一 xlsx（E4，SXSSF 串流）。
+     *
+     * @return 匯出的傳票張數
+     */
+    public int exportVouchersXlsx(String startDate, String endDate, Path targetFile) throws IOException {
+        List<Voucher> vouchers = loadVouchersInRange(startDate, endDate);
+        List<Object[]> rows = new ArrayList<>();
+        for (Voucher v : vouchers) {
+            rows.addAll(buildRows(v));
+        }
+        writeXlsx(List.of("傳票批次匯出", "日期區間：" + startDate + " 至 " + endDate
+                + "，共 " + vouchers.size() + " 張"), rows, targetFile);
+        return vouchers.size();
+    }
+
+    private void writeCsv(List<String> titleLines, List<Object[]> rows, Path targetFile) throws IOException {
         StringBuilder sb = new StringBuilder();
-        sb.append(escapeCsv("商業名稱：" + voucherService.getCompanyName())).append("\n");
-        sb.append(escapeCsv("傳票：" + voucher.voucherNo() + "（" + voucher.voucherName() + "）")).append("\n");
+        for (String title : titleLines) {
+            sb.append(escapeCsv(title)).append("\n");
+        }
         for (String h : HEADERS) {
             sb.append(escapeCsv(h)).append(",");
         }
@@ -93,7 +141,13 @@ public class VoucherExportService {
     /** 匯出一張傳票為 xlsx（先寫暫存檔再原子移動，失敗不留半成品）。 */
     public void exportVoucherXlsx(long voucherId, Path targetFile) throws IOException {
         Voucher voucher = loadVoucher(voucherId);
-        List<Object[]> rows = buildRows(voucher);
+        writeXlsx(List.of(
+                "商業名稱：" + displayCompanyName(voucher),
+                "傳票：" + voucher.voucherNo() + "（" + voucher.voucherName() + "）"),
+                buildRows(voucher), targetFile);
+    }
+
+    private void writeXlsx(List<String> titleLines, List<Object[]> rows, Path targetFile) throws IOException {
         Path parent = targetFile.toAbsolutePath().getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -114,10 +168,10 @@ public class VoucherExportService {
             SXSSFSheet sheet = wb.createSheet("傳票");
             sheet.trackAllColumnsForAutoSizing();
             int rowIdx = 0;
-            Row titleRow = sheet.createRow(rowIdx++);
-            setTextCell(titleRow, 0, "商業名稱：" + voucherService.getCompanyName());
-            Row subRow = sheet.createRow(rowIdx++);
-            setTextCell(subRow, 0, "傳票：" + voucher.voucherNo() + "（" + voucher.voucherName() + "）");
+            for (String title : titleLines) {
+                Row titleRow = sheet.createRow(rowIdx++);
+                setTextCell(titleRow, 0, title);
+            }
             Row headerRow = sheet.createRow(rowIdx++);
             for (int i = 0; i < HEADERS.length; i++) {
                 Cell cell = headerRow.createCell(i, CellType.STRING);
@@ -163,6 +217,37 @@ public class VoucherExportService {
         }
     }
 
+    /** 公司名稱快照顯示：快照為空如實標示未設定，不以目前設定回填。 */
+    private static String displayCompanyName(Voucher voucher) {
+        return voucher.companyName() == null || voucher.companyName().isBlank()
+                ? "（未設定）" : voucher.companyName();
+    }
+
+    /** 依日期區間載入傳票（含明細），依日期／編號升冪；區間不合法即拒絕。 */
+    private List<Voucher> loadVouchersInRange(String startDate, String endDate) {
+        java.time.LocalDate start;
+        java.time.LocalDate end;
+        try {
+            start = java.time.LocalDate.parse(startDate == null ? "" : startDate.trim());
+            end = java.time.LocalDate.parse(endDate == null ? "" : endDate.trim());
+        } catch (RuntimeException e) {
+            throw new BusinessException("批次匯出日期格式錯誤（須為 yyyy-MM-dd）: "
+                    + startDate + " 至 " + endDate);
+        }
+        if (start.isAfter(end)) {
+            throw new BusinessException("批次匯出起始日期不可晚於結束日期: " + start + " 至 " + end);
+        }
+        try (Connection conn = DbManager.get()) {
+            List<Voucher> vouchers = new ArrayList<>(
+                    voucherDao.findAll(conn, null, start.toString(), end.toString(), null));
+            vouchers.sort(java.util.Comparator.comparing(Voucher::voucherDate)
+                    .thenComparing(Voucher::voucherNo));
+            return vouchers;
+        } catch (SQLException e) {
+            throw new BusinessException("查詢傳票失敗: " + e.getMessage(), e);
+        }
+    }
+
     private Voucher loadVoucher(long voucherId) {
         try (Connection conn = DbManager.get()) {
             return voucherDao.findById(conn, voucherId)
@@ -188,9 +273,12 @@ public class VoucherExportService {
         List<Object[]> rows = new ArrayList<>();
         for (var e : voucher.entries()) {
             rows.add(new Object[]{
+                    voucher.companyName(),
                     voucher.voucherNo(),
                     voucher.voucherDate(),
                     voucher.voucherName(),
+                    voucher.voucherType(),
+                    voucher.status(),
                     e.accountCode(),
                     e.accountName(),
                     e.memo(),

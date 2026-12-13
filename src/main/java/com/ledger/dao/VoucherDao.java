@@ -11,8 +11,8 @@ import java.util.Optional;
 public class VoucherDao {
 
     public Voucher create(Connection conn, Voucher v, List<VoucherEntry> entries) throws SQLException {
-        String sql = "INSERT INTO vouchers (period_id, voucher_no, voucher_date, summary, voucher_name, status, preparer, reviewer, reversed_id) " +
-                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        String sql = "INSERT INTO vouchers (period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, reversed_id) " +
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         long voucherId;
         try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setLong(1, v.periodId());
@@ -20,13 +20,15 @@ public class VoucherDao {
             ps.setString(3, v.voucherDate());
             ps.setString(4, v.summary());
             ps.setString(5, v.voucherName());
-            ps.setString(6, v.status() == null ? "DRAFT" : v.status());
-            ps.setString(7, v.preparer());
-            ps.setString(8, v.reviewer());
+            ps.setString(6, v.companyName());
+            ps.setString(7, v.voucherType());
+            ps.setString(8, v.status() == null ? "DRAFT" : v.status());
+            ps.setString(9, v.preparer());
+            ps.setString(10, v.reviewer());
             if (v.reversedId() != null) {
-                ps.setLong(9, v.reversedId());
+                ps.setLong(11, v.reversedId());
             } else {
-                ps.setNull(9, Types.INTEGER);
+                ps.setNull(11, Types.INTEGER);
             }
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
@@ -72,7 +74,7 @@ public class VoucherDao {
     }
 
     public Optional<Voucher> findById(Connection conn, long id) throws SQLException {
-        String sql = "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, status, preparer, reviewer, reversed_id, created_at, posted_at " +
+        String sql = "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, reversed_id, created_at, posted_at " +
                      "FROM vouchers WHERE id = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, id);
@@ -228,14 +230,18 @@ public class VoucherDao {
     }
 
     public void updateDraft(Connection conn, Voucher v, List<VoucherEntry> entries) throws SQLException {
-        String sql = "UPDATE vouchers SET period_id = ?, voucher_no = ?, voucher_date = ?, summary = ?, voucher_name = ? WHERE id = ? AND status = 'DRAFT'";
+        // 草稿修改保留建立時公司名稱快照與內部類型（由呼叫端帶入原值）；
+        // 已過帳傳票受觸發器全面保護，不經此路徑。
+        String sql = "UPDATE vouchers SET period_id = ?, voucher_no = ?, voucher_date = ?, summary = ?, voucher_name = ?, company_name = ?, voucher_type = ? WHERE id = ? AND status = 'DRAFT'";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, v.periodId());
             ps.setString(2, v.voucherNo());
             ps.setString(3, v.voucherDate());
             ps.setString(4, v.summary());
             ps.setString(5, v.voucherName());
-            ps.setLong(6, v.id());
+            ps.setString(6, v.companyName());
+            ps.setString(7, v.voucherType());
+            ps.setLong(8, v.id());
             int rows = ps.executeUpdate();
             if (rows == 0) {
                 throw new SQLException("修改草稿失敗：傳票不存在或非草稿狀態");
@@ -289,8 +295,18 @@ public class VoucherDao {
     }
 
     public List<Voucher> findAll(Connection conn, String statusFilter, String startDate, String endDate, String keyword) throws SQLException {
+        return findAll(conn, statusFilter, startDate, endDate, keyword, null);
+    }
+
+    /**
+     * 傳票查詢（E3：voucher_type 貫穿查詢）。voucherTypeFilter 為
+     * NORMAL／YEAR_END_CLOSE／YEAR_END_REVERSE 時僅回傳該內部類型；
+     * null／空白／ALL 不過濾。
+     */
+    public List<Voucher> findAll(Connection conn, String statusFilter, String startDate, String endDate,
+                                 String keyword, String voucherTypeFilter) throws SQLException {
         StringBuilder sql = new StringBuilder(
-                "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, status, preparer, reviewer, reversed_id, created_at, posted_at " +
+                "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, reversed_id, created_at, posted_at " +
                 "FROM vouchers WHERE 1=1 ");
         List<Object> params = new ArrayList<>();
 
@@ -305,6 +321,11 @@ public class VoucherDao {
         if (endDate != null && !endDate.trim().isEmpty()) {
             sql.append(" AND voucher_date <= ?");
             params.add(endDate.trim());
+        }
+        if (voucherTypeFilter != null && !voucherTypeFilter.trim().isEmpty()
+                && !"ALL".equalsIgnoreCase(voucherTypeFilter.trim())) {
+            sql.append(" AND voucher_type = ?");
+            params.add(Voucher.normalizeVoucherType(voucherTypeFilter));
         }
         if (keyword != null && !keyword.trim().isEmpty()) {
             sql.append(" AND (summary LIKE ? ESCAPE '/' OR voucher_no LIKE ? ESCAPE '/')");
@@ -340,6 +361,8 @@ public class VoucherDao {
                 rs.getString("voucher_date"),
                 rs.getString("summary"),
                 rs.getString("voucher_name"),
+                rs.getString("company_name"),
+                rs.getString("voucher_type"),
                 rs.getString("status"),
                 rs.getString("preparer"),
                 rs.getString("reviewer"),

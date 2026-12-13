@@ -68,7 +68,7 @@ import java.util.regex.Pattern;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 10;
+    public static final int CURRENT_SCHEMA_VERSION = 11;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -677,15 +677,16 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v10，含全部
-            // v9／v10 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v11，含全部
+            // v9／v10／v11 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10 物件，此三遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11 物件，此四遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
+            migrateToV11(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -736,6 +737,9 @@ public final class DbManager {
                 }
                 if (version < 10) {
                     migrateToV10(conn);
+                }
+                if (version < 11) {
+                    migrateToV11(conn);
                 }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
@@ -1442,6 +1446,53 @@ public final class DbManager {
                 conn.rollback();
             }
             throw new SQLException("遷移至 v10 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * 遷移至 v11（公司名稱逐張快照，MIGRATION-v11-voucher-company-name.sql
+     * 的 Java 對等執行器，冪等）。
+     *
+     * <p>內容：vouchers.company_name（建立傳票時自 system_meta.company_name
+     * 快照寫入；舊傳票以目前 system_meta 值回填，未設定時維持 NULL、
+     * 不發明名稱）。回填已過帳傳票須暫時移除 trg_voucher_no_update，
+     * 於同一交易內以與 schema.sql 逐字相同的定義重建，失敗整體回滾；
+     * 遷移完成後觸發器保護範圍不變。只含加法，不移除既有保護。</p>
+     *
+     * <p>執行方式與 {@link #migrateToV10} 相同：讀取 classpath 資源
+     * {@code /sql/MIGRATION-v11-voucher-company-name.sql} 逐句執行，ALTER
+     * 句先以 PRAGMA table_info 檢查、欄位已存在時跳過。由
+     * {@link #migrateSchema} 在 v11 升級交易內呼叫；亦可單獨呼叫
+     * （自行管理交易）。</p>
+     */
+    public static void migrateToV11(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            List<String> statements = loadMigrationStatements("/sql/MIGRATION-v11-voucher-company-name.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (isRedundantAddColumn(conn, sql)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v11 失敗，已安全回滾: " + e.getMessage(), e);
         } finally {
             if (manageTransaction) {
                 conn.setAutoCommit(originAutoCommit);

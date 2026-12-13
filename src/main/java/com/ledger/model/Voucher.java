@@ -13,6 +13,17 @@ public record Voucher(
         String summary,
         /** 傳票名稱（種類名稱，如「轉帳傳票」；v9 vouchers.voucher_name）。 */
         String voucherName,
+        /**
+         * 公司名稱快照（v11 vouchers.company_name）：建立傳票時自
+         * system_meta.company_name 快照寫入，公司日後改名不影響舊傳票；
+         * 未設定時為空字串（只警告、不阻擋建立）。
+         */
+        String companyName,
+        /**
+         * 內部傳票類型（vouchers.voucher_type）：NORMAL／YEAR_END_CLOSE／
+         * YEAR_END_REVERSE，年結識別用；與傳票名稱（種類）不同，兩者並存。
+         */
+        String voucherType,
         String status,       // DRAFT, POSTED, VOID
         String preparer,
         String reviewer,
@@ -29,6 +40,21 @@ public record Voucher(
         }
         // 傳票名稱一律正規化為三種法定種類之一；空白／未知值預設為轉帳傳票。
         voucherName = VoucherKind.fromName(voucherName).displayName();
+        // 公司名稱快照：null 正規化為空字串（未設定）；不臆測名稱。
+        companyName = companyName == null ? "" : companyName.trim();
+        // 內部傳票類型：空白／未知值正規化為 NORMAL（與 DB DEFAULT 一致）。
+        voucherType = normalizeVoucherType(voucherType);
+    }
+
+    /** 內部傳票類型正規化：僅保留三種已知值，其餘一律 NORMAL。 */
+    public static String normalizeVoucherType(String type) {
+        if (type != null) {
+            String t = type.trim().toUpperCase();
+            if (t.equals("YEAR_END_CLOSE") || t.equals("YEAR_END_REVERSE")) {
+                return t;
+            }
+        }
+        return "NORMAL";
     }
 
     /**
@@ -66,15 +92,29 @@ public record Voucher(
     }
 
     /**
+     * 相容舊版 13 參數建構（有傳票名稱、無公司名稱快照／內部類型）：
+     * 公司名稱快照為空、內部類型為 NORMAL。正式建立路徑應使用完整建構子
+     * 帶入快照（見 VoucherService.createDraftInternal）。
+     */
+    public Voucher(Long id, Long periodId, String voucherNo, String voucherDate,
+                   String summary, String voucherName, String status, String preparer,
+                   String reviewer, Long reversedId, String createdAt, String postedAt,
+                   List<VoucherEntry> entries) {
+        this(id, periodId, voucherNo, voucherDate, summary, voucherName,
+                "", "NORMAL", status, preparer, reviewer,
+                reversedId, createdAt, postedAt, entries);
+    }
+
+    /**
      * 相容舊版 12 參數建構（無傳票名稱）：預設為轉帳傳票。
-     * 保留此 overload，使未改動的呼叫端（如 FtsDao）不需修改即可編譯。
+     * 保留此 overload，使未改動的呼叫端不需修改即可編譯。
      */
     public Voucher(Long id, Long periodId, String voucherNo, String voucherDate,
                    String summary, String status, String preparer, String reviewer,
                    Long reversedId, String createdAt, String postedAt,
                    List<VoucherEntry> entries) {
         this(id, periodId, voucherNo, voucherDate, summary,
-                VoucherKind.TRANSFER.displayName(), status, preparer, reviewer,
+                VoucherKind.TRANSFER.displayName(), "", "NORMAL", status, preparer, reviewer,
                 reversedId, createdAt, postedAt, entries);
     }
 

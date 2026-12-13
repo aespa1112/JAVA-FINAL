@@ -110,6 +110,18 @@ public class VoucherService implements VoucherCommandService {
         }
     }
 
+    /**
+     * 公司名稱未設定警告文字（E2：只警告、不阻擋）。已設定回傳空；
+     * 未設定回傳供 UI 顯示的警告（建立傳票與系統分頁共用）。
+     */
+    public Optional<String> companyNameWarning() {
+        if (getCompanyName().isBlank()) {
+            return Optional.of("公司名稱尚未設定：新傳票的公司名稱快照將為空，"
+                    + "請由會計師（CHECKER）於系統設定填寫商業名稱。");
+        }
+        return Optional.empty();
+    }
+
     // ---- 必要附件規則（商業會計處理準則第 7 條；設定見 docs/voucher-fields-note.md） ----
 
     /** 讀取目前附件規則。預設：WARN 模式、適用種類為空（規則未啟用）、門檻 0 分。 */
@@ -538,6 +550,13 @@ public class VoucherService implements VoucherCommandService {
         validateAccountsUsable(conn, entries);
 
         String voucherNo = voucherDao.generateNextVoucherNo(conn, period.id(), year, month);
+        // E1：公司名稱快照——建立當下自 system_meta.company_name 寫入本張傳票，
+        // 公司日後改名不影響舊傳票（已過帳後受觸發器全面保護）。
+        String companyNameSnapshot = getMetaValue(conn, "company_name", "");
+        if (companyNameSnapshot == null) {
+            companyNameSnapshot = "";
+        }
+        companyNameSnapshot = companyNameSnapshot.trim();
         Voucher draft = new Voucher(
                 null,
                 period.id(),
@@ -545,6 +564,8 @@ public class VoucherService implements VoucherCommandService {
                 voucherDate.trim(),
                 summary.trim(),
                 kind == null ? VoucherKind.TRANSFER.displayName() : kind.displayName(),
+                companyNameSnapshot,
+                "NORMAL",
                 "DRAFT",
                 preparer.trim(),
                 null,
@@ -556,6 +577,13 @@ public class VoucherService implements VoucherCommandService {
 
         Voucher created = voucherDao.create(conn, draft, entries);
         auditDao.log(conn, "CREATE_DRAFT", "vouchers", created.id(), preparer, null, "VoucherNo: " + voucherNo);
+
+        // E2：公司名稱未設定只警告、不阻擋建立（商業名稱為記帳憑證應載明
+        // 欄位；警告寫入審計供追蹤，UI 另有提示）。
+        if (companyNameSnapshot.isBlank()) {
+            auditDao.log(conn, "COMPANY_NAME_MISSING_WARNING", "vouchers", created.id(), preparer,
+                    null, "公司名稱未設定，本張傳票公司名稱快照為空；請由 CHECKER 於系統設定填寫商業名稱");
+        }
 
         // P1-04 登帳期限：建草稿時只警告、不阻擋（阻擋只發生在過帳當下）。
         Optional<String> deadlineWarning = postingDeadlineWarning(voucherDate.trim());
@@ -875,6 +903,8 @@ public class VoucherService implements VoucherCommandService {
                         voucherDate.trim(),
                         summary.trim(),
                         origin.voucherName(),
+                        origin.companyName(),
+                        origin.voucherType(),
                         "DRAFT",
                         origin.preparer(),
                         null,
