@@ -115,6 +115,114 @@ public class BackupController {
     }
 
     /**
+     * 排程檢查（F1）：啟動時與運行中定時呼叫。僅 CHECKER 登入時實際
+     * 備份（service 層把關）；失敗回傳結果供 UI 提示。
+     */
+    public BackupService.ScheduledBackupResult checkScheduledBackup(String operator) {
+        Path dbFile = Paths.get(DbManager.getCurrentDbPath());
+        return backupService.runScheduledBackupIfDue(dbFile, Paths.get("backup"),
+                operator, java.time.LocalDateTime.now());
+    }
+
+    /** 待提示的排程失敗訊息；無則 null。 */
+    public String pendingScheduleFailure() {
+        return backupService.pendingScheduleFailure();
+    }
+
+    /** CHECKER 確認已知悉排程失敗（清除下次登入提示）。 */
+    public void acknowledgeScheduleFailure(String operator) throws Exception {
+        backupService.acknowledgeScheduleFailure(operator);
+    }
+
+    /**
+     * 備份排程設定對話框（F1／F2，CHECKER-only）：啟用、模式（間隔
+     * 小時／每日時間）、保留份數。程式須開啟且 CHECKER 登入才執行。
+     */
+    public boolean promptScheduleSettings(String operator) {
+        OperatorRole role = OperatorRole.resolve(operator);
+        if (role != OperatorRole.CHECKER) {
+            host.showWarn("權限不足", "備份排程設定僅會計師（審核人）可變更。");
+            return false;
+        }
+        BackupService.BackupScheduleSettings current = backupService.getScheduleSettings();
+        javafx.scene.control.CheckBox enabledBox =
+                new javafx.scene.control.CheckBox("啟用自動備份排程（程式須開啟且會計師登入才執行）");
+        enabledBox.setSelected(current.enabled());
+        javafx.scene.control.ComboBox<String> modeBox = new javafx.scene.control.ComboBox<>();
+        modeBox.getItems().addAll("INTERVAL", "DAILY");
+        modeBox.setValue(current.mode());
+        javafx.scene.control.TextField intervalField =
+                new javafx.scene.control.TextField(Integer.toString(current.intervalHours()));
+        javafx.scene.control.TextField dailyField =
+                new javafx.scene.control.TextField(current.dailyTime());
+        javafx.scene.control.TextField retentionField =
+                new javafx.scene.control.TextField(Integer.toString(current.retentionCount()));
+        javafx.scene.layout.GridPane grid = new javafx.scene.layout.GridPane();
+        grid.setHgap(10);
+        grid.setVgap(10);
+        grid.add(enabledBox, 0, 0, 2, 1);
+        grid.add(new javafx.scene.control.Label("模式（INTERVAL=間隔／DAILY=每日）:"), 0, 1);
+        grid.add(modeBox, 1, 1);
+        grid.add(new javafx.scene.control.Label("間隔小時（INTERVAL）:"), 0, 2);
+        grid.add(intervalField, 1, 2);
+        grid.add(new javafx.scene.control.Label("每日時間 HH:mm（DAILY）:"), 0, 3);
+        grid.add(dailyField, 1, 3);
+        grid.add(new javafx.scene.control.Label("保留份數（預設 14，永遠保留最後一份）:"), 0, 4);
+        grid.add(retentionField, 1, 4);
+        javafx.scene.control.Dialog<ButtonType> dialog = new javafx.scene.control.Dialog<>();
+        dialog.setTitle("備份排程設定");
+        dialog.setHeaderText("目前狀態：上次執行 " + (current.lastRunAt() == null ? "（無）" : current.lastRunAt())
+                + "，結果 " + (current.lastResult() == null ? "（無）" : current.lastResult()));
+        dialog.getDialogPane().setContent(grid);
+        dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+        var res = dialog.showAndWait();
+        if (res.isEmpty() || res.get() != ButtonType.OK) {
+            return false;
+        }
+        try {
+            backupService.updateScheduleSettings(enabledBox.isSelected(), modeBox.getValue(),
+                    Integer.parseInt(intervalField.getText().trim()), dailyField.getText().trim(),
+                    Integer.parseInt(retentionField.getText().trim()), operator);
+            host.showInfo("已設定", "備份排程設定已儲存（程式開啟且會計師登入時執行）。");
+            return true;
+        } catch (Exception e) {
+            host.showError("設定失敗", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 備份金鑰輪替流程（F3，CHECKER-only）：確認後產生新版 DEK 並啟用，
+     * 舊版保留供舊備份還原；稽核由 service 層寫入。
+     */
+    public boolean rotateBackupKeyFlow(String operator) {
+        OperatorRole role = OperatorRole.resolve(operator);
+        if (role != OperatorRole.CHECKER) {
+            host.showWarn("權限不足", "備份金鑰輪替僅會計師（審核人）可執行。");
+            return false;
+        }
+        String current = BackupService.getCurrentBackupKeyVersion();
+        Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
+                "目前備份金鑰版本：" + current + "\n輪替後新備份改用新版金鑰加密，"
+                        + "舊版金鑰保留、舊備份仍可還原。確認輪替？",
+                ButtonType.YES, ButtonType.NO);
+        confirm.setTitle("確認備份金鑰輪替");
+        var res = confirm.showAndWait();
+        if (res.isEmpty() || res.get() != ButtonType.YES) {
+            return false;
+        }
+        try {
+            String newVersion = backupService.rotateBackupKey(operator);
+            host.showInfo("金鑰輪替完成", "備份金鑰已由 " + current + " 輪替為 " + newVersion
+                    + "；舊備份仍可還原。");
+            return true;
+        } catch (Exception e) {
+            host.showError("金鑰輪替失敗", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * 執行還原流程（權限檢查 → 選檔 → 確認 → 還原）。
      * 回傳 true 表示已還原（呼叫端應重新載入全部資料），false 表示使用者取消。
      */
@@ -133,12 +241,20 @@ public class BackupController {
         if (selected == null) {
             return false;
         }
-        Alert confirm = new Alert(Alert.AlertType.CONFIRMATION, "還原將覆蓋目前帳套檔案，確認要繼續嗎？", ButtonType.YES, ButtonType.NO);
-        confirm.setTitle("確認還原");
+        // F4：舊明文備份須 CHECKER 明確確認（專屬警告對話框），確認結果
+        // 傳入 service 層；未確認 service 亦會拒絕並寫稽核警告。
+        boolean encrypted = BackupService.isEncryptedBackup(selected.toPath());
+        Alert confirm = new Alert(Alert.AlertType.CONFIRMATION,
+                encrypted
+                        ? "還原將覆蓋目前帳套檔案，確認要繼續嗎？"
+                        : "⚠ 此備份為未加密的舊明文備份。還原將覆蓋目前帳套檔案，"
+                                + "且本次還原會寫入稽核警告紀錄。確認要還原明文備份嗎？",
+                ButtonType.YES, ButtonType.NO);
+        confirm.setTitle(encrypted ? "確認還原" : "確認還原未加密明文備份");
         var res = confirm.showAndWait();
         if (res.isPresent() && res.get() == ButtonType.YES) {
             Path current = Paths.get(DbManager.getCurrentDbPath());
-            backupService.restore(selected.toPath(), current, operator);
+            backupService.restore(selected.toPath(), current, operator, !encrypted);
             return true;
         }
         return false;

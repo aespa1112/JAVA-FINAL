@@ -17,6 +17,8 @@
         <Button text="+ 新帳套" onAction="#onNewClient" styleClass="button-secondary"/>
         <Button text="一鍵備份" onAction="#onBackupClient" styleClass="button-success"/>
         <Button text="還原" onAction="#onRestoreClient" styleClass="button-warning"/>
+        <Button text="輪替備份金鑰" onAction="#onRotateBackupKey" styleClass="button-secondary"/>
+        <Button text="備份排程" onAction="#onBackupSchedule" styleClass="button-secondary"/>
 
         <Separator orientation="VERTICAL"/>
         <Label text="操作員:" styleClass="client-label"/>

@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS vouchers (
     summary      TEXT    NOT NULL,
     -- v9：傳票名稱／種類（如轉帳傳票、收款傳票等；與內部 voucher_type 不同，兩者保留）
     voucher_name TEXT,
+    -- v11：公司名稱快照（建立傳票時自 system_meta.company_name 快照寫入，
+    -- 公司改名不影響舊傳票；未設定時為空字串，舊傳票由 v11 遷移回填）
+    company_name TEXT,
     -- v6 之後由 YearEndSchema.safeAddColumn 執行期追加，v9 正式收進 schema.sql
     --（定義逐字抄自 YearEndSchema；safeAddColumn 保留不動，冪等，不會衝突）
     voucher_type TEXT    NOT NULL DEFAULT 'NORMAL',

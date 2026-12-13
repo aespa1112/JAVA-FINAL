@@ -57,6 +57,41 @@ public class MainController implements TabHost {
         auditTabController.setHost(this);
 
         loadAllData();
+
+        // F1：啟動時檢查排程備份，運行中每 30 分鐘再檢查；僅 CHECKER
+        // 登入時實際備份（service 層把關，不繞過 session 規則）。
+        checkScheduledBackupAndNotify();
+        javafx.animation.Timeline scheduleTimer = new javafx.animation.Timeline(
+                new javafx.animation.KeyFrame(javafx.util.Duration.minutes(30),
+                        e -> checkScheduledBackupAndNotify()));
+        scheduleTimer.setCycleCount(javafx.animation.Animation.INDEFINITE);
+        scheduleTimer.play();
+    }
+
+    /** 排程備份檢查＋失敗提示（F2：失敗下次登入提示，不做外部通知）。 */
+    private void checkScheduledBackupAndNotify() {
+        try {
+            String operator = getSelectedOperator();
+            String pendingFailure = backupController.pendingScheduleFailure();
+            if (pendingFailure != null
+                    && com.ledger.model.OperatorRole.resolve(operator)
+                            == com.ledger.model.OperatorRole.CHECKER) {
+                showWarn("排程備份失敗", "上次排程備份失敗：" + pendingFailure
+                        + "\n請檢查備份目錄與金鑰後手動備份確認。");
+                backupController.acknowledgeScheduleFailure(operator);
+            }
+            var result = backupController.checkScheduledBackup(operator);
+            if (result.status() == com.ledger.service.BackupService.ScheduledBackupStatus.SUCCESS) {
+                statusLabel.setText("排程備份完成: " + result.backupFile().getFileName());
+                refreshAudits();
+            } else if (result.status() == com.ledger.service.BackupService.ScheduledBackupStatus.FAILED) {
+                showWarn("排程備份失敗", result.message());
+                refreshAudits();
+            }
+        } catch (Exception e) {
+            // 排程檢查失敗不阻擋主畫面；失敗已由 service 記錄供下次提示。
+            statusLabel.setText("排程備份檢查失敗: " + e.getMessage());
+        }
     }
 
     private void initClientAndOperator() {
@@ -163,6 +198,20 @@ public class MainController implements TabHost {
             }
         } catch (Exception e) {
             showError("還原失敗", e.getMessage());
+        }
+    }
+
+    @FXML
+    public void onRotateBackupKey() {
+        if (backupController.rotateBackupKeyFlow(getSelectedOperator())) {
+            refreshAudits();
+        }
+    }
+
+    @FXML
+    public void onBackupSchedule() {
+        if (backupController.promptScheduleSettings(getSelectedOperator())) {
+            checkScheduledBackupAndNotify();
         }
     }
 

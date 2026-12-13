@@ -168,7 +168,7 @@ public class BackupSecurityTest {
     }
 
     @Test
-    @DisplayName("B02: 舊未加密備份仍可還原（標示未加密並寫審計）")
+    @DisplayName("B02: 舊未加密備份須 CHECKER 明確確認才可還原（F4，未確認拒絕＋稽核警告）")
     void legacyPlaintextBackupStillRestorable() throws Exception {
         Voucher v = createPostedVoucher("2026-11-05", "舊備份相容測試", "1200.00");
 
@@ -188,7 +188,14 @@ public class BackupSecurityTest {
         createDraftVoucher("2026-11-06", "干擾資料", "50.00");
         assertEquals(2, voucherDao.countAll());
 
-        backupService.restore(legacy, Paths.get(TEST_DB_PATH), "Bob");
+        // F4：未明確確認時拒絕還原並寫稽核警告，現行庫不受影響
+        IOException denied = assertThrows(IOException.class,
+                () -> backupService.restore(legacy, Paths.get(TEST_DB_PATH), "Bob"));
+        assertTrue(denied.getMessage().contains("明確確認"), denied.getMessage());
+        assertEquals(2, voucherDao.countAll(), "未確認拒絕後現行庫不變");
+        assertEquals(1, auditActionCount("RESTORE_PLAINTEXT_DENIED"));
+
+        backupService.restore(legacy, Paths.get(TEST_DB_PATH), "Bob", true);
 
         assertEquals(1, voucherDao.countAll(), "舊備份還原後應回到備份瞬間");
         assertEquals("POSTED", voucherDao.findById(v.id()).orElseThrow().status());
@@ -385,5 +392,149 @@ public class BackupSecurityTest {
                 }
             });
         }
+    }
+
+    @Test
+    @DisplayName("B07: 金鑰輪替後新備份可還原、舊備份仍可還原，非 CHECKER 不可輪替")
+    void keyRotationKeepsOldBackupsRestorable() throws Exception {
+        createPostedVoucher("2026-11-05", "輪替前備份", "1000.00");
+        String v1 = BackupService.getCurrentBackupKeyVersion();
+        Path oldBackup = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+
+        assertThrows(Exception.class, () -> backupService.rotateBackupKey("Amy"),
+                "MAKER 不可輪替金鑰");
+        assertThrows(Exception.class, () -> backupService.rotateBackupKey("Admin"),
+                "ADMIN 不可輪替金鑰（職責分離）");
+
+        String v2 = backupService.rotateBackupKey("Bob");
+        assertNotEquals(v1, v2, "輪替應產生新版本");
+        assertEquals(v2, BackupService.getCurrentBackupKeyVersion());
+        assertEquals(1, auditActionCount("BACKUP_KEY_ROTATED"));
+
+        createDraftVoucher("2026-11-06", "輪替後資料", "50.00");
+        Thread.sleep(1100); // 備份檔名含秒級時間戳，避免與舊備份同名覆寫
+        Path newBackup = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+        assertEquals(2, voucherDao.countAll());
+
+        // 舊備份（舊版金鑰）仍可還原
+        backupService.restore(oldBackup, Paths.get(TEST_DB_PATH), "Bob");
+        assertEquals(1, voucherDao.countAll(), "舊版金鑰備份應仍可還原");
+
+        // 新備份（新版金鑰）可還原
+        backupService.restore(newBackup, Paths.get(TEST_DB_PATH), "Bob");
+        assertEquals(2, voucherDao.countAll(), "新版金鑰備份應可還原");
+    }
+
+    @Test
+    @DisplayName("B08: 備份後備份目錄無明文暫存殘留（F5）")
+    void noPlaintextTempLeftAfterBackup() throws Exception {
+        createPostedVoucher("2026-11-05", "暫存清理測試", "1000.00");
+        Path backupFile = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+        assertTrue(Files.exists(backupFile));
+        try (var stream = Files.list(backupDir)) {
+            List<Path> leftovers = stream
+                    .filter(p -> p.getFileName().toString().contains(".plain")
+                            || p.getFileName().toString().startsWith(".plain-"))
+                    .toList();
+            assertTrue(leftovers.isEmpty(), "備份目錄不應殘留明文暫存：" + leftovers);
+        }
+    }
+
+    @Test
+    @DisplayName("B09: 排程設定 CHECKER-only，到期才備份，非 CHECKER 跳過不備份")
+    void scheduledBackupDueAndRoleGate() throws Exception {
+        createPostedVoucher("2026-11-05", "排程測試", "1000.00");
+        java.time.LocalDateTime now = java.time.LocalDateTime.of(2026, 11, 6, 10, 0);
+
+        // 預設停用：不備份
+        var disabled = backupService.runScheduledBackupIfDue(
+                Paths.get(TEST_DB_PATH), backupDir, "Bob", now);
+        assertEquals(BackupService.ScheduledBackupStatus.DISABLED, disabled.status());
+
+        // 設定變更 CHECKER-only
+        assertThrows(Exception.class, () -> backupService.updateScheduleSettings(
+                true, "INTERVAL", 24, "02:00", 14, "Amy"));
+        assertThrows(Exception.class, () -> backupService.updateScheduleSettings(
+                true, "INTERVAL", 24, "02:00", 14, "Admin"));
+        assertThrows(Exception.class, () -> backupService.updateScheduleSettings(
+                true, "WEEKLY", 24, "02:00", 14, "Bob"));
+        backupService.updateScheduleSettings(true, "INTERVAL", 24, "02:00", 14, "Bob");
+        assertEquals(1, auditActionCount("BACKUP_SCHEDULE_SET"));
+
+        // 非 CHECKER 登入：跳過、不備份（不繞過 session／職責分離）
+        var skipped = backupService.runScheduledBackupIfDue(
+                Paths.get(TEST_DB_PATH), backupDir, "Amy", now);
+        assertEquals(BackupService.ScheduledBackupStatus.SKIPPED_NOT_CHECKER, skipped.status());
+        try (var stream = Files.list(backupDir)) {
+            assertEquals(0, stream.filter(p -> p.toString().endsWith(".db.enc")).count());
+        }
+
+        // CHECKER 到期（從未執行）：備份成功＋稽核
+        var success = backupService.runScheduledBackupIfDue(
+                Paths.get(TEST_DB_PATH), backupDir, "Bob", now);
+        assertEquals(BackupService.ScheduledBackupStatus.SUCCESS, success.status());
+        assertTrue(Files.exists(success.backupFile()));
+        assertEquals(1, auditActionCount("BACKUP_SCHEDULED"));
+
+        // 未到期（24 小時內）：不重複備份
+        var notDue = backupService.runScheduledBackupIfDue(
+                Paths.get(TEST_DB_PATH), backupDir, "Bob", now.plusHours(1));
+        assertEquals(BackupService.ScheduledBackupStatus.NOT_DUE, notDue.status());
+
+        // DAILY 模式到期判斷
+        backupService.updateScheduleSettings(true, "DAILY", 24, "09:00", 14, "Bob");
+        var dailyDue = backupService.runScheduledBackupIfDue(
+                Paths.get(TEST_DB_PATH), backupDir, "Bob",
+                java.time.LocalDateTime.of(2026, 11, 7, 9, 30));
+        assertEquals(BackupService.ScheduledBackupStatus.SUCCESS, dailyDue.status());
+        var dailyNotDue = backupService.runScheduledBackupIfDue(
+                Paths.get(TEST_DB_PATH), backupDir, "Bob",
+                java.time.LocalDateTime.of(2026, 11, 7, 10, 0));
+        assertEquals(BackupService.ScheduledBackupStatus.NOT_DUE, dailyNotDue.status());
+    }
+
+    @Test
+    @DisplayName("B10: 修剪只刪有紀錄舊備份、保留最新 N 份與最後一份，未知檔案不刪")
+    void pruneKeepsNewestAndUnknownFiles() throws Exception {
+        createPostedVoucher("2026-11-05", "修剪測試", "1000.00");
+        Path unknown = backupDir.resolve("unknown_keep.db.enc");
+        Files.writeString(unknown, "not a system backup");
+        Path first = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+        Thread.sleep(1100);
+        Path second = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+        Thread.sleep(1100);
+        Path third = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+
+        int pruned = backupService.pruneOldBackups(backupDir, 2, "Bob");
+        assertEquals(1, pruned, "保留 2 份應修剪最舊 1 份");
+        assertFalse(Files.exists(first), "最舊備份應被修剪");
+        assertFalse(Files.exists(BackupService.checksumSidecarPath(first)), "sidecar 一併刪除");
+        assertTrue(Files.exists(second) && Files.exists(third), "最新 2 份保留");
+        assertTrue(Files.exists(unknown), "未知檔案不刪");
+        assertEquals(1, auditActionCount("BACKUP_PRUNED"));
+
+        // 保留 1 份：永遠保留最後一份成功備份
+        assertEquals(1, backupService.pruneOldBackups(backupDir, 1, "Bob"));
+        assertTrue(Files.exists(third), "最後一份成功備份永遠保留");
+        assertEquals(0, backupService.pruneOldBackups(backupDir, 1, "Bob"));
+        assertTrue(Files.exists(third));
+    }
+
+    @Test
+    @DisplayName("B11: 排程失敗寫稽核並保存提示，確認後清除")
+    void scheduledFailureNoticeLifecycle() throws Exception {
+        createPostedVoucher("2026-11-05", "排程失敗測試", "1000.00");
+        backupService.updateScheduleSettings(true, "INTERVAL", 1, "02:00", 14, "Bob");
+        // 備份來源不存在 → 排程備份失敗
+        var failed = backupService.runScheduledBackupIfDue(
+                Paths.get("data/no_such_db_for_schedule.db"), backupDir, "Bob",
+                java.time.LocalDateTime.of(2026, 11, 6, 10, 0));
+        assertEquals(BackupService.ScheduledBackupStatus.FAILED, failed.status());
+        assertEquals(1, auditActionCount("BACKUP_SCHEDULED_FAILED"));
+        assertNotNull(backupService.pendingScheduleFailure(), "失敗應保存供下次登入提示");
+
+        assertThrows(Exception.class, () -> backupService.acknowledgeScheduleFailure("Amy"));
+        backupService.acknowledgeScheduleFailure("Bob");
+        assertNull(backupService.pendingScheduleFailure(), "確認後清除提示");
     }
 }

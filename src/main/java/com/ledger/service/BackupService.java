@@ -172,7 +172,13 @@ public class BackupService {
         String baseName = dbFile.getFileName().toString().replace(".db", "");
         String backupName = baseName + "_" + timestamp + ".db";
         Path target = backupDir.resolve(backupName + ".enc");
-        Path plainTemp = backupDir.resolve(backupName + ".plain.tmp");
+        // F5：明文快照暫存於備份目錄內的擁有者專屬暫存目錄（POSIX 0700／
+        // Windows 擁有者 ACL，盡力強化），加密後覆寫刪除；不再以可預測檔名
+        // 直接落在備份目錄。VACUUM INTO 須為不存在的檔案路徑，故以目錄
+        // 權限保護其內的快照檔（無法串流避免落盤，見文件殘餘面說明）。
+        Path plainTempDir = Files.createTempDirectory(backupDir, ".plain-");
+        hardenBestEffort(plainTempDir, true);
+        Path plainTemp = plainTempDir.resolve("snapshot.db");
 
         try (Connection conn = DbManager.get();
              Statement st = conn.createStatement()) {
@@ -191,7 +197,10 @@ public class BackupService {
             String vacuumPath = plainTemp.toAbsolutePath().toString().replace("'", "''");
             Files.deleteIfExists(plainTemp);
             st.execute("VACUUM INTO '" + vacuumPath + "';");
+            hardenBestEffort(plainTemp, false);
         } catch (SQLException e) {
+            secureDeleteQuietly(plainTemp);
+            deleteDirQuietly(plainTempDir);
             throw new IOException("資料庫備份失敗: " + e.getMessage(), e);
         }
 
@@ -203,7 +212,9 @@ public class BackupService {
             Files.deleteIfExists(target);
             throw new IOException("備份加密失敗，中止備份（未產出明文備份）: " + e.getMessage(), e);
         } finally {
-            Files.deleteIfExists(plainTemp);
+            // F5：明文暫存覆寫後刪除（非僅 unlink）。
+            secureDeleteQuietly(plainTemp);
+            deleteDirQuietly(plainTempDir);
         }
 
         // 檔案級完整性：SHA-256（對寫出的加密檔計算）＋ sidecar。
@@ -231,7 +242,22 @@ public class BackupService {
 
     // ---------- 還原 ----------
 
+    /**
+     * 還原（F4）：舊明文備份須 CHECKER 明確確認才可還原，本 overload
+     * 視為未確認——明文備份將被拒絕；加密備份不受影響。
+     */
     public void restore(Path backupFile, Path targetDbFile, String operator) throws IOException {
+        restore(backupFile, targetDbFile, operator, false);
+    }
+
+    /**
+     * 還原。{@code confirmPlaintext} 為 true 表示 CHECKER 已明確確認
+     * 還原未加密的舊明文備份（UI 確認對話框）；未確認時明文備份拒絕
+     * 還原並寫入稽核警告。確認後還原仍寫入 RESTORE_LEGACY_PLAINTEXT
+     * 稽核警告紀錄。
+     */
+    public void restore(Path backupFile, Path targetDbFile, String operator,
+                        boolean confirmPlaintext) throws IOException {
         String normOp = SessionContext.resolveOperator(operator);
         // 職責分離白名單：還原僅 CHECKER 可執行（原已是白名單寫法，改用中央 helper 以求一致）。
         // 拒絕訊息維持舊版措辭「僅會計師（Bob）有權操作」，既有測試與 UI 依賴此措辭。
@@ -242,6 +268,13 @@ public class BackupService {
         }
 
         boolean encrypted = isEncryptedBackup(backupFile);
+        // F4：舊明文備份維持可還原，但須 CHECKER 明確確認；未確認拒絕＋稽核警告。
+        if (!encrypted && !confirmPlaintext) {
+            auditBestEffort("RESTORE_PLAINTEXT_DENIED", "database", null, normOp,
+                    "Source: " + backupFile.getFileName(),
+                    "UNENCRYPTED_LEGACY_DENIED: 未加密明文舊備份未經 CHECKER 明確確認，拒絕還原");
+            throw new IOException("此備份為未加密的舊明文備份，須經會計師（CHECKER）明確確認後才可還原");
+        }
         // 還原前先查出現有紀錄中的異地資訊（還原後要寫入新庫的 backup_records 列時沿用）。
         OffsiteInfo priorOffsite = lookupBackupRecordMeta(backupFile);
 
@@ -297,6 +330,8 @@ public class BackupService {
                 safetyBackup = backupDir.resolve("safety_pre_restore_" + System.currentTimeMillis() + ".db");
                 try {
                     Files.copy(targetDbFile, safetyBackup, StandardCopyOption.REPLACE_EXISTING);
+                    // F5：安全快照為還原失敗救回用，保留明文但限制為擁有者讀寫。
+                    hardenBestEffort(safetyBackup, false);
                 } catch (IOException e) {
                     throw new IOException("建立還原前安全快照失敗，中止還原操作以保護原資料！", e);
                 }
@@ -327,7 +362,7 @@ public class BackupService {
                     if (!encrypted) {
                         auditDao.log(conn, "RESTORE_LEGACY_PLAINTEXT", "database", null, normOp,
                                 "Source: " + backupFile.getFileName(),
-                                "UNENCRYPTED_LEGACY: 未加密明文舊備份已還原，建議重新備份為加密格式");
+                                "UNENCRYPTED_LEGACY_CONFIRMED: 未加密明文舊備份經 CHECKER 明確確認後還原，建議重新備份為加密格式");
                     }
                 }
                 // 還原紀錄寫入 backup_records（寫入已還原的新庫；失敗僅警告，不推翻還原）。
@@ -357,7 +392,7 @@ public class BackupService {
             }
         } finally {
             if (decryptedTemp != null) {
-                Files.deleteIfExists(decryptedTemp);
+                secureDeleteQuietly(decryptedTemp);
             }
         }
     }
@@ -395,6 +430,7 @@ public class BackupService {
                 drillDb = tempPlain;
             } else {
                 drillDb = Files.createTempFile("ledger_restore_drill_", ".db");
+                hardenBestEffort(drillDb, false);
                 Files.copy(backupFile, drillDb, StandardCopyOption.REPLACE_EXISTING);
             }
             String detail;
@@ -422,9 +458,9 @@ public class BackupService {
             notes = "FAIL: " + e.getMessage();
         } finally {
             if (tempPlain != null) {
-                Files.deleteIfExists(tempPlain);
+                secureDeleteQuietly(tempPlain);
             } else if (drillDb != null) {
-                Files.deleteIfExists(drillDb);
+                secureDeleteQuietly(drillDb);
             }
         }
 
@@ -465,6 +501,261 @@ public class BackupService {
                 return rs.next() ? rs.getString(1) : null;
             }
         } catch (SQLException ignored) {
+            return null;
+        }
+    }
+
+    // ---------- 自動備份排程（F1／F2，程式內排程） ----------
+
+    /**
+     * 排程設定（存 system_meta，併入既有設定機制，不需 schema 變更）。
+     * mode 為 INTERVAL（每 intervalHours 小時）或 DAILY（每日 dailyTime）；
+     * retentionCount 為保留份數（預設 14）。程式須開啟且 CHECKER 已登入
+     * 才會執行（見 {@link #runScheduledBackupIfDue}），不做外部 CLI 排程。
+     */
+    public record BackupScheduleSettings(boolean enabled, String mode, int intervalHours,
+                                         String dailyTime, int retentionCount,
+                                         String lastRunAt, String lastResult, String lastFailure) {}
+
+    public enum ScheduledBackupStatus { DISABLED, NOT_DUE, SKIPPED_NOT_CHECKER, SUCCESS, FAILED }
+
+    public record ScheduledBackupResult(ScheduledBackupStatus status, Path backupFile, String message) {}
+
+    public static final int DEFAULT_BACKUP_RETENTION_COUNT = 14;
+    private static final DateTimeFormatter SCHEDULE_TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    /** 讀取排程設定（未設定時回傳預設：停用、每 24 小時、保留 14 份）。 */
+    public BackupScheduleSettings getScheduleSettings() {
+        try (Connection conn = DbManager.get()) {
+            boolean enabled = "true".equalsIgnoreCase(readMetaValue(conn, "backup_schedule_enabled"));
+            String mode = readMetaValue(conn, "backup_schedule_mode");
+            if (!"DAILY".equals(mode)) {
+                mode = "INTERVAL";
+            }
+            int interval = parseIntOr(readMetaValue(conn, "backup_schedule_interval_hours"), 24);
+            String dailyTime = readMetaValue(conn, "backup_schedule_daily_time");
+            if (dailyTime == null || dailyTime.isBlank()) {
+                dailyTime = "02:00";
+            }
+            int retention = parseIntOr(readMetaValue(conn, "backup_retention_count"),
+                    DEFAULT_BACKUP_RETENTION_COUNT);
+            return new BackupScheduleSettings(enabled, mode, interval, dailyTime, retention,
+                    readMetaValue(conn, "backup_schedule_last_run"),
+                    readMetaValue(conn, "backup_schedule_last_result"),
+                    readMetaValue(conn, "backup_schedule_last_failure"));
+        } catch (SQLException e) {
+            return new BackupScheduleSettings(false, "INTERVAL", 24, "02:00",
+                    DEFAULT_BACKUP_RETENTION_COUNT, null, null, null);
+        }
+    }
+
+    /** 更新排程設定（CHECKER-only＋稽核；備份目錄沿用既有備份設定）。 */
+    public void updateScheduleSettings(boolean enabled, String mode, int intervalHours,
+                                       String dailyTime, int retentionCount, String operator)
+            throws IOException {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        String normMode = mode == null ? "" : mode.trim().toUpperCase(Locale.ROOT);
+        if (!normMode.equals("INTERVAL") && !normMode.equals("DAILY")) {
+            throw new BusinessException("排程模式須為 INTERVAL 或 DAILY: " + mode);
+        }
+        if (intervalHours < 1 || intervalHours > 720) {
+            throw new BusinessException("排程間隔須為 1–720 小時: " + intervalHours);
+        }
+        try {
+            java.time.LocalTime.parse(dailyTime == null ? "" : dailyTime.trim());
+        } catch (RuntimeException e) {
+            throw new BusinessException("每日排程時間格式錯誤（須為 HH:mm）: " + dailyTime);
+        }
+        if (retentionCount < 1 || retentionCount > 365) {
+            throw new BusinessException("備份保留份數須為 1–365: " + retentionCount);
+        }
+        try (Connection conn = DbManager.get()) {
+            writeMeta(conn, "backup_schedule_enabled", Boolean.toString(enabled));
+            writeMeta(conn, "backup_schedule_mode", normMode);
+            writeMeta(conn, "backup_schedule_interval_hours", Integer.toString(intervalHours));
+            writeMeta(conn, "backup_schedule_daily_time", dailyTime.trim());
+            writeMeta(conn, "backup_retention_count", Integer.toString(retentionCount));
+            auditDao.log(conn, "BACKUP_SCHEDULE_SET", "system_meta", null, normOp, null,
+                    "enabled=" + enabled + "; mode=" + normMode + "; intervalHours=" + intervalHours
+                            + "; dailyTime=" + dailyTime.trim() + "; retentionCount=" + retentionCount);
+        } catch (SQLException e) {
+            throw new IOException("寫入備份排程設定失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 排程檢查（啟動時與運行中定時呼叫）：到期且操作者為 CHECKER 時
+     * 走既有加密備份路徑（含異地副本與紀錄），成功後修剪舊備份。
+     *
+     * <p>Session／稽核設計：排程不開後門——僅在已登入且身分為 CHECKER
+     * 時執行（production 由 SessionContext.resolveOperator 強制登入
+     * 身分一致）；未登入或非 CHECKER 直接跳過、不備份。備份稽核沿用
+     * BACKUP（操作者為該 CHECKER），另寫 BACKUP_SCHEDULED 標示排程
+     * 觸發；失敗寫 BACKUP_SCHEDULED_FAILED 並保存失敗訊息供下次登入
+     * UI 提示（不做 email 等外部通知）。</p>
+     */
+    public ScheduledBackupResult runScheduledBackupIfDue(Path dbFile, Path backupDir,
+                                                         String operator, LocalDateTime now) {
+        String normOp;
+        try {
+            normOp = SessionContext.resolveOperator(operator);
+        } catch (RuntimeException e) {
+            return new ScheduledBackupResult(ScheduledBackupStatus.SKIPPED_NOT_CHECKER, null,
+                    "無有效登入 session，排程備份跳過");
+        }
+        if (OperatorRole.resolve(normOp) != OperatorRole.CHECKER) {
+            return new ScheduledBackupResult(ScheduledBackupStatus.SKIPPED_NOT_CHECKER, null,
+                    "排程備份僅在 CHECKER 登入時執行，目前身分跳過");
+        }
+        BackupScheduleSettings settings = getScheduleSettings();
+        if (!settings.enabled()) {
+            return new ScheduledBackupResult(ScheduledBackupStatus.DISABLED, null, "排程未啟用");
+        }
+        if (!isScheduleDue(settings, now)) {
+            return new ScheduledBackupResult(ScheduledBackupStatus.NOT_DUE, null, "尚未到期");
+        }
+        try {
+            Path target = backup(dbFile, backupDir, normOp);
+            int pruned = pruneOldBackups(backupDir, settings.retentionCount(), normOp);
+            recordScheduleOutcome(now, true, null);
+            auditBestEffort("BACKUP_SCHEDULED", "database", null, normOp, null,
+                    "File: " + target.getFileName() + "; pruned=" + pruned);
+            return new ScheduledBackupResult(ScheduledBackupStatus.SUCCESS, target,
+                    "排程備份完成，修剪舊備份 " + pruned + " 份");
+        } catch (Exception e) {
+            recordScheduleOutcome(now, false, e.getMessage());
+            auditBestEffort("BACKUP_SCHEDULED_FAILED", "database", null, normOp, null,
+                    "排程備份失敗: " + e.getMessage());
+            return new ScheduledBackupResult(ScheduledBackupStatus.FAILED, null,
+                    "排程備份失敗: " + e.getMessage());
+        }
+    }
+
+    static boolean isScheduleDue(BackupScheduleSettings settings, LocalDateTime now) {
+        LocalDateTime lastRun = parseScheduleTs(settings.lastRunAt());
+        if ("DAILY".equals(settings.mode())) {
+            java.time.LocalTime daily = java.time.LocalTime.parse(settings.dailyTime());
+            LocalDateTime scheduledToday = now.toLocalDate().atTime(daily);
+            return !now.isBefore(scheduledToday)
+                    && (lastRun == null || lastRun.isBefore(scheduledToday));
+        }
+        return lastRun == null || !now.isBefore(lastRun.plusHours(settings.intervalHours()));
+    }
+
+    /** 待提示的排程失敗訊息（下次登入 UI 提示用）；無失敗回傳 null。 */
+    public String pendingScheduleFailure() {
+        String failure = getScheduleSettings().lastFailure();
+        return failure == null || failure.isBlank() ? null : failure;
+    }
+
+    /** CHECKER 確認已知悉排程失敗後清除提示（稽核記錄）。 */
+    public void acknowledgeScheduleFailure(String operator) throws IOException {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        try (Connection conn = DbManager.get()) {
+            writeMeta(conn, "backup_schedule_last_failure", "");
+            auditDao.log(conn, "BACKUP_SCHEDULE_FAILURE_ACK", "system_meta", null, normOp, null,
+                    "已確認排程備份失敗提示");
+        } catch (SQLException e) {
+            throw new IOException("清除排程失敗提示失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 修剪舊備份（F2）：僅刪除系統自己建立且有 backup_records 紀錄的
+     * 加密備份檔（含 sidecar 與紀錄中的異地副本），保留最新
+     * retentionCount 份，永遠保留最後一份成功備份（retentionCount ≥ 1
+     * 且最新紀錄永不刪）；未知檔案不刪。備份為副本、修剪不牴觸
+     * 5／10 年保存（正本在帳套），見 docs/backup-security-note.md。
+     *
+     * @return 刪除的備份份數
+     */
+    public int pruneOldBackups(Path backupDir, int retentionCount, String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        int keep = Math.max(1, retentionCount);
+        Path absDir = backupDir.toAbsolutePath().normalize();
+        java.util.LinkedHashMap<Path, String> recorded = new java.util.LinkedHashMap<>();
+        try (Connection conn = DbManager.get()) {
+            ensureBackupTables(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT file_path, offsite_path FROM backup_records "
+                            + "WHERE encrypted = 1 ORDER BY id DESC");
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    Path file = Paths.get(rs.getString(1)).toAbsolutePath().normalize();
+                    if (file.startsWith(absDir) && file.getFileName().toString().endsWith(".db.enc")) {
+                        recorded.putIfAbsent(file, rs.getString(2));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            LOG.warning("讀取 backup_records 修剪清單失敗: " + e.getMessage());
+            return 0;
+        }
+        int pruned = 0;
+        int index = 0;
+        for (var entry : recorded.entrySet()) {
+            index++;
+            if (index <= keep) {
+                continue;
+            }
+            Path file = entry.getKey();
+            try {
+                boolean deleted = Files.deleteIfExists(file);
+                Files.deleteIfExists(checksumSidecarPath(file));
+                String offsite = entry.getValue();
+                if (offsite != null && !offsite.isBlank()) {
+                    Path offsiteFile = Paths.get(offsite);
+                    Files.deleteIfExists(offsiteFile);
+                    Files.deleteIfExists(checksumSidecarPath(offsiteFile));
+                }
+                if (deleted) {
+                    pruned++;
+                    auditBestEffort("BACKUP_PRUNED", "database", null, normOp, null,
+                            "修剪舊備份: " + file.getFileName() + "（保留最新 " + keep + " 份）");
+                }
+            } catch (IOException e) {
+                LOG.warning("修剪舊備份失敗: " + file + " - " + e.getMessage());
+            }
+        }
+        return pruned;
+    }
+
+    private void recordScheduleOutcome(LocalDateTime now, boolean success, String failureMessage) {
+        try (Connection conn = DbManager.get()) {
+            writeMeta(conn, "backup_schedule_last_run", now.format(SCHEDULE_TS));
+            writeMeta(conn, "backup_schedule_last_result", success ? "SUCCESS" : "FAILED");
+            writeMeta(conn, "backup_schedule_last_failure",
+                    success ? "" : now.format(SCHEDULE_TS) + " " + failureMessage);
+        } catch (SQLException e) {
+            LOG.warning("寫入排程結果失敗: " + e.getMessage());
+        }
+    }
+
+    private static void writeMeta(Connection conn, String key, String value) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT INTO system_meta (meta_key, meta_value) VALUES (?, ?) "
+                        + "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value")) {
+            ps.setString(1, key);
+            ps.setString(2, value);
+            ps.executeUpdate();
+        }
+    }
+
+    private static int parseIntOr(String value, int fallback) {
+        try {
+            return value == null ? fallback : Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static LocalDateTime parseScheduleTs(String value) {
+        try {
+            return value == null || value.isBlank() ? null : LocalDateTime.parse(value.trim(), SCHEDULE_TS);
+        } catch (RuntimeException e) {
             return null;
         }
     }
@@ -909,6 +1200,7 @@ public class BackupService {
     /** 解密備份到暫存檔（GCM 驗證標籤不符即失敗；呼叫端負責刪除暫存檔）。 */
     private Path decryptBackupToTemp(Path backupFile) throws IOException {
         Path temp = Files.createTempFile("ledger_backup_decrypt_", ".db");
+        hardenBestEffort(temp, false);
         try (InputStream in = Files.newInputStream(backupFile)) {
             byte[] magic = in.readNBytes(FILE_MAGIC_BYTES.length);
             if (magic.length != FILE_MAGIC_BYTES.length || !Arrays.equals(magic, FILE_MAGIC_BYTES)) {
@@ -953,7 +1245,7 @@ public class BackupService {
                 throw new IOException("備份解密失敗（金鑰不符或檔案已竄改）: " + e.getMessage(), e);
             }
         } catch (IOException e) {
-            Files.deleteIfExists(temp);
+            secureDeleteQuietly(temp);
             throw e;
         }
         return temp;
@@ -969,6 +1261,54 @@ public class BackupService {
             Properties props = loadOrInitKeystore(getKeystorePath());
             return props.getProperty("active_version", "v1");
         }
+    }
+
+    /**
+     * 備份金鑰輪替（F3，CHECKER-only＋稽核）：產生新版資料加密金鑰
+     * （DEK）並設為啟用版本，之後的新備份以新版 DEK 加密（檔頭記錄
+     * 版本）；舊版 DEK 保留於外部 keystore，舊備份仍可還原。
+     *
+     * <p>架構說明：本系統備份檔實際加密金鑰為版本化 DEK（以 KEK 包裝
+     * 存於外部 keystore，KEK 由 DPAPI／PBKDF2 保護）。輪替 DEK 直接
+     * 更換新備份的實際加密金鑰材料；僅重新包裝（換 KEK）不會改變
+     * 備份檔金鑰，且 keystore 與 KEK 儲存為兩個檔案、無法原子替換，
+     * 中途崩潰可能使全部備份無法解密，故採 DEK 版本輪替（設計披露
+     * 見 docs/backup-security-note.md）。</p>
+     *
+     * @return 新啟用金鑰版本
+     */
+    public String rotateBackupKey(String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        String oldVersion;
+        String newVersion;
+        synchronized (KEYSTORE_LOCK) {
+            Path ksPath = getKeystorePath();
+            Properties props = loadOrInitKeystore(ksPath);
+            oldVersion = props.getProperty("active_version", "v1");
+            int next = 1;
+            for (String name : props.stringPropertyNames()) {
+                if (name.startsWith("backup_key.v")) {
+                    try {
+                        next = Math.max(next,
+                                Integer.parseInt(name.substring("backup_key.v".length())) + 1);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            newVersion = "v" + next;
+            props.setProperty("backup_key." + newVersion,
+                    encryptDekHex(ksPath, generateRandomDek()));
+            props.setProperty("history." + newVersion, LocalDateTime.now()
+                    + "|rotate|from=" + oldVersion + "|operator=" + normOp
+                    + "|mode=" + getLastProtectionModeName());
+            props.setProperty("active_version", newVersion);
+            saveKeystore(ksPath, props);
+        }
+        auditBestEffort("BACKUP_KEY_ROTATED", "database", null, normOp,
+                "active_version=" + oldVersion, "active_version=" + newVersion
+                        + "（舊版金鑰保留，舊備份仍可還原）");
+        return newVersion;
     }
 
     /** 目前外部備份金鑰儲存檔路徑（可供稽核確認未與資料庫或備份目錄共置）。 */
@@ -1343,6 +1683,62 @@ public class BackupService {
             throw se;
         } catch (Exception e) {
             throw new SecurityException("設定備份金鑰安全權限失敗，禁止靜默略過: " + e.getMessage(), e);
+        }
+    }
+
+    // ---------- 明文暫存檔強化（F5） ----------
+
+    /** 盡力限制為擁有者讀寫（POSIX 0600／0700 或 Windows 擁有者 ACL）；失敗僅記錄，不中斷備份。 */
+    static void hardenBestEffort(Path path, boolean isDir) {
+        try {
+            hardenFilePermissions(path, isDir);
+        } catch (RuntimeException e) {
+            LOG.warning("明文暫存權限強化失敗（繼續執行）: " + path + " - " + e.getMessage());
+        }
+    }
+
+    /**
+     * 覆寫後刪除：以零覆寫全檔並強制寫回（fsync）後刪除。
+     * 注意：SSD 磨損均衡與檔案系統日誌使覆寫不保證物理抹除，
+     * 此為降低殘留可讀性的措施，非絕對保證（見文件）。
+     */
+    static void secureDelete(Path path) throws IOException {
+        if (path == null || !Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        long size = Files.size(path);
+        if (size > 0) {
+            byte[] zeros = new byte[8192];
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                    path, java.nio.file.StandardOpenOption.WRITE)) {
+                long written = 0;
+                while (written < size) {
+                    int chunk = (int) Math.min(zeros.length, size - written);
+                    ch.write(java.nio.ByteBuffer.wrap(zeros, 0, chunk), written);
+                    written += chunk;
+                }
+                ch.force(true);
+            }
+        }
+        Files.deleteIfExists(path);
+    }
+
+    static void secureDeleteQuietly(Path path) {
+        try {
+            secureDelete(path);
+        } catch (IOException e) {
+            LOG.warning("明文暫存覆寫刪除失敗: " + path + " - " + e.getMessage());
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static void deleteDirQuietly(Path dir) {
+        try {
+            Files.deleteIfExists(dir);
+        } catch (IOException ignored) {
         }
     }
 

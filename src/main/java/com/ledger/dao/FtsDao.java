@@ -34,7 +34,7 @@ public class FtsDao {
         List<Voucher> list = new ArrayList<>();
 
         if (sanitized.length() >= 3) {
-            String sql = "SELECT v.id, v.period_id, v.voucher_no, v.voucher_date, v.summary, v.status, " +
+            String sql = "SELECT v.id, v.period_id, v.voucher_no, v.voucher_date, v.summary, v.voucher_name, v.company_name, v.voucher_type, v.status, " +
                          "       v.preparer, v.reviewer, v.reversed_id, v.created_at, v.posted_at " +
                          "FROM vouchers_fts f " +
                          "JOIN vouchers v ON v.id = f.rowid " +
@@ -55,6 +55,9 @@ public class FtsDao {
                                 rs.getString("voucher_no"),
                                 rs.getString("voucher_date"),
                                 rs.getString("summary"),
+                                rs.getString("voucher_name"),
+                                rs.getString("company_name"),
+                                rs.getString("voucher_type"),
                                 rs.getString("status"),
                                 rs.getString("preparer"),
                                 rs.getString("reviewer"),
@@ -73,7 +76,7 @@ public class FtsDao {
         // 若無匹配或查詢字元少於 3 個，使用帶跳脫保護的 LIKE 查詢
         if (list.isEmpty()) {
             String escapedLike = sanitized.replace("/", "//").replace("%", "/%").replace("_", "/_");
-            String likeSql = "SELECT v.id, v.period_id, v.voucher_no, v.voucher_date, v.summary, v.status, " +
+            String likeSql = "SELECT v.id, v.period_id, v.voucher_no, v.voucher_date, v.summary, v.voucher_name, v.company_name, v.voucher_type, v.status, " +
                              "       v.preparer, v.reviewer, v.reversed_id, v.created_at, v.posted_at " +
                              "FROM vouchers v " +
                              "WHERE (v.summary LIKE ? ESCAPE '/' OR v.voucher_no LIKE ? ESCAPE '/') " +
@@ -94,6 +97,9 @@ public class FtsDao {
                                 rs.getString("voucher_no"),
                                 rs.getString("voucher_date"),
                                 rs.getString("summary"),
+                                rs.getString("voucher_name"),
+                                rs.getString("company_name"),
+                                rs.getString("voucher_type"),
                                 rs.getString("status"),
                                 rs.getString("preparer"),
                                 rs.getString("reviewer"),

@@ -8,15 +8,25 @@
 
 - 傳票名稱指傳票種類名稱，三種：**轉帳傳票、收款傳票、付款傳票**，預設轉帳傳票。
 - 儲存於 `vouchers.voucher_name`（schema v9）。與內部 `voucher_type`
- （`NORMAL`／`YEAR_END_CLOSE`／`YEAR_END_REVERSE`，年結識別用）不同，兩者並存。
+ （`NORMAL`／`YEAR_END_CLOSE`／`YEAR_END_REVERSE`，年結識別用）不同，兩者並存；
+  兩者皆已貫穿 Model（`Voucher.voucherName`／`voucherType`）、DAO 讀寫與
+  查詢過濾（`VoucherDao.findAll(..., voucherTypeFilter)`）及匯出欄位（E3）。
 - 建立草稿時在傳票編輯對話框選種類；修改草稿不更動種類；紅字沖銷沿用原傳票種類。
 - 程式：`Voucher.VoucherKind`、`VoucherService.createDraft(..., VoucherKind, ...)`。
 
 ## 2. 公司名稱（商業名稱）
 
-- 存於 `system_meta`，鍵 `company_name`，未設定時為空字串。
+- 目前設定存於 `system_meta`，鍵 `company_name`，未設定時為空字串。
+- **逐張快照（E1，schema v11）**：建立傳票時自 `system_meta.company_name`
+  快照寫入 `vouchers.company_name`（單一建立路徑，含調整／年結／期初／
+  沖銷草稿）；公司日後改名不影響舊傳票，已過帳後受唯讀觸發器保護。
+  草稿修改保留建立時快照。舊傳票於 v11 遷移時以目前 `system_meta` 值
+  回填；未設定時維持 NULL，不發明名稱。
+- **未設定警告（E2）**：只警告、不阻擋建立。建立傳票時警告寫入審計
+  （`COMPANY_NAME_MISSING_WARNING`），UI 建立成功訊息與系統分頁提示
+  顯示警告（`VoucherService.companyNameWarning()`）。
 - 設定位置：系統分頁「商業名稱」欄位；僅 **CHECKER** 可改，其餘角色唯讀。
-- 用途：傳票 CSV／xlsx 匯出表頭帶出商業名稱。
+- 用途：傳票匯出採逐張快照（快照為空如實顯示未設定，不以目前設定回填）。
 - 程式：`VoucherService.getCompanyName()`／`setCompanyName(name, operator)`。
 - 注意：系統分頁控制器 `SystemTabController`／`system-tab.fxml` 已接進
   `main.fxml`（`<fx:include fx:id="systemTab" source="system-tab.fxml"/>`），
@@ -31,14 +41,21 @@
   記錄；僅已過帳傳票可核准，核准人不得為制單人或審核人，每張傳票限一位核准人。
 - 查詢：`VoucherService.listSignatures(voucherId)`；傳票分頁有「簽核歷程」「記錄核准」按鈕。
 
-## 4. 傳票列印／匯出
+## 4. 傳票匯出（列印延後）
 
-- `VoucherExportService.exportVoucherCsv(voucherId, target)`／`exportVoucherXlsx(voucherId, target)`。
-- 表頭帶出商業名稱、傳票名稱、日期、傳票號碼、會計項目、摘要、金額、
-  制單／審核／核准人；每筆分錄一列。
+- 單張：`VoucherExportService.exportVoucherCsv(voucherId, target)`／
+  `exportVoucherXlsx(voucherId, target)`。
+- **批次（E4）**：`exportVouchersCsv(startDate, endDate, target)`／
+  `exportVouchersXlsx(...)` 依日期區間（含起訖日）匯出單一檔案，
+  表頭列加明細列，每列含公司名稱快照、傳票號碼／日期／名稱、
+  `voucher_type`、狀態、科目、摘要、金額、制單／審核／核准人；
+  空區間產生僅含表頭的檔案並回傳 0 張，不合法區間拒絕。
 - 公式注入防護沿用 `ReportService` 模式：CSV 以 tab 前綴中和 `=`、`+`、`-`、`@`
-  開頭文字並加引號；xlsx 一律 STRING 儲存格、危險開頭加單引號，永不建立公式儲存格。
-- 傳票分頁「匯出傳票」按鈕可選 CSV 或 xlsx。
+  開頭文字並加引號；xlsx 一律 STRING 儲存格、危險開頭加單引號，永不建立公式儲存格；
+  xlsx 以 SXSSF 串流寫入。
+- 傳票分頁「匯出傳票」「批次匯出」按鈕可選 CSV 或 xlsx。
+- **列印與簽名圖檔本批不做（E5 延後）**：JavaFX 視覺啟動尚未驗證、
+  簽名圖檔為另一塊工程；簽核維持文字歷程（§3）。
 
 ## 5. 必要附件規則（原始憑證）
 

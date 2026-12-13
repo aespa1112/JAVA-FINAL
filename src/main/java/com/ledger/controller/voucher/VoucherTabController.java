@@ -287,6 +287,57 @@ public class VoucherTabController {
         }
     }
 
+    /** E4：依日期區間批次匯出傳票（單一 xlsx／CSV，含公司名稱快照與 voucher_type）。 */
+    @FXML
+    public void onExportVouchersBatch() {
+        javafx.scene.control.DatePicker startPicker =
+                new javafx.scene.control.DatePicker(java.time.LocalDate.now().withDayOfMonth(1));
+        javafx.scene.control.DatePicker endPicker =
+                new javafx.scene.control.DatePicker(java.time.LocalDate.now());
+        javafx.scene.control.Dialog<javafx.util.Pair<java.time.LocalDate, java.time.LocalDate>> dialog =
+                new javafx.scene.control.Dialog<>();
+        dialog.setTitle("批次匯出傳票");
+        dialog.setHeaderText("選擇傳票日期區間（含起訖日），匯出為單一檔案（表頭列加明細列）");
+        javafx.scene.layout.GridPane grid = new javafx.scene.layout.GridPane();
+        grid.setHgap(10);
+        grid.setVgap(10);
+        grid.add(new javafx.scene.control.Label("起始日期:"), 0, 0);
+        grid.add(startPicker, 1, 0);
+        grid.add(new javafx.scene.control.Label("結束日期:"), 0, 1);
+        grid.add(endPicker, 1, 1);
+        dialog.getDialogPane().setContent(grid);
+        dialog.getDialogPane().getButtonTypes().addAll(
+                javafx.scene.control.ButtonType.OK, javafx.scene.control.ButtonType.CANCEL);
+        dialog.setResultConverter(button -> button == javafx.scene.control.ButtonType.OK
+                && startPicker.getValue() != null && endPicker.getValue() != null
+                ? new javafx.util.Pair<>(startPicker.getValue(), endPicker.getValue()) : null);
+        var range = dialog.showAndWait();
+        if (range.isEmpty()) {
+            return;
+        }
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("批次匯出傳票");
+        chooser.setInitialFileName("vouchers_" + range.get().getKey() + "_" + range.get().getValue() + ".csv");
+        chooser.getExtensionFilters().addAll(
+                new FileChooser.ExtensionFilter("CSV", "*.csv"),
+                new FileChooser.ExtensionFilter("Excel", "*.xlsx"));
+        File file = chooser.showSaveDialog(voucherTable.getScene().getWindow());
+        if (file == null) {
+            return;
+        }
+        try {
+            int count = file.getName().toLowerCase().endsWith(".xlsx")
+                    ? exportService.exportVouchersXlsx(range.get().getKey().toString(),
+                            range.get().getValue().toString(), file.toPath())
+                    : exportService.exportVouchersCsv(range.get().getKey().toString(),
+                            range.get().getValue().toString(), file.toPath());
+            host.showInfo("批次匯出完成", "共匯出 " + count + " 張傳票至:\n" + file.getAbsolutePath()
+                    + (count == 0 ? "\n（區間內無傳票，檔案僅含表頭）" : ""));
+        } catch (Exception e) {
+            host.showError("批次匯出失敗", e.getMessage());
+        }
+    }
+
     @FXML
     public void onShowSignatures() {
         Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
@@ -687,8 +738,12 @@ public class VoucherTabController {
                 if (existing == null) {
                     voucherService.createDraft(datePicker.getValue().toString(), summaryField.getText(),
                             kindCombo.getValue(), preparerField.getText(), entries);
+                    // E2：公司名稱未設定只警告、不阻擋建立
+                    String companyWarn = voucherService.companyNameWarning()
+                            .map(w -> "\n注意：" + w).orElse("");
                     host.showInfo("成功", "已成功建立傳票草稿！"
-                            + (deadlineWarnLabel.getText().isEmpty() ? "" : "\n注意：" + deadlineWarnLabel.getText()));
+                            + (deadlineWarnLabel.getText().isEmpty() ? "" : "\n注意：" + deadlineWarnLabel.getText())
+                            + companyWarn);
                 } else {
                     voucherService.updateDraft(existing.id(), datePicker.getValue().toString(), summaryField.getText(), preparerField.getText(), entries);
                     host.showInfo("成功", "已更新傳票草稿！");

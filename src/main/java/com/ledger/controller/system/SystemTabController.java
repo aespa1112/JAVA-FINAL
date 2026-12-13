@@ -148,9 +148,11 @@ public class SystemTabController {
             saveCompanyNameButton.setDisable(!editable);
         }
         if (companyNameHint != null) {
-            companyNameHint.setText(editable
-                    ? "僅會計師（CHECKER）可修改商業名稱；將顯示於傳票匯出表頭。"
-                    : "商業名稱僅會計師（CHECKER）可修改；目前角色為 " + role + "，唯讀。");
+            // E2：未設定只警告、不阻擋；新傳票快照將為空
+            String warn = voucherService.companyNameWarning().map(w -> "⚠ " + w + " ").orElse("");
+            companyNameHint.setText(warn + (editable
+                    ? "僅會計師（CHECKER）可修改商業名稱；建立傳票時快照寫入該張傳票，改名不影響舊傳票。"
+                    : "商業名稱僅會計師（CHECKER）可修改；目前角色為 " + role + "，唯讀。"));
         }
     }
 
