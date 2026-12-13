@@ -191,7 +191,7 @@ assertEquals(1, voucherDao.countAll(), "正常取得後應有一張取得傳票"
 @DisplayName("R12-P0-03: 租戶庫亦為真實租用制：兩次 getForTenant 為獨立連線、closeTenant 釋放全部租用")
 void r12_p0_03_tenantRealLeaseSemantics() throws Exception {
 String tenantId = "lease_tenant_r12";
-TenantSecurityService.grant(tenantId, "lease_test");
+TenantSecurityService.grant(tenantId, "lease_test", "Admin");
 SessionContext.enableTestIdentityProvider("Amy");
 Path tenantFile = Paths.get(TenantPathResolver.resolveDbPath(tenantId)).toAbsolutePath().normalize();
 try {
@@ -225,7 +225,7 @@ assertEquals(base, DbManager.getActiveLeaseCount(), "租戶租用全釋放後總
 } finally {
 SessionContext.disableTestIdentityProvider();
 DbManager.closeAllTenants();
-TenantSecurityService.revoke(tenantId);
+TenantSecurityService.revoke(tenantId, "Admin");
 TenantSecurityService.revokeUser("amy", tenantId, "Admin");
 Files.deleteIfExists(tenantFile);
 Files.deleteIfExists(Paths.get(tenantFile + "-wal"));
@@ -868,7 +868,7 @@ try {
 // 1. 正常授權租戶 DB：prepareAndVerifyDatabaseFile + getForTenant + PRAGMA database_list 實體驗證
 Path realPrepared = TenantPathResolver.prepareAndVerifyDatabaseFile(safeRelPath, tenantRoot);
 assertTrue(realPrepared.startsWith(tenantRoot.toRealPath()));
-TenantSecurityService.grant(authTenantId, "r13_test");
+TenantSecurityService.grant(authTenantId, "r13_test", "Admin");
 // 兩層授權：開啟租戶庫另須目前使用者的 user_tenants 授權。
 SessionContext.enableTestIdentityProvider("Amy");
 TenantSecurityService.grantUser("amy", authTenantId, "Admin");
@@ -930,7 +930,7 @@ Files.deleteIfExists(Paths.get(raceDb + "-wal"));
 Files.deleteIfExists(Paths.get(raceDb + "-shm"));
 }
 } finally {
-TenantSecurityService.revoke(authTenantId);
+TenantSecurityService.revoke(authTenantId, "Admin");
 DbManager.closeAllTenants();
 DbManager.closeCurrent();
 if (isWindows) {
@@ -1335,7 +1335,7 @@ assertEquals(0, rs.getInt(1), "遷移失敗回滾後不得留下部分版本紀�
 
 // 3. 16 執行緒併發首次初始化同一全新租戶資料庫 + WAL/SHM 模式與檔案驗證
 String concTenant = "r13_conc_mig_tenant";
-TenantSecurityService.grant(concTenant, "r13_test");
+TenantSecurityService.grant(concTenant, "r13_test", "Admin");
 // 兩層授權：16 條執行緒皆以靜態測試身分（Amy）解析使用者，須先核發個人授權。
 SessionContext.enableTestIdentityProvider("Amy");
 TenantSecurityService.grantUser("amy", concTenant, "Admin");
@@ -1371,7 +1371,7 @@ TenantPathResolver.verifyOpenedSqliteConnection(c, realConc, tenantRoot);
 pool.shutdownNow();
 pool.awaitTermination(5, TimeUnit.SECONDS);
 DbManager.closeAllTenants();
-TenantSecurityService.revoke(concTenant);
+TenantSecurityService.revoke(concTenant, "Admin");
 Files.deleteIfExists(concTenantFile);
 Files.deleteIfExists(Paths.get(concTenantFile + "-wal"));
 Files.deleteIfExists(Paths.get(concTenantFile + "-shm"));

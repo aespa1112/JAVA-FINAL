@@ -554,4 +554,39 @@ public class DepreciationMethodTest {
         assertEquals(14_703L, adjustmentService.accumulatedDepreciationPosted("FA-M12", ACC_DEP_ACCOUNT));
         assertEquals(30, fixedAssetService.findByCode("FA-M12").orElseThrow().usefulLifeMonths());
     }
+
+    // =========================================================================
+    // M13：定率遞減法定率邊界（D 批：BigDecimal 牛頓法，移除 double/Math.pow）
+    // 期望值以 50 位有效數字獨立驗算後 HALF_UP 取 10 位小數。
+    // =========================================================================
+
+    @Test
+    @DisplayName("M13: 定率邊界——殘值極小／年限 1 個月／成本極小／率趨近 0 與 1，BigDecimal 精確捨入")
+    void testM13_DecliningBalanceRateBoundaries() {
+        // 殘值 1 分、成本 120,000、60 個月：1−(1/120000)^0.2
+        assertEquals(new BigDecimal("0.9035807496"),
+                AdjustmentService.decliningBalanceRate(120_000L, 1L, 60));
+        // 年限恰 12 個月：定率＝1−殘值/成本
+        assertEquals(new BigDecimal("0.0100000000"),
+                AdjustmentService.decliningBalanceRate(100L, 99L, 12));
+        assertEquals(new BigDecimal("0.9900000000"),
+                AdjustmentService.decliningBalanceRate(100L, 1L, 12));
+        // 年限 1 個月：1−(1/2)^12＝0.999755859375→0.9997558594（率趨近 1）
+        assertEquals(new BigDecimal("0.9997558594"),
+                AdjustmentService.decliningBalanceRate(100L, 50L, 1));
+        // 成本極小（2 分／3 分）
+        assertEquals(new BigDecimal("0.5000000000"),
+                AdjustmentService.decliningBalanceRate(2L, 1L, 12));
+        assertEquals(new BigDecimal("0.1835034191"),
+                AdjustmentService.decliningBalanceRate(3L, 2L, 24));
+        // 殘值 1 分、成本 10 億分、12 個月：1−10^-9
+        assertEquals(new BigDecimal("0.9999999990"),
+                AdjustmentService.decliningBalanceRate(1_000_000_000L, 1L, 12));
+        // 殘值趨近成本、年限 600 個月：率趨近 0 但不為 0
+        assertEquals(new BigDecimal("0.0000000200"),
+                AdjustmentService.decliningBalanceRate(1_000_000L, 999_999L, 600));
+        // 殘值 0：定率為 1（與 M03 一致，不另設假設殘值）
+        assertEquals(BigDecimal.ONE,
+                AdjustmentService.decliningBalanceRate(120_000L, 0L, 60));
+    }
 }

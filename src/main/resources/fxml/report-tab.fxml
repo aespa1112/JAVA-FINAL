@@ -25,6 +25,14 @@
         <Button text="匯出總分類帳 Excel" onAction="#onExportGeneralLedgerXlsx" styleClass="button-success"/>
     </HBox>
     <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="CSV 匯出:"/>
+        <Button text="匯出資產負債表 CSV" onAction="#onExportBalanceSheetCsv" styleClass="button-success"/>
+        <Button text="匯出損益表 CSV" onAction="#onExportIncomeStatementCsv" styleClass="button-success"/>
+        <Button text="匯出權益變動表 CSV" onAction="#onExportEquityChangesCsv" styleClass="button-success"/>
+        <Button text="匯出現金流量表 CSV" onAction="#onExportCashFlowCsv" styleClass="button-success"/>
+        <Button text="匯出總分類帳 CSV" onAction="#onExportGeneralLedgerCsv" styleClass="button-success"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="比較期（上期）區間:"/>
         <DatePicker fx:id="priorStartDatePicker" promptText="上期開始日期" prefWidth="130"/>
         <Label text="至"/>
@@ -35,6 +43,14 @@
         <Button text="損益表比較期 Excel" onAction="#onExportIncomeStatementComparisonXlsx" styleClass="button-success"/>
         <Button text="權益變動表比較期 Excel" onAction="#onExportEquityChangesComparisonXlsx" styleClass="button-success"/>
         <Button text="現金流量表比較期 Excel" onAction="#onExportCashFlowComparisonXlsx" styleClass="button-success"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="比較期 CSV 匯出:"/>
+        <Button text="試算表比較期 CSV" onAction="#onExportTrialBalanceComparisonCsv" styleClass="button-success"/>
+        <Button text="資負表比較期 CSV" onAction="#onExportBalanceSheetComparisonCsv" styleClass="button-success"/>
+        <Button text="損益表比較期 CSV" onAction="#onExportIncomeStatementComparisonCsv" styleClass="button-success"/>
+        <Button text="權益變動表比較期 CSV" onAction="#onExportEquityChangesComparisonCsv" styleClass="button-success"/>
+        <Button text="現金流量表比較期 CSV" onAction="#onExportCashFlowComparisonCsv" styleClass="button-success"/>
     </HBox>
 
     <TabPane VBox.vgrow="ALWAYS" tabClosingPolicy="UNAVAILABLE">

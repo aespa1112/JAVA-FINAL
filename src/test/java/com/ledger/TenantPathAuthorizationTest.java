@@ -94,7 +94,7 @@ public class TenantPathAuthorizationTest {
 
     /** 以已授權身分建立 legacy 租戶庫（內部 client_id = TENANT），完成後切回 HOME。 */
     private void createTenantLegacyDb() throws Exception {
-        TenantSecurityService.grant(TENANT, "b1 test");
+        TenantSecurityService.grant(TENANT, "b1 test", "Admin");
         TenantSecurityService.grantUser("amy", TENANT, "Admin");
         DbManager.switchDatabase(TENANT_DB);
         try (Connection c = DbManager.get();
@@ -201,7 +201,7 @@ public class TenantPathAuthorizationTest {
     @Test
     @DisplayName("B1-06 新建帳套檔名對應已註冊租戶時未授權被拒且不建立檔案")
     void newFileWithRegisteredTenantNameDenied() {
-        TenantSecurityService.grant("b1_newtenant", "b1 test");
+        TenantSecurityService.grant("b1_newtenant", "b1 test", "Admin");
         Path target = Paths.get("data/b1_newtenant.db");
         assertFalse(Files.exists(target));
         assertThrows(SecurityException.class,
@@ -226,7 +226,7 @@ public class TenantPathAuthorizationTest {
     @DisplayName("B1-08 tenant_acl 已停用的租戶庫仍受管制（不得降格為非租戶庫放行）")
     void disabledTenantStillGated() throws Exception {
         createTenantLegacyDb();
-        TenantSecurityService.revoke(TENANT);
+        TenantSecurityService.revoke(TENANT, "Admin");
         // 即使 Amy 仍持有個人授權，tenant_acl 停用即拒絕。
         assertThrows(SecurityException.class, () -> DbManager.switchDatabase(TENANT_DB));
         assertEquals(HOME_DB, DbManager.getCurrentDbPath());

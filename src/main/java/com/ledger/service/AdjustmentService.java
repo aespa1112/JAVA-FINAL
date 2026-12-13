@@ -10,6 +10,7 @@ import com.ledger.model.Voucher;
 import com.ledger.model.VoucherEntry;
 import com.ledger.util.MoneyUtil;
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -156,7 +157,11 @@ public record DepreciationMethodChange(
 ) {
 }
 
-/** 定率遞減法的年定率（小數，如 0.3012 表 30.12%/年），HALF_UP 取 10 位小數。 */
+/** 定率遞減法的年定率（小數，如 0.3012 表 30.12%/年），HALF_UP 取 10 位小數。
+ * 全程 BigDecimal 計算（D 批，2026-12-13：移除 double/Math.pow 已知偏差）：
+ * 年定率＝1−(殘值÷成本)^(12÷耐用月數)。先以牛頓法求每月保留率
+ * m＝(殘值÷成本)^(1÷耐用月數)（整數次方，34 位有效數字），
+ * 再取年定率＝1−m^12。金額仍為 minor units，率本身為無因次小數。 */
 public static BigDecimal decliningBalanceRate(long costMinor, long salvageMinor,
                                               int usefulLifeMonths) {
 if (costMinor <= 0) {
@@ -171,9 +176,29 @@ throw new BusinessException("估計殘值必須 >= 0 且小於成本");
 if (salvageMinor == 0) {
 return BigDecimal.ONE;
 }
-double years = usefulLifeMonths / 12.0;
-double rate = 1.0 - Math.pow((double) salvageMinor / (double) costMinor, 1.0 / years);
-return BigDecimal.valueOf(rate).setScale(10, RoundingMode.HALF_UP);
+MathContext mc = new MathContext(34, RoundingMode.HALF_UP);
+BigDecimal ratio = BigDecimal.valueOf(salvageMinor)
+        .divide(BigDecimal.valueOf(costMinor), mc);
+// 牛頓法求 m^usefulLifeMonths = ratio。ratio<1 故根 m<1，
+// 自 m=1（根的上方）迭代單調收斂且恆為正；收斂門檻遠小於
+// 最終 10 位小數的捨入單位，確保捨入結果為真值捨入。
+BigDecimal m = BigDecimal.ONE;
+BigDecimal months = BigDecimal.valueOf(usefulLifeMonths);
+BigDecimal tolerance = new BigDecimal("1E-30");
+for (int i = 0; i < 200; i++) {
+    BigDecimal f = m.pow(usefulLifeMonths, mc).subtract(ratio);
+    if (f.signum() == 0) {
+        break;
+    }
+    BigDecimal derivative = months.multiply(m.pow(usefulLifeMonths - 1, mc), mc);
+    BigDecimal delta = f.divide(derivative, mc);
+    m = m.subtract(delta);
+    if (delta.abs().compareTo(tolerance) < 0) {
+        break;
+    }
+}
+BigDecimal rate = BigDecimal.ONE.subtract(m.pow(12, mc));
+return rate.setScale(10, RoundingMode.HALF_UP);
 }
 
 /**
