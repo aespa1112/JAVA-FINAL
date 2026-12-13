@@ -48,7 +48,9 @@
     （如 `收款傳票,付款傳票`；預設為空＝規則未啟用）；
   - `attachment_rule_threshold_minor`：金額門檻（分，傳票借方總額達門檻才適用；預設 0）。
 - 設定方法：`VoucherService.setAttachmentRule(mode, types, thresholdMinor, operator)`，
-  僅 CHECKER 可改；讀取：`getAttachmentRule()`。
+  僅 CHECKER 可改；讀取：`getAttachmentRule()`。系統設定分頁「必要附件規則」
+  區塊提供設定 UI（2026-12-13 D 批）：顯示現行規則、切換模式、勾選適用
+  種類、設定門檻（元）；CHECKER 強制在服務層，UI 只傳目前操作者。
 - 過帳檢查（`VoucherService.post`）：種類在清單內、金額達門檻、且無狀態為
   `ACTIVE` 的附件時——
   - `WARN`：須由 CHECKER 填寫例外理由方可過帳（`post(id, reviewer, reason)`），
@@ -76,7 +78,10 @@
   理由必填，並寫入 `ATTACH_VOID` 審計紀錄；檔案保留、狀態改為 `VOID`、
   歷程可查。作廢不是銷毀，**不經保存年限屆滿閘門**——保存年限閘門
   （商業會計法第 38 條）只約束真正刪除檔案的核准銷毀路徑
-  （`deleteAttachment` 三參數版，CHECKER＋理由＋保存年限閘門）。
+  （`deleteAttachment` 三參數版，CHECKER＋理由＋保存年限閘門；
+  2026-12-13 D 批起草稿附件走三參數核准銷毀亦受同一閘門——
+  年限屆滿＋實際決算完成日登記，未登記者拒絕；二參數草稿直接刪除
+  為草稿修正路徑，維持不設閘門）。
   若作廢也要等保存年限屆滿，已過帳傳票的錯寫憑證（如發票字軌繕寫錯誤）
   在屆滿前將永遠無法作廢更正，故作廢與銷毀分開把關。
   草稿傳票附件維持原規則（MAKER／CHECKER、理由必填）。

@@ -14,6 +14,7 @@ import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.scene.control.Button;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.DatePicker;
 import javafx.scene.control.Label;
@@ -53,6 +54,10 @@ import java.util.List;
  * 可依狀態篩選；不新增、不修改資產，金額以 minor units 經
  * {@link MoneyUtil#format(long)} 顯示為元。清單查詢本身無角色限制，
  * 沿用本頁慣例（法規／用量列表同為可見唯讀），不另創角色規則。</p>
+ * <p>D4：同分頁另含必要附件規則設定（P0-02）：顯示現行模式／適用種類／
+ * 金額門檻，可切換 WARN／ENFORCE、勾選適用傳票種類、設定門檻。
+ * CHECKER 強制在 {@link VoucherService#setAttachmentRule} 服務層；
+ * UI 只傳目前登入操作者、不做自己的角色判斷。預設 WARN＋未啟用不變。</p>
  */
 public class SystemTabController {
 
@@ -104,6 +109,15 @@ public class SystemTabController {
     @FXML private TableColumn<FixedAsset, String> colAssetMethod;
     @FXML private TableColumn<FixedAsset, String> colAssetEstimatedTotal;
 
+    @FXML private Label attachmentRuleCurrentLabel;
+    @FXML private ComboBox<String> attachmentRuleModeCombo;
+    @FXML private CheckBox attachmentRuleTransferCheck;
+    @FXML private CheckBox attachmentRuleReceiptCheck;
+    @FXML private CheckBox attachmentRulePaymentCheck;
+    @FXML private TextField attachmentRuleThresholdField;
+    @FXML private Button saveAttachmentRuleButton;
+    @FXML private Label attachmentRuleHint;
+
     private VoucherService voucherService;
     private RegulationVersionService regulationService;
     private FixedAssetService fixedAssetService;
@@ -117,6 +131,7 @@ public class SystemTabController {
         initRegulationRegistry();
         initDepreciationSection();
         initAssetListSection();
+        initAttachmentRuleSection();
     }
 
     /** 依目前登入者角色決定欄位是否可編輯；僅 CHECKER 可改。 */
@@ -503,5 +518,75 @@ public class SystemTabController {
             return OperatorRole.AUDITOR;
         }
         return OperatorRole.resolve(user);
+    }
+
+    // ---- 必要附件規則（D4，P0-02） ----
+
+    private void initAttachmentRuleSection() {
+        attachmentRuleModeCombo.setItems(FXCollections.observableArrayList("WARN", "ENFORCE"));
+        // 首次載入失敗（如資料庫尚未就緒）不阻擋分頁開啟，留待按「重新整理」重試。
+        try {
+            onRefreshAttachmentRule();
+        } catch (Exception e) {
+            attachmentRuleHint.setText("必要附件規則載入失敗：" + e.getMessage());
+        }
+    }
+
+    /** 讀取現行必要附件規則並反映到欄位（唯讀顯示，任何角色可看）。 */
+    @FXML
+    public void onRefreshAttachmentRule() {
+        if (attachmentRuleModeCombo == null) {
+            return;
+        }
+        try {
+            VoucherService.AttachmentRule rule = voucherService.getAttachmentRule();
+            attachmentRuleModeCombo.setValue(rule.mode());
+            attachmentRuleTransferCheck.setSelected(rule.types().contains("轉帳傳票"));
+            attachmentRuleReceiptCheck.setSelected(rule.types().contains("收款傳票"));
+            attachmentRulePaymentCheck.setSelected(rule.types().contains("付款傳票"));
+            attachmentRuleThresholdField.setText(MoneyUtil.toMajor(rule.thresholdMinor()).toPlainString());
+            attachmentRuleCurrentLabel.setText(describeAttachmentRule(rule));
+            attachmentRuleHint.setText("設定僅限會計師（CHECKER），由服務層強制；變更會寫入審計紀錄。");
+        } catch (Exception e) {
+            attachmentRuleHint.setText("必要附件規則載入失敗：" + e.getMessage());
+        }
+    }
+
+    static String describeAttachmentRule(VoucherService.AttachmentRule rule) {
+        String modeText = "ENFORCE".equals(rule.mode()) ? "ENFORCE（強制）" : "WARN（警告）";
+        String typesText = rule.types().isEmpty()
+                ? "未啟用（未選適用種類）" : String.join("、", rule.types());
+        String thresholdText = rule.thresholdMinor() <= 0
+                ? "不限金額" : "借方總額達 " + MoneyUtil.format(rule.thresholdMinor()) + " 元";
+        return modeText + "；適用種類：" + typesText + "；門檻：" + thresholdText;
+    }
+
+    /** 儲存必要附件規則；CHECKER 強制在服務層，UI 只傳目前操作者。 */
+    @FXML
+    public void onSaveAttachmentRule() {
+        if (attachmentRuleModeCombo == null) {
+            return;
+        }
+        try {
+            List<String> types = new ArrayList<>();
+            if (attachmentRuleTransferCheck.isSelected()) {
+                types.add("轉帳傳票");
+            }
+            if (attachmentRuleReceiptCheck.isSelected()) {
+                types.add("收款傳票");
+            }
+            if (attachmentRulePaymentCheck.isSelected()) {
+                types.add("付款傳票");
+            }
+            String thresholdText = attachmentRuleThresholdField.getText() == null
+                    ? "" : attachmentRuleThresholdField.getText().trim();
+            long thresholdMinor = thresholdText.isEmpty() ? 0L : MoneyUtil.toMinor(thresholdText);
+            voucherService.setAttachmentRule(
+                    attachmentRuleModeCombo.getValue(), types, thresholdMinor, SessionContext.getUser());
+            onRefreshAttachmentRule();
+            attachmentRuleHint.setText("已儲存必要附件規則：" + attachmentRuleCurrentLabel.getText());
+        } catch (Exception e) {
+            attachmentRuleHint.setText("儲存失敗：" + e.getMessage());
+        }
     }
 }

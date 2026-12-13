@@ -593,6 +593,55 @@ public class RetentionAuditTest {
     }
 
     @Test
+    @DisplayName("C21: 草稿附件三參數核准銷毀亦受保存閘門（D 批統一）——未屆滿拒絕、未登記決算日拒絕、屆滿且已登記可銷毀")
+    void testC21_DraftAttachmentDestructionGate() throws Exception {
+        // 未屆滿：2025 年度草稿（保存須至 2031）→ 核准銷毀拒絕，附件保留。
+        Voucher recentDraft = draftVoucher("2025-06-01", "草稿附件核准銷毀測試-未屆滿");
+        Path srcRecent = tempFile(".pdf", "草稿附件".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        AttachmentService.Attachment attRecent;
+        try {
+            attRecent = attachmentService.addAttachment(recentDraft.id(), srcRecent, null, "Amy");
+        } finally {
+            Files.deleteIfExists(srcRecent);
+        }
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                attachmentService.deleteAttachment(attRecent.id(), "Bob", "提早銷毀草稿附件"));
+        assertTrue(be.getMessage().contains("未達法定保存年限"), be.getMessage());
+        assertEquals(1, attachmentService.listByVoucher(recentDraft.id()).size());
+
+        // 已屆滿但未登記實際決算完成日：2019 年度草稿 → 比照 P0-05 拒絕制拒絕。
+        Voucher oldDraft = draftVoucher("2019-06-01", "草稿附件核准銷毀測試-未登記");
+        Path srcOld = tempFile(".pdf", "舊草稿附件".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        AttachmentService.Attachment attOld;
+        try {
+            attOld = attachmentService.addAttachment(oldDraft.id(), srcOld, null, "Amy");
+        } finally {
+            Files.deleteIfExists(srcOld);
+        }
+        BusinessException be2 = assertThrows(BusinessException.class, () ->
+                attachmentService.deleteAttachment(attOld.id(), "Bob", "銷毀舊草稿附件"));
+        assertTrue(be2.getMessage().contains("尚未登記實際決算完成日"), be2.getMessage());
+        assertEquals(1, attachmentService.listByVoucher(oldDraft.id()).size());
+
+        // 已屆滿且已登記：先登記 2018 年度實際決算完成日（2019-05-01，
+        // 保存 5 年至 2024-05-01 已屆滿；登記時該年度不得有未過帳草稿，
+        // 故先登記再建草稿），草稿附件核准銷毀成功並留 destruction_log。
+        retentionService.recordAnnualClosingCompletion(2018, LocalDate.of(2019, 5, 1), "Bob");
+        Voucher expiredDraft = draftVoucher("2018-06-01", "草稿附件核准銷毀測試-已屆滿");
+        Path srcExpired = tempFile(".pdf", "屆滿草稿附件".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        AttachmentService.Attachment attExpired;
+        try {
+            attExpired = attachmentService.addAttachment(expiredDraft.id(), srcExpired, null, "Amy");
+        } finally {
+            Files.deleteIfExists(srcExpired);
+        }
+        attachmentService.deleteAttachment(attExpired.id(), "Bob", "保存年限屆滿銷毀草稿附件");
+        assertTrue(attachmentService.listByVoucher(expiredDraft.id()).isEmpty());
+        assertFalse(Files.exists(Paths.get(attExpired.storedPath())));
+        assertEquals(1, countDestructionLogSafe());
+    }
+
+    @Test
     @DisplayName("C20: 遷移後 schema_version 為 10（v10），且新欄位存在")
     void testC20_SchemaVersion4() throws SQLException {
         try (Connection conn = DbManager.get()) {

@@ -546,6 +546,133 @@ host.showError("匯出失敗", e.getMessage());
     }
 
     // ------------------------------------------------------------------
+    // D5：其餘五份報表與五份比較期報表的 CSV 匯出按鈕（試算表單期 CSV
+    // 原已有）。CSV service 方法皆已存在，沿用既有匯出邏輯與公式注入
+    // 防護（escapeCsv 含去前導空白檢查）；總分類帳無比較期版本。
+    // ------------------------------------------------------------------
+
+    /** 供 CSV 匯出按鈕共用的匯出流程（與 exportXlsx 同模式）。 */
+    private void exportCsv(String title, String initialFileName, String label, XlsxExporter exporter) {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle(title);
+        chooser.setInitialFileName(initialFileName);
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV 檔案 (*.csv)", "*.csv"));
+        File file = chooser.showSaveDialog(null);
+        if (file != null) {
+            try {
+                exporter.export(file.toPath());
+                host.showInfo("匯出成功", label + "已成功匯出至:\n" + file.getAbsolutePath());
+            } catch (Exception e) {
+                host.showError("匯出失敗", e.getMessage());
+            }
+        }
+    }
+
+    @FXML
+    public void onExportBalanceSheetCsv() {
+        String asOf = currentEnd();
+        exportCsv("匯出資產負債表 CSV", "Balance_Sheet_" + LocalDate.now() + ".csv", "資產負債表",
+                target -> reportService.exportBalanceSheetCsv(asOf, target));
+    }
+
+    @FXML
+    public void onExportIncomeStatementCsv() {
+        String start = currentStart();
+        String end = currentEnd();
+        exportCsv("匯出損益表 CSV", "Income_Statement_" + LocalDate.now() + ".csv", "損益表",
+                target -> reportService.exportIncomeStatementCsv(start, end, target));
+    }
+
+    @FXML
+    public void onExportEquityChangesCsv() {
+        String start = currentStart();
+        String end = currentEnd();
+        exportCsv("匯出權益變動表 CSV", "Equity_Changes_" + LocalDate.now() + ".csv", "權益變動表",
+                target -> reportService.exportEquityChangesCsv(start, end, target));
+    }
+
+    @FXML
+    public void onExportCashFlowCsv() {
+        String start = currentStart();
+        String end = currentEnd();
+        exportCsv("匯出現金流量表 CSV", "Cash_Flow_" + LocalDate.now() + ".csv", "現金流量表",
+                target -> reportService.exportCashFlowCsv(start, end, target));
+    }
+
+    @FXML
+    public void onExportGeneralLedgerCsv() {
+        Account glAcc = glAccountCombo.getValue();
+        if (glAcc == null) {
+            host.showWarn("提示", "請先在總分類帳分頁選取科目");
+            return;
+        }
+        String start = currentStart();
+        String end = currentEnd();
+        exportCsv("匯出總分類帳 CSV",
+                "General_Ledger_" + glAcc.code() + "_" + LocalDate.now() + ".csv",
+                "總分類帳（" + glAcc.code() + " " + glAcc.name() + "）",
+                target -> reportService.exportGeneralLedgerCsv(glAcc.id(), glAcc.name(), start, end, target));
+    }
+
+    @FXML
+    public void onExportTrialBalanceComparisonCsv() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportCsv("匯出試算表比較期 CSV", "Trial_Balance_Comparison_" + LocalDate.now() + ".csv",
+                "試算表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportTrialBalanceComparisonCsv(start, end, priorStart, priorEnd, target));
+    }
+
+    @FXML
+    public void onExportBalanceSheetComparisonCsv() {
+        if (!requirePriorRange()) return;
+        String asOf = currentEnd();
+        String priorAsOf = pickerDate(priorEndDatePicker);
+        exportCsv("匯出資產負債表比較期 CSV", "Balance_Sheet_Comparison_" + LocalDate.now() + ".csv",
+                "資產負債表比較期（本期截止 " + asOf + "，上期截止 " + priorAsOf + "）",
+                target -> reportService.exportBalanceSheetComparisonCsv(asOf, priorAsOf, target));
+    }
+
+    @FXML
+    public void onExportIncomeStatementComparisonCsv() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportCsv("匯出損益表比較期 CSV", "Income_Statement_Comparison_" + LocalDate.now() + ".csv",
+                "損益表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportIncomeStatementComparisonCsv(start, end, priorStart, priorEnd, target));
+    }
+
+    @FXML
+    public void onExportEquityChangesComparisonCsv() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportCsv("匯出權益變動表比較期 CSV", "Equity_Changes_Comparison_" + LocalDate.now() + ".csv",
+                "權益變動表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportEquityChangesComparisonCsv(start, end, priorStart, priorEnd, target));
+    }
+
+    @FXML
+    public void onExportCashFlowComparisonCsv() {
+        if (!requirePriorRange()) return;
+        String start = currentStart();
+        String end = currentEnd();
+        String priorStart = pickerDate(priorStartDatePicker);
+        String priorEnd = pickerDate(priorEndDatePicker);
+        exportCsv("匯出現金流量表比較期 CSV", "Cash_Flow_Comparison_" + LocalDate.now() + ".csv",
+                "現金流量表比較期（本期 " + start + "～" + end + "，上期 " + priorStart + "～" + priorEnd + "）",
+                target -> reportService.exportCashFlowComparisonCsv(start, end, priorStart, priorEnd, target));
+    }
+
+    // ------------------------------------------------------------------
     // 稅務匯出（C1）：401／營所稅結算由已過帳傳票自動組裝
     // （TaxExportAssemblyService），扣繳所得人資料帳上無來源、單筆人工
     // 輸入。格式自訂、未對照財政部現行格式，僅供內部試算

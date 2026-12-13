@@ -347,12 +347,14 @@ public final class TenantSecurityService {
     }
 
     /**
-     * 低階租戶 ACL 寫入（註冊／重新啟用租戶），<b>不做角色檢查</b>：
-     * 無 UI／正式流程呼叫端，僅供測試 setup 與 {@link #registerTenant}
-     * 內部使用。正式環境註冊租戶一律經 {@link #registerTenant}
-     * （ADMIN 專屬並自動核發操作者個人授權），不得直接呼叫本方法。
+     * 低階租戶 ACL 寫入（註冊／重新啟用租戶）。僅 ADMIN 可執行
+     * （D 批，2026-12-13：補上與正式路徑一致的角色檢查，操作者經
+     * {@link SessionContext#resolveOperator} 解析，正式環境須與登入
+     * 身分一致）。無 UI 呼叫端，正式註冊仍建議經
+     * {@link #registerTenant}（另自動核發操作者個人授權）。
      */
-    public static synchronized void grant(String tenantId, String note) {
+    public static synchronized void grant(String tenantId, String note, String operator) {
+        requireAdminOperator(operator);
         if (!isHealthy()) {
             throw new SecurityException("Cannot grant: auth system unhealthy");
         }
@@ -371,10 +373,11 @@ public final class TenantSecurityService {
     }
 
     /**
-     * 低階租戶 ACL 停用，<b>不做角色檢查</b>（同 {@link #grant} 說明）：
-     * 無 UI／正式流程呼叫端，僅供測試 setup 使用。
+     * 低階租戶 ACL 停用。僅 ADMIN 可執行（同 {@link #grant} 說明，
+     * D 批補角色檢查）。無 UI 呼叫端。
      */
-    public static synchronized void revoke(String tenantId) {
+    public static synchronized void revoke(String tenantId, String operator) {
+        requireAdminOperator(operator);
         if (!isHealthy()) {
             throw new SecurityException("Cannot revoke: auth system unhealthy");
         }
@@ -419,7 +422,7 @@ public final class TenantSecurityService {
     public static synchronized String registerTenant(String tenantId, String note, String operator) {
         String normOp = requireAdminOperator(operator);
         String canonical = TenantPathResolver.normalizeTenantId(tenantId);
-        grant(canonical, note);
+        grant(canonical, note, normOp);
         grantUser(normOp, canonical, normOp);
         return canonical;
     }

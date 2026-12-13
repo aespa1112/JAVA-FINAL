@@ -98,7 +98,7 @@ public class R10SecurityTest {
     @Test
     @DisplayName("R10-01e 已授權 tenantId 可以正常取得自己的資料庫")
     void authorizedTenantCanOpen() throws Exception {
-        TenantSecurityService.grant("tenant_alpha", "test");
+        TenantSecurityService.grant("tenant_alpha", "test", "Admin");
         // 兩層授權：租戶 ACL 之外，開啟者另須持有 user_tenants 個人授權。
         SessionContext.enableTestIdentityProvider("Amy");
         try {
@@ -120,8 +120,8 @@ public class R10SecurityTest {
     @Test
     @DisplayName("R10-01f 租戶 A 無法開啟租戶 B 的資料庫")
     void tenantIsolationByAuth() throws Exception {
-        TenantSecurityService.grant("tenant_a", "test");
-        TenantSecurityService.grant("tenant_b", "test");
+        TenantSecurityService.grant("tenant_a", "test", "Admin");
+        TenantSecurityService.grant("tenant_b", "test", "Admin");
         String pathA = TenantPathResolver.resolveDbPath("tenant_a");
         String pathB = TenantPathResolver.resolveDbPath("tenant_b");
         assertNotEquals(pathA, pathB);
@@ -136,7 +136,7 @@ public class R10SecurityTest {
             assertNotNull(ca);
             assertNotNull(cb);
 
-            TenantSecurityService.revoke("tenant_b");
+            TenantSecurityService.revoke("tenant_b", "Admin");
             DbManager.closeTenant("tenant_b");
             assertThrows(SecurityException.class, () -> DbManager.getForTenant("tenant_b"));
         } finally {
@@ -443,7 +443,7 @@ public class R10SecurityTest {
     @DisplayName("R10-07a 初始化成功後可授權")
     void initHealthy() {
         assertTrue(TenantSecurityService.isHealthy());
-        TenantSecurityService.grant("ok_tenant", "t");
+        TenantSecurityService.grant("ok_tenant", "t", "Admin");
         assertTrue(TenantSecurityService.isAuthorized("ok_tenant"));
     }
 
@@ -461,15 +461,15 @@ public class R10SecurityTest {
     void initIdempotent() {
         TenantSecurityService.initDb();
         TenantSecurityService.initDb();
-        TenantSecurityService.grant("idem_tenant", "once");
-        TenantSecurityService.grant("idem_tenant", "twice");
+        TenantSecurityService.grant("idem_tenant", "once", "Admin");
+        TenantSecurityService.grant("idem_tenant", "twice", "Admin");
         assertTrue(TenantSecurityService.isAuthorized("idem_tenant"));
     }
 
     @Test
     @DisplayName("R10-06a 正常使用後可 closeTenant")
     void closeTenantWorks() throws Exception {
-        TenantSecurityService.grant("life_tenant", "t");
+        TenantSecurityService.grant("life_tenant", "t", "Admin");
         SessionContext.enableTestIdentityProvider("Amy");
         try {
             TenantSecurityService.grantUser("amy", "life_tenant", "Admin");
@@ -492,8 +492,8 @@ public class R10SecurityTest {
     @Test
     @DisplayName("R10-06b 多執行緒 Connection 不互相干擾")
     void multiThreadConnections() throws Exception {
-        TenantSecurityService.grant("mt_a", "t");
-        TenantSecurityService.grant("mt_b", "t");
+        TenantSecurityService.grant("mt_a", "t", "Admin");
+        TenantSecurityService.grant("mt_b", "t", "Admin");
         // 兩層授權：測試身分提供者為靜態（跨執行緒可見），池內執行緒亦以 Amy 解析。
         SessionContext.enableTestIdentityProvider("Amy");
         TenantSecurityService.grantUser("amy", "mt_a", "Admin");
@@ -537,7 +537,7 @@ public class R10SecurityTest {
     @Test
     @DisplayName("R10-08a 使用者授權：ADMIN 核發後可開啟租戶庫，未核發者拒絕")
     void userGrantRequired() throws Exception {
-        TenantSecurityService.grant("u_tenant", "t");
+        TenantSecurityService.grant("u_tenant", "t", "Admin");
         SessionContext.enableTestIdentityProvider("Amy");
         try {
             // 租戶 ACL 已授權，但無個人授權 → 仍拒絕（fail-closed）。
@@ -554,7 +554,7 @@ public class R10SecurityTest {
         } finally {
             SessionContext.disableTestIdentityProvider();
             DbManager.closeAllTenants();
-            TenantSecurityService.revoke("u_tenant");
+            TenantSecurityService.revoke("u_tenant", "Admin");
             TenantSecurityService.revokeUser("amy", "u_tenant", "Admin");
         }
     }
@@ -562,7 +562,7 @@ public class R10SecurityTest {
     @Test
     @DisplayName("R10-08b 使用者授權撤銷後立即拒絕（fail-closed）")
     void userGrantRevokedDenies() throws Exception {
-        TenantSecurityService.grant("u_tenant2", "t");
+        TenantSecurityService.grant("u_tenant2", "t", "Admin");
         SessionContext.enableTestIdentityProvider("Amy");
         try {
             TenantSecurityService.grantUser("amy", "u_tenant2", "Admin");
@@ -583,7 +583,7 @@ public class R10SecurityTest {
         } finally {
             SessionContext.disableTestIdentityProvider();
             DbManager.closeAllTenants();
-            TenantSecurityService.revoke("u_tenant2");
+            TenantSecurityService.revoke("u_tenant2", "Admin");
             TenantSecurityService.revokeUser("amy", "u_tenant2", "Admin");
         }
     }
@@ -591,7 +591,7 @@ public class R10SecurityTest {
     @Test
     @DisplayName("R10-08c 非 ADMIN 不得核發／撤銷使用者授權")
     void onlyAdminCanGrantUser() throws Exception {
-        TenantSecurityService.grant("u_tenant3", "t");
+        TenantSecurityService.grant("u_tenant3", "t", "Admin");
         SessionContext.enableTestIdentityProvider("Amy");
         try {
             // Amy 為 MAKER、Bob 為 CHECKER：核發與撤銷皆須拒絕。
@@ -609,7 +609,7 @@ public class R10SecurityTest {
                     () -> TenantSecurityService.grantUser("amy", "no_such_tenant_999", "Admin"));
         } finally {
             SessionContext.disableTestIdentityProvider();
-            TenantSecurityService.revoke("u_tenant3");
+            TenantSecurityService.revoke("u_tenant3", "Admin");
         }
     }
 
@@ -617,13 +617,13 @@ public class R10SecurityTest {
     @DisplayName("R10-08d 未登入且無測試身分時開啟租戶庫遭拒（fail-closed）")
     void noUserIdentityDenies() {
         SessionContext.disableTestIdentityProvider();
-        TenantSecurityService.grant("u_tenant4", "t");
+        TenantSecurityService.grant("u_tenant4", "t", "Admin");
         try {
             // 縱使已預先核發 Amy 的個人授權，無身分者仍不得開啟。
             TenantSecurityService.grantUser("amy", "u_tenant4", "Admin");
             assertThrows(SecurityException.class, () -> DbManager.getForTenant("u_tenant4"));
         } finally {
-            TenantSecurityService.revoke("u_tenant4");
+            TenantSecurityService.revoke("u_tenant4", "Admin");
             TenantSecurityService.revokeUser("amy", "u_tenant4", "Admin");
         }
     }

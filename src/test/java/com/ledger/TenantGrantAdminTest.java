@@ -119,13 +119,39 @@ public class TenantGrantAdminTest {
     @DisplayName("B2-04 已停用租戶重新註冊可重新啟用並恢復操作者授權")
     void reregisterDisabledTenantReenables() {
         TenantSecurityService.registerTenant("b2_re", "n", "Admin");
-        TenantSecurityService.revoke("b2_re");
+        TenantSecurityService.revoke("b2_re", "Admin");
         assertFalse(TenantSecurityService.isAuthorized("b2_re"));
         assertTrue(TenantSecurityService.isRegisteredTenant("b2_re"),
                 "停用後仍為已註冊租戶（路徑閘門仍管制）");
         TenantSecurityService.registerTenant("b2_re", "重新啟用", "Admin");
         assertTrue(TenantSecurityService.isAuthorized("b2_re"));
         assertTrue(TenantSecurityService.isUserAuthorized("admin", "b2_re"));
+    }
+
+    @Test
+    @DisplayName("B2-06 低階 grant/revoke 僅 ADMIN（D 批補角色檢查），非 ADMIN 被拒且狀態不變")
+    void lowLevelGrantRevokeAdminOnly() {
+        for (String op : List.of("Amy", "Bob", "Charlie")) {
+            assertThrows(BusinessException.class,
+                    () -> TenantSecurityService.grant("b2_low", "n", op),
+                    op + " 不得直接寫入 tenant_acl");
+        }
+        assertFalse(TenantSecurityService.isRegisteredTenant("b2_low"),
+                "非 ADMIN grant 被拒後租戶不得建立");
+
+        TenantSecurityService.grant("b2_low", "n", "Admin");
+        assertTrue(TenantSecurityService.isAuthorized("b2_low"));
+
+        for (String op : List.of("Amy", "Bob", "Charlie")) {
+            assertThrows(BusinessException.class,
+                    () -> TenantSecurityService.revoke("b2_low", op),
+                    op + " 不得直接停用 tenant_acl");
+        }
+        assertTrue(TenantSecurityService.isAuthorized("b2_low"),
+                "非 ADMIN revoke 被拒後租戶應仍啟用");
+
+        TenantSecurityService.revoke("b2_low", "Admin");
+        assertFalse(TenantSecurityService.isAuthorized("b2_low"));
     }
 
     @Test

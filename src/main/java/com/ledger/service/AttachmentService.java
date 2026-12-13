@@ -1282,9 +1282,19 @@ public class AttachmentService {
     }
 
     /**
-     * 核准銷毀附件（已過帳傳票專用；草稿傳票亦可走此路徑，但須 CHECKER＋理由）。
-     * 閘門：核准人須為 CHECKER、理由非空；若傳票已過帳，另須通過
-     * RetentionPolicyService 閘門（保存年限屆滿且未了結＝否），否則拒絕。
+     * 核准銷毀附件（正式銷毀路徑，寫入 destruction_log）。
+     * 閘門：核准人須為 CHECKER、理由非空，且不分傳票狀態一律須通過
+     * RetentionPolicyService 保存閘門（依傳票所屬年度：未了結事項、
+     * 保存年限屆滿、已登記實際決算完成日——未登記者比照 P0-05 拒絕制），
+     * 否則拒絕。D 批（2026-12-13）前草稿附件走此路徑跳過保存閘門，
+     * 與已過帳路徑不一致，現已統一。
+     *
+     * <p>取捨：二參數 {@link #deleteAttachment(long, String)} 草稿直接刪除
+     * 維持不設閘門——草稿傳票本身可編輯／刪除、尚未成為會計憑證，
+     * 保存時鐘未起算（見測試 C19）；若連草稿修正都擋，當年度貼錯附件
+     * 將五年內無法更正。本三參數路徑是「核准銷毀」的正式紀錄路徑，
+     * 故不分狀態一律套閘門並留 destruction_log。</p>
+     *
      * 通過後寫入 destruction_log（經 RetentionPolicyService）與 ATTACH_DELETE 審計日誌，
      * 再刪除資料列與檔案。
      */
@@ -1319,16 +1329,20 @@ public class AttachmentService {
                     voucherDate = rs.getString(5);
                 }
             }
-            if ("POSTED".equalsIgnoreCase(status)) {
-                // 保留連動：附件不得早於其傳票保存年限屆滿前銷毀。
-                // recordDestructionApproval 內含完整閘門（CHECKER＋理由＋年限＋未了結＋實際完成日登記），
-                // 未通過時拋錯並寫 DESTROY_DENIED，不另行預檢以免重複。
-                int fiscalYear = Integer.parseInt(voucherDate.substring(0, 4));
-                boolean unsettled = retentionService.isUnsettled("VOUCHER", String.valueOf(voucherId));
-                retentionService.recordDestructionApproval("VOUCHER",
-                        "voucher:" + voucherId + "/attachment:" + attachmentId,
-                        reason.trim(), normOp, fiscalYear, LocalDate.now(), unsettled);
-            }
+            // 保留連動：附件不得早於其傳票保存年限屆滿前經核准銷毀，
+            // 草稿與已過帳一律適用（D 批統一）。
+            // recordDestructionApproval 內含完整閘門（CHECKER＋理由＋年限＋未了結＋實際完成日登記），
+            // 未通過時拋錯並寫 DESTROY_DENIED，不另行預檢以免重複。
+            // 未了結旗標：已過帳傳票以 isUnsettled 判定（期間未結／沖銷草稿等）；
+            // 草稿／作廢傳票本身未入帳，其「未過帳」狀態不是外部未了結事項，
+            // 若以 isUnsettled 判定將永遠拒絕、年限與登記檢查形同虛設，
+            // 故草稿路徑未了結＝否，仍受年限屆滿＋實際完成日登記兩道檢查。
+            int fiscalYear = Integer.parseInt(voucherDate.substring(0, 4));
+            boolean unsettled = "POSTED".equalsIgnoreCase(status)
+                    && retentionService.isUnsettled("VOUCHER", String.valueOf(voucherId));
+            retentionService.recordDestructionApproval("VOUCHER",
+                    "voucher:" + voucherId + "/attachment:" + attachmentId,
+                    reason.trim(), normOp, fiscalYear, LocalDate.now(), unsettled);
             deleteAttachmentRow(conn, attachmentId, voucherId, fileName, path, normOp);
         } catch (BusinessException e) {
             throw e;

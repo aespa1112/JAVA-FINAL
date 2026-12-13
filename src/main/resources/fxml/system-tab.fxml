@@ -116,5 +116,27 @@
             <TableColumn fx:id="colAssetEstimatedTotal" text="預估總量（用量型）" prefWidth="150"/>
         </columns>
     </TableView>
+    <Separator/>
+    <Label text="必要附件規則（P0-02）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label wrapText="true"
+           text="過帳時檢查適用種類傳票是否附原始憑證：WARN＝警告模式（無附件時 CHECKER 填例外理由可過帳）；ENFORCE＝強制模式（無附件一律拒絕過帳）。適用種類未勾選任何一項表示規則未啟用。金額門檻為傳票借方總額（元），達門檻才適用，0 表示不限金額。設定僅限會計師（CHECKER），由服務層強制；預設為 WARN＋未啟用，變更會寫入審計紀錄。"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="現行規則:"/>
+        <Label fx:id="attachmentRuleCurrentLabel" text="" wrapText="true"/>
+        <Button text="重新整理" onAction="#onRefreshAttachmentRule" styleClass="button"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="模式:"/>
+        <ComboBox fx:id="attachmentRuleModeCombo" prefWidth="160"/>
+        <Label text="適用種類:"/>
+        <CheckBox fx:id="attachmentRuleTransferCheck" text="轉帳傳票"/>
+        <CheckBox fx:id="attachmentRuleReceiptCheck" text="收款傳票"/>
+        <CheckBox fx:id="attachmentRulePaymentCheck" text="付款傳票"/>
+        <Label text="金額門檻（元）:"/>
+        <TextField fx:id="attachmentRuleThresholdField" promptText="如 10000，0 為不限" prefWidth="140"/>
+        <Button fx:id="saveAttachmentRuleButton" text="儲存附件規則"
+                onAction="#onSaveAttachmentRule" styleClass="button-success"/>
+    </HBox>
+    <Label fx:id="attachmentRuleHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
 </VBox>
 </ScrollPane>
