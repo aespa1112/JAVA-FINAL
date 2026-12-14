@@ -391,6 +391,10 @@ public static long theoreticalAccumulatedMinor(FixedAsset asset, LocalDate asOf,
 Map<String, DepreciationUsage> usageByPeriod = new HashMap<>();
 if (usageHistory != null) {
 for (DepreciationUsage row : usageHistory) {
+// v12：作廢列不計入理論重算（預設載入已僅回 ACTIVE，此為防禦）
+if ("VOID".equals(row.status())) {
+continue;
+}
 usageByPeriod.put(row.periodYearMonth(), row);
 }
 }
@@ -554,7 +558,7 @@ return list;
 }
 
 // =========================================================================
-// 每月用量歷史（depreciation_usage_history，v10）
+// 每月用量歷史（depreciation_usage_history，v10；v12 H3 作廢更正）
 // =========================================================================
 
 /**
@@ -562,16 +566,30 @@ return list;
  * 預估總量快照（可為 null）、連結的折舊草稿（獨立登錄時為 null，
  * 提列時補連結）、登錄者與建立時間。用量與總量以 BigDecimal 傳遞，
  * 資料庫以 TEXT 存十進位字串（不用 REAL，避免浮點誤差）。
+ *
+ * <p>v12（H3）作廢更正欄位：id、status（ACTIVE／VOID）、作廢理由／
+ * 操作者／時間、supersedesId（指向被取代的原列）。預設載入僅回
+ * ACTIVE 列，理論重算只計有效列；VOID 列保留備查。</p>
  */
 public record DepreciationUsage(
+        long id,
         String assetCode,
         String periodYearMonth,
         BigDecimal usage,
         BigDecimal estimatedTotal,
         Long voucherId,
         String operator,
-        String createdAt
+        String createdAt,
+        String status,
+        String voidReason,
+        String voidedBy,
+        String voidedAt,
+        Long supersedesId
 ) {
+    /** 是否為有效（未作廢）列。 */
+    public boolean isActive() {
+        return "ACTIVE".equals(status);
+    }
 }
 
 /** 驗證並正規化折舊月份（YYYY-MM）；格式無效時拋錯。 */
@@ -586,7 +604,20 @@ throw new BusinessException("折舊月份格式無效，請使用 YYYY-MM 格式
 }
 }
 
-/** 建表（若不存在）：與 MIGRATION-v10-usage-depreciation.sql／schema.sql §7c 相同定義，冪等。 */
+/**
+ * 建表（若不存在）：與 MIGRATION-v12-custody-usage-correction.sql／
+ * schema.sql §7c v12 定義相同，冪等。既有舊表（v10／v11）不因
+ * CREATE TABLE IF NOT EXISTS 而改變結構，正常開庫路徑由
+ * DbManager.migrateToV12 重建升級；本方法另以 safeAddColumn 補齊作廢
+ * 欄位並補建 partial unique index，使未經遷移的舊庫至少可讀寫新欄位
+ * （舊 UNIQUE(asset_code, period_year_month) 仍在，作廢同月份重登須待
+ * v12 遷移重建後才可行）。
+ *
+ * <p>觸發器：CREATE TRIGGER IF NOT EXISTS 不會更新既有舊定義，故偵測
+ * sqlite_master 中 trg_dep_usage_immutable_update 定義是否含作廢標記
+ * 例外（VOID），缺失或為舊定義時 DROP＋CREATE 新定義；刪除觸發器
+ * 定義不變，IF NOT EXISTS 補建即可。</p>
+ */
 public static void ensureDepreciationUsageHistoryTable(Connection conn) throws SQLException {
 try (PreparedStatement ps = conn.prepareStatement(
 "CREATE TABLE IF NOT EXISTS depreciation_usage_history ("
@@ -598,27 +629,78 @@ try (PreparedStatement ps = conn.prepareStatement(
 + "voucher_id INTEGER REFERENCES vouchers(id), "
 + "operator TEXT NOT NULL, "
 + "created_at TEXT NOT NULL, "
-+ "UNIQUE(asset_code, period_year_month)"
++ "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')), "
++ "void_reason TEXT, "
++ "voided_by TEXT, "
++ "voided_at TEXT, "
++ "supersedes_id INTEGER REFERENCES depreciation_usage_history(id)"
 + ")")) {
 ps.execute();
 }
+safeAddColumn(conn, "depreciation_usage_history", "status",
+"TEXT NOT NULL DEFAULT 'ACTIVE'");
+safeAddColumn(conn, "depreciation_usage_history", "void_reason", "TEXT");
+safeAddColumn(conn, "depreciation_usage_history", "voided_by", "TEXT");
+safeAddColumn(conn, "depreciation_usage_history", "voided_at", "TEXT");
+safeAddColumn(conn, "depreciation_usage_history", "supersedes_id",
+"INTEGER REFERENCES depreciation_usage_history(id)");
 try (PreparedStatement ps = conn.prepareStatement(
 "CREATE INDEX IF NOT EXISTS idx_dep_usage_asset_period "
 + "ON depreciation_usage_history(asset_code, period_year_month)")) {
 ps.execute();
 }
 try (PreparedStatement ps = conn.prepareStatement(
-"CREATE TRIGGER IF NOT EXISTS trg_dep_usage_immutable_update "
+"CREATE UNIQUE INDEX IF NOT EXISTS idx_dep_usage_asset_period_active "
++ "ON depreciation_usage_history(asset_code, period_year_month) "
++ "WHERE status = 'ACTIVE'")) {
+ps.execute();
+}
+String triggerSql = null;
+try (PreparedStatement ps = conn.prepareStatement(
+"SELECT sql FROM sqlite_master WHERE type = 'trigger' "
++ "AND name = 'trg_dep_usage_immutable_update'");
+ResultSet rs = ps.executeQuery()) {
+if (rs.next()) {
+triggerSql = rs.getString(1);
+}
+}
+if (triggerSql == null || !triggerSql.contains("VOID")) {
+try (PreparedStatement ps = conn.prepareStatement(
+"DROP TRIGGER IF EXISTS trg_dep_usage_immutable_update")) {
+ps.execute();
+}
+try (PreparedStatement ps = conn.prepareStatement(
+"CREATE TRIGGER trg_dep_usage_immutable_update "
 + "BEFORE UPDATE ON depreciation_usage_history "
-+ "WHEN NOT (OLD.voucher_id IS NULL AND NEW.voucher_id IS NOT NULL "
++ "WHEN NOT ("
++ "(OLD.voucher_id IS NULL AND NEW.voucher_id IS NOT NULL "
 + "AND NEW.asset_code = OLD.asset_code "
 + "AND NEW.period_year_month = OLD.period_year_month "
 + "AND NEW.usage_amount = OLD.usage_amount "
 + "AND NEW.estimated_total IS OLD.estimated_total "
 + "AND NEW.operator = OLD.operator "
-+ "AND NEW.created_at = OLD.created_at) "
++ "AND NEW.created_at = OLD.created_at "
++ "AND NEW.status = OLD.status "
++ "AND NEW.void_reason IS OLD.void_reason "
++ "AND NEW.voided_by IS OLD.voided_by "
++ "AND NEW.voided_at IS OLD.voided_at "
++ "AND NEW.supersedes_id IS OLD.supersedes_id) "
++ "OR "
++ "(OLD.status = 'ACTIVE' AND NEW.status = 'VOID' "
++ "AND OLD.void_reason IS NULL AND NEW.void_reason IS NOT NULL "
++ "AND OLD.voided_by IS NULL AND NEW.voided_by IS NOT NULL "
++ "AND OLD.voided_at IS NULL AND NEW.voided_at IS NOT NULL "
++ "AND NEW.asset_code = OLD.asset_code "
++ "AND NEW.period_year_month = OLD.period_year_month "
++ "AND NEW.usage_amount = OLD.usage_amount "
++ "AND NEW.estimated_total IS OLD.estimated_total "
++ "AND NEW.voucher_id IS OLD.voucher_id "
++ "AND NEW.operator = OLD.operator "
++ "AND NEW.created_at = OLD.created_at "
++ "AND NEW.supersedes_id IS OLD.supersedes_id)) "
 + "BEGIN SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止修改'); END")) {
 ps.execute();
+}
 }
 try (PreparedStatement ps = conn.prepareStatement(
 "CREATE TRIGGER IF NOT EXISTS trg_dep_usage_immutable_delete "
@@ -628,15 +710,28 @@ ps.execute();
 }
 }
 
-/** 讀取一筆資產的每月用量歷史（依折舊月份升冪）。 */
+/** 讀取一筆資產的每月用量歷史有效列（僅 ACTIVE，依折舊月份升冪；理論重算口徑）。 */
 public static List<DepreciationUsage> loadDepreciationUsageHistory(
 Connection conn, String assetCode) throws SQLException {
+return loadDepreciationUsageHistory(conn, assetCode, false);
+}
+
+/** 讀取一筆資產的每月用量歷史含作廢歷史（ACTIVE 與 VOID 皆回傳，供 UI／查詢）。 */
+public static List<DepreciationUsage> loadDepreciationUsageHistoryIncludingVoid(
+Connection conn, String assetCode) throws SQLException {
+return loadDepreciationUsageHistory(conn, assetCode, true);
+}
+
+private static List<DepreciationUsage> loadDepreciationUsageHistory(
+Connection conn, String assetCode, boolean includingVoid) throws SQLException {
 ensureDepreciationUsageHistoryTable(conn);
 List<DepreciationUsage> list = new ArrayList<>();
 try (PreparedStatement ps = conn.prepareStatement(
-"SELECT asset_code, period_year_month, usage_amount, estimated_total, "
-+ "voucher_id, operator, created_at "
+"SELECT id, asset_code, period_year_month, usage_amount, estimated_total, "
++ "voucher_id, operator, created_at, status, void_reason, voided_by, "
++ "voided_at, supersedes_id "
 + "FROM depreciation_usage_history WHERE asset_code =? "
++ (includingVoid ? "" : "AND status = 'ACTIVE' ")
 + "ORDER BY period_year_month ASC, id ASC")) {
 ps.setString(1, assetCode);
 try (ResultSet rs = ps.executeQuery()) {
@@ -645,19 +740,27 @@ Long voucherId = rs.getLong("voucher_id");
 if (rs.wasNull()) {
 voucherId = null;
 }
+Long supersedesId = rs.getLong("supersedes_id");
+if (rs.wasNull()) {
+supersedesId = null;
+}
 String total = rs.getString("estimated_total");
 list.add(new DepreciationUsage(
+rs.getLong("id"),
 rs.getString("asset_code"), rs.getString("period_year_month"),
 new BigDecimal(rs.getString("usage_amount")),
 total == null ? null : new BigDecimal(total),
-voucherId, rs.getString("operator"), rs.getString("created_at")));
+voucherId, rs.getString("operator"), rs.getString("created_at"),
+rs.getString("status"), rs.getString("void_reason"),
+rs.getString("voided_by"), rs.getString("voided_at"),
+supersedesId));
 }
 }
 }
 return list;
 }
 
-/** 查詢某資產某折舊月份的用量歷史；無紀錄時回傳 null。 */
+/** 查詢某資產某折舊月份的有效用量歷史（僅 ACTIVE）；無紀錄時回傳 null。 */
 public static DepreciationUsage findDepreciationUsage(
 Connection conn, String assetCode, String periodYearMonth) throws SQLException {
 for (DepreciationUsage row : loadDepreciationUsageHistory(conn, assetCode)) {
@@ -670,12 +773,26 @@ return null;
 
 /**
  * 寫入一筆每月用量歷史（呼叫端負責交易）。同一資產同一月份僅一筆
- * （UNIQUE）：重複登錄拋錯，用量歷史不可改寫（觸發器保護）。
+ * 有效列（partial unique）：已有 ACTIVE 列時重複登錄拋錯並提示作廢
+ * 更正；用量歷史數值不可改寫（觸發器保護），更正須作廢重登。
  */
 public static void recordDepreciationUsage(Connection conn, String assetCode,
                                            String periodYearMonth, BigDecimal usage,
                                            BigDecimal estimatedTotal, Long voucherId,
                                            String operator) throws SQLException {
+recordDepreciationUsage(conn, assetCode, periodYearMonth, usage,
+estimatedTotal, voucherId, operator, null);
+}
+
+/**
+ * 寫入一筆每月用量歷史並回傳新列 id（作廢更正重登用，supersedesId
+ * 指向被作廢的原列；一般登錄傳 null）。
+ */
+public static long recordDepreciationUsage(Connection conn, String assetCode,
+                                           String periodYearMonth, BigDecimal usage,
+                                           BigDecimal estimatedTotal, Long voucherId,
+                                           String operator, Long supersedesId)
+throws SQLException {
 String period = requirePeriodYearMonth(periodYearMonth);
 if (usage == null || usage.compareTo(BigDecimal.ZERO) <= 0) {
 throw new BusinessException("資產 " + assetCode + " 本期用量必須大於零: " + usage);
@@ -687,7 +804,9 @@ ensureDepreciationUsageHistoryTable(conn);
 try (PreparedStatement ps = conn.prepareStatement(
 "INSERT INTO depreciation_usage_history "
 + "(asset_code, period_year_month, usage_amount, estimated_total, "
-+ "voucher_id, operator, created_at) VALUES (?,?,?,?,?,?,?)")) {
++ "voucher_id, operator, created_at, status, supersedes_id) "
++ "VALUES (?,?,?,?,?,?,?,'ACTIVE',?)",
+java.sql.Statement.RETURN_GENERATED_KEYS)) {
 ps.setString(1, assetCode);
 ps.setString(2, period);
 ps.setString(3, usage.stripTrailingZeros().toPlainString());
@@ -700,24 +819,54 @@ ps.setLong(5, voucherId);
 }
 ps.setString(6, operator.trim());
 ps.setString(7, java.time.LocalDateTime.now().toString());
+if (supersedesId == null) {
+ps.setNull(8, java.sql.Types.INTEGER);
+} else {
+ps.setLong(8, supersedesId);
+}
 ps.executeUpdate();
+try (ResultSet keys = ps.getGeneratedKeys()) {
+return keys.next() ? keys.getLong(1) : 0L;
+}
 } catch (SQLException e) {
 if (e.getMessage() != null && e.getMessage().contains("UNIQUE")) {
 throw new BusinessException("資產 " + assetCode + " 在 " + period
-+ " 已登錄用量，不得重複登錄；用量歷史不可改寫");
++ " 已登錄用量，不得重複登錄；如需更正請由 CHECKER 以用量作廢更正"
++ "（作廢重登）處理，不得直接改寫歷史");
 }
 throw e;
 }
 }
 
-/** 將已獨立登錄的用量歷史補連結至折舊草稿（僅 voucher_id 由 NULL 填入，觸發器允許）。 */
+/**
+ * 將一列 ACTIVE 用量歷史標記作廢（status ACTIVE → VOID，填作廢理由／
+ * 操作者／時間；呼叫端負責交易，觸發器僅允許此種作廢標記 UPDATE）。
+ * 回傳受影響列數：原列不存在或已作廢時為 0。
+ */
+public static int markDepreciationUsageVoid(Connection conn, long id,
+                                            String voidReason, String voidedBy,
+                                            String voidedAt) throws SQLException {
+ensureDepreciationUsageHistoryTable(conn);
+try (PreparedStatement ps = conn.prepareStatement(
+"UPDATE depreciation_usage_history SET status = 'VOID', void_reason = ?, "
++ "voided_by = ?, voided_at = ? WHERE id = ? AND status = 'ACTIVE'")) {
+ps.setString(1, voidReason);
+ps.setString(2, voidedBy);
+ps.setString(3, voidedAt);
+ps.setLong(4, id);
+return ps.executeUpdate();
+}
+}
+
+/** 將已獨立登錄的有效用量歷史補連結至折舊草稿（僅 ACTIVE 列、voucher_id 由 NULL 填入，觸發器允許）。 */
 public static void linkDepreciationUsageVoucher(Connection conn, String assetCode,
                                                 String periodYearMonth, long voucherId)
 throws SQLException {
 ensureDepreciationUsageHistoryTable(conn);
 try (PreparedStatement ps = conn.prepareStatement(
 "UPDATE depreciation_usage_history SET voucher_id =? "
-+ "WHERE asset_code =? AND period_year_month =? AND voucher_id IS NULL")) {
++ "WHERE asset_code =? AND period_year_month =? AND voucher_id IS NULL "
++ "AND status = 'ACTIVE'")) {
 ps.setLong(1, voucherId);
 ps.setString(2, assetCode);
 ps.setString(3, periodYearMonth);
@@ -1643,7 +1792,7 @@ if (usage != null && existingUsage != null
 throw new BusinessException("資產 " + code + " 在 " + month + " 已登錄本期"
 + unitName + " " + existingUsage.usage().stripTrailingZeros().toPlainString()
 + "，與提列參數 " + usage.stripTrailingZeros().toPlainString()
-+ " 不一致；用量歷史不可改寫");
++ " 不一致；如需更正已登錄用量，請由 CHECKER 以用量作廢更正（作廢重登）處理");
 }
 if (effectiveUsage == null && existingUsage != null) {
 effectiveUsage = existingUsage.usage();

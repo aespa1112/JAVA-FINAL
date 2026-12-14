@@ -487,7 +487,7 @@ public class VoucherTabController {
         locationField.setPromptText("例如：憑證櫃 A-3");
         DatePicker custodyDatePicker = new DatePicker(LocalDate.now());
         TextField custodyNoField = new TextField();
-        custodyNoField.setPromptText("保管編號（全庫唯一），例如 CUS-2026-0001");
+        custodyNoField.setPromptText("保管編號（有效列唯一），例如 CUS-2026-0001");
         TextField notesField = new TextField();
         notesField.setPromptText("備註（選填）");
         grid.add(new Label("保管人:"), 0, 0);
@@ -502,12 +502,19 @@ public class VoucherTabController {
         grid.add(notesField, 1, 4);
 
         ListView<String> recordList = new ListView<>();
+        List<CustodyRecord> currentRecords = new ArrayList<>();
         Runnable refreshRecords = () -> {
             try {
                 ObservableList<String> items = FXCollections.observableArrayList();
-                for (CustodyRecord r : custodyService.listByVoucher(voucher.id())) {
+                currentRecords.clear();
+                // 含作廢歷史顯示狀態（VOID 標示作廢理由）；調閱／更正由服務層把關
+                for (CustodyRecord r : custodyService.listByVoucherIncludingVoid(voucher.id())) {
+                    currentRecords.add(r);
                     items.add(r.custodyNo() + "｜" + r.custodian() + "｜" + r.storageLocation()
-                            + "｜" + r.custodyDate() + "（id=" + r.id() + "）");
+                            + "｜" + r.custodyDate()
+                            + (r.isActive() ? "｜ACTIVE"
+                                    : "｜VOID（已作廢：" + r.voidReason() + "）")
+                            + "（id=" + r.id() + "）");
                 }
                 recordList.setItems(items);
             } catch (Exception e) {
@@ -515,6 +522,18 @@ public class VoucherTabController {
             }
         };
         refreshRecords.run();
+        // 選取紀錄時以原資料預填欄位，作廢更正只需改錯處並填理由
+        recordList.getSelectionModel().selectedIndexProperty().addListener((o, ov, nv) -> {
+            int idx = nv.intValue();
+            if (idx >= 0 && idx < currentRecords.size()) {
+                CustodyRecord r = currentRecords.get(idx);
+                custodianField.setText(r.custodian());
+                locationField.setText(r.storageLocation());
+                custodyDatePicker.setValue(LocalDate.parse(r.custodyDate()));
+                custodyNoField.setText(r.custodyNo());
+                notesField.setText(r.notes() == null ? "" : r.notes());
+            }
+        });
 
         Button btnRegister = new Button("登記保管");
         btnRegister.setOnAction(e -> {
@@ -547,11 +566,8 @@ public class VoucherTabController {
                 host.showWarn("提示", "請先在清單選取一筆保管紀錄再登記調閱。");
                 return;
             }
-            long custodyId;
-            try {
-                String idPart = sel.substring(sel.lastIndexOf("id=") + 3, sel.lastIndexOf("）"));
-                custodyId = Long.parseLong(idPart.trim());
-            } catch (Exception parseEx) {
+            Long custodyId = parseCustodyId(sel);
+            if (custodyId == null) {
                 host.showError("調閱失敗", "無法解析保管紀錄編號");
                 return;
             }
@@ -567,15 +583,58 @@ public class VoucherTabController {
         HBox accessBox = new HBox(8, new Label("調閱人:"), accessByField,
                 new Label("事由:"), purposeField, btnAccess);
 
+        // 作廢更正（H1）：選取紀錄後欄位已預填原資料，改錯處＋填理由送出；
+        // 僅 CHECKER 由服務層強制，UI 只傳 host.getOperator()
+        TextField voidReasonField = new TextField();
+        voidReasonField.setPromptText("作廢更正理由（必填）");
+        Button btnCorrect = new Button("作廢更正所選紀錄");
+        btnCorrect.setOnAction(e -> {
+            String sel = recordList.getSelectionModel().getSelectedItem();
+            Long custodyId = sel == null ? null : parseCustodyId(sel);
+            if (custodyId == null) {
+                host.showWarn("提示", "請先在清單選取一筆保管紀錄再作廢更正。");
+                return;
+            }
+            if (custodyDatePicker.getValue() == null) {
+                host.showWarn("提示", "請選擇保管日期");
+                return;
+            }
+            try {
+                CustodyRecord created = custodyService.correctCustody(
+                        custodyId, voidReasonField.getText(),
+                        custodianField.getText(), locationField.getText(),
+                        custodyDatePicker.getValue().toString(), custodyNoField.getText(),
+                        notesField.getText(), host.getOperator());
+                host.showInfo("更正成功", "原紀錄已作廢保留，新紀錄編號：" + created.custodyNo());
+                voidReasonField.clear();
+                refreshRecords.run();
+                host.refreshAudits();
+            } catch (Exception ex) {
+                host.showError("作廢更正失敗", ex.getMessage());
+            }
+        });
+        HBox correctBox = new HBox(8, new Label("更正理由:"), voidReasonField, btnCorrect);
+
         Button btnClose = new Button("關閉");
         btnClose.setOnAction(e -> stage.close());
         HBox bottomBox = new HBox(12, btnRegister, btnClose);
         bottomBox.setAlignment(Pos.CENTER_RIGHT);
 
         root.getChildren().addAll(new Label("傳票 " + voucher.voucherNo() + "（" + voucher.voucherName() + "）"),
-                grid, new Label("既有保管紀錄（點選一筆可登記調閱）:"), recordList, accessBox, bottomBox);
-        stage.setScene(new Scene(root, 640, 520));
+                grid, new Label("既有保管紀錄含作廢歷史（點選一筆可登記調閱／作廢更正）:"),
+                recordList, accessBox, correctBox, bottomBox);
+        stage.setScene(new Scene(root, 640, 560));
         stage.showAndWait();
+    }
+
+    /** 自保管清單顯示字串尾端「（id=N）」解析保管紀錄 id；解析失敗回傳 null。 */
+    private static Long parseCustodyId(String item) {
+        try {
+            String idPart = item.substring(item.lastIndexOf("id=") + 3, item.lastIndexOf("）"));
+            return Long.parseLong(idPart.trim());
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @FXML

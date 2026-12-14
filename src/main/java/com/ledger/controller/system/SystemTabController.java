@@ -89,6 +89,8 @@ public class SystemTabController {
     @FXML private TextField depreciationUsagePeriodField;
     @FXML private TextField depreciationUsageField;
     @FXML private Button recordUsageButton;
+    @FXML private TextField depreciationUsageReasonField;
+    @FXML private Button correctUsageButton;
     @FXML private DatePicker depreciationVoucherDatePicker;
     @FXML private Button depreciateUsageAssetButton;
     @FXML private ListView<String> depreciationUsageList;
@@ -323,17 +325,20 @@ public class SystemTabController {
                     + (total != null ? "｜預估總量 " + total : "")
                     + "｜狀態 " + asset.status());
             List<String> rows = new ArrayList<>();
+            // 含作廢歷史顯示狀態（VOID 標示作廢理由）；理論重算僅計 ACTIVE
             for (AdjustmentService.DepreciationUsage row
-                    : fixedAssetService.listUsageHistory(code)) {
+                    : fixedAssetService.listUsageHistoryIncludingVoid(code)) {
                 rows.add(row.periodYearMonth() + " 用量 "
                         + row.usage().stripTrailingZeros().toPlainString()
                         + (row.estimatedTotal() != null ? "（預估總量 "
                                 + row.estimatedTotal().stripTrailingZeros().toPlainString() + "）" : "")
                         + " 登錄者 " + row.operator()
-                        + (row.voucherId() != null ? " 折舊草稿 #" + row.voucherId() : " 未提列"));
+                        + (row.voucherId() != null ? " 折舊草稿 #" + row.voucherId() : " 未提列")
+                        + (row.isActive() ? "｜ACTIVE"
+                                : "｜VOID（已作廢：" + row.voidReason() + "）"));
             }
             depreciationUsageList.setItems(FXCollections.observableArrayList(rows));
-            depreciationHint.setText("用量歷史共 " + rows.size() + " 筆。");
+            depreciationHint.setText("用量歷史共 " + rows.size() + " 筆（含作廢列）。");
         } catch (Exception e) {
             depreciationHint.setText("查詢失敗：" + e.getMessage());
         }
@@ -400,7 +405,7 @@ public class SystemTabController {
         }
     }
 
-    /** 登錄每月用量（寫入用量歷史，登錄後不可改寫）。 */
+    /** 登錄每月用量（寫入用量歷史；更正須作廢重登，見 onCorrectUsage）。 */
     @FXML
     public void onRecordUsage() {
         try {
@@ -414,11 +419,43 @@ public class SystemTabController {
                     new BigDecimal(usageText.trim()), SessionContext.getUser());
             onQueryDepreciationAsset();
             depreciationHint.setText("已登錄 " + depreciationUsagePeriodField.getText().trim()
-                    + " 用量 " + usageText.trim() + "（不可改寫）。");
+                    + " 用量 " + usageText.trim() + "（更正須由 CHECKER 作廢重登）。");
         } catch (NumberFormatException e) {
             depreciationHint.setText("本期用量格式錯誤，請輸入數字。");
         } catch (Exception e) {
             depreciationHint.setText("登錄用量失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 用量作廢更正（H3）：以折舊月份＋本期用量欄位的新用量＋更正理由
+     * 作廢重登；僅 CHECKER、已過帳月份須先紅字沖銷，皆由服務層強制，
+     * UI 只傳目前登入操作者。
+     */
+    @FXML
+    public void onCorrectUsage() {
+        try {
+            String usageText = depreciationUsageField.getText();
+            if (usageText == null || usageText.isBlank()) {
+                depreciationHint.setText("請先輸入更正後用量。");
+                return;
+            }
+            String reason = depreciationUsageReasonField.getText();
+            if (reason == null || reason.isBlank()) {
+                depreciationHint.setText("請先輸入用量作廢更正理由。");
+                return;
+            }
+            AdjustmentService.DepreciationUsage created = fixedAssetService.correctUsage(
+                    depreciationAssetCode(), depreciationUsagePeriodField.getText(),
+                    new BigDecimal(usageText.trim()), reason, SessionContext.getUser());
+            onQueryDepreciationAsset();
+            depreciationHint.setText("已作廢更正 " + created.periodYearMonth()
+                    + " 用量為 " + created.usage().stripTrailingZeros().toPlainString()
+                    + "（原列保留為 VOID，理論累計依新用量重算）。");
+        } catch (NumberFormatException e) {
+            depreciationHint.setText("更正後用量格式錯誤，請輸入數字。");
+        } catch (Exception e) {
+            depreciationHint.setText("用量作廢更正失敗：" + e.getMessage());
         }
     }
 

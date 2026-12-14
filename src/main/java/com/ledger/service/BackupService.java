@@ -26,7 +26,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -133,8 +132,12 @@ public class BackupService {
 
     public boolean checkFileIntegrity(Path file) {
         if (!Files.exists(file)) return false;
-        String url = "jdbc:sqlite:" + file.toAbsolutePath();
-        try (Connection conn = DriverManager.getConnection(url);
+        // 輔助租賃記帳（H2，kind=BACKUP，豁免逾時回收）：不遷移、不改動
+        // 備份檔；不存在檔案已於上方守衛回傳 false，入口亦拒絕建檔。
+        // 租賃上限已滿／路徑邊界拒絕時以 SQLException 失敗，回傳 false
+        // （fail-safe，不誤報完整性通過）。
+        try (Connection conn = DbManager.openAuxiliaryLease(
+                     file.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP);
              Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("PRAGMA integrity_check;")) {
             return rs.next() && "ok".equalsIgnoreCase(rs.getString(1));
@@ -434,7 +437,11 @@ public class BackupService {
                 Files.copy(backupFile, drillDb, StandardCopyOption.REPLACE_EXISTING);
             }
             String detail;
-            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + drillDb.toAbsolutePath());
+            // 輔助租賃記帳（H2，kind=BACKUP，豁免逾時回收）；連線於
+            // try-with-resources 關閉後，finally 才 secureDelete 暫存庫，
+            // 順序不變。巢狀 readClientIdFromDbFile 另開一條 BACKUP 租賃。
+            try (Connection conn = DbManager.openAuxiliaryLease(
+                         drillDb.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP);
                  Statement st = conn.createStatement()) {
                 st.execute("PRAGMA busy_timeout = 5000;");
                 boolean ok;
@@ -1756,8 +1763,12 @@ public class BackupService {
         if (dbFile == null || !Files.exists(dbFile)) {
             return null;
         }
-        String url = "jdbc:sqlite:" + dbFile.toAbsolutePath().toString();
-        try (Connection conn = DriverManager.getConnection(url);
+        // 輔助租賃記帳（H2，kind=BACKUP，豁免逾時回收）：不遷移、不改動
+        // 目標檔；不存在檔案已於上方守衛回傳 null，入口亦拒絕建檔。
+        // 上限已滿／路徑邊界（系統庫、租戶庫根目錄）拒絕時落入下方
+        // catch，退回檔名推導（既有失敗語意不變）。
+        try (Connection conn = DbManager.openAuxiliaryLease(
+                     dbFile.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP);
              Statement st = conn.createStatement()) {
             st.execute("PRAGMA busy_timeout = 2000;");
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {

@@ -41,6 +41,28 @@
   第二條連線，交易範圍內的工作一律共用外層傳入的同一條 `Connection`
   （固定資產取得／處分／耐用年限變更、調整分錄登記與已提列查詢皆已改為
   conn 傳遞；其餘交易流程原本即為 conn 傳遞）。
+- 輔助租賃／上限／逾時回收（H2，2026-12-14）：系統型直連——租戶授權庫
+  （`data/system/tenant_auth.db`，TenantSecurityService）、使用者帳號庫
+  （`data/system_users.db`，AuthService）、備份檔／還原演練暫存庫
+  （BackupService）——經 `DbManager.openAuxiliaryLease(path, kind)` 納入
+  同一租賃登記記帳（kind 分 TENANT_AUTH／USER_AUTH／BACKUP），但不執行
+  帳套 schema 遷移、不經租戶授權閘門（授權檢查本身即開啟授權庫，經閘門
+  會遞迴）；入口以 kind＋路徑白名單（TENANT_AUTH／USER_AUTH 僅各自系統
+  庫；BACKUP 僅既有檔案且不得為系統庫／租戶庫根目錄路徑）＋呼叫端檢查
+  （正式環境僅對應服務可直接呼叫）限制用途，不得繞過授權開啟帳套庫。
+  同時租賃總數（帳套＋輔助）上限 32 條（`MAX_ACTIVE_LEASES`），超過時
+  新租賃以 SQLException 拒絕（訊息含目前數與上限）；授權檢查路徑在上限
+  已滿時被拒即 fail-closed。非備份租賃開啟逾 30 分鐘
+  （`LEASE_TIMEOUT_MILLIS`）未歸還者，於下一次新租賃開啟前掃描強制
+  回收（不另開背景執行緒），回收盡力寫入目前帳套
+  `LEASE_TIMEOUT_RECLAIMED` 審計（失敗僅 log 警告，不阻斷回收）；
+  BACKUP 租賃豁免逾時回收（計入上限），避免長備份／演練中途斷連。
+  `getActiveLeaseCount()` 為帳套＋輔助總數，另有
+  `getActiveLeaseCountByKind(kind)` 依種類計數；
+  `closeCurrent()`／`closeTenant()`／`closeAllTenants()` 僅關閉帳套
+  租賃，不誤關輔助租賃。唯讀身分探測（讀 DB 內部 `client_id`）不納入
+  記帳：其為唯讀、短命且位於授權判定路徑，納入會使上限已滿時的探測
+  失敗改變授權判定面。
 
 ## 2. 會計科目代碼對照（摘要，v8 共 65 筆）
 | 代碼前綴 | 類型 | 備註 |

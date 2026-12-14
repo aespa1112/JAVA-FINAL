@@ -4,6 +4,7 @@ import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
 import com.ledger.dao.AccountDao;
 import com.ledger.dao.AccountQueryService;
+import com.ledger.dao.AuditDao;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.Account;
 import com.ledger.model.FixedAsset;
@@ -105,9 +106,60 @@ int elapsedMonths
 ) {
 }
 
+/**
+* 批次折舊（H4）單一資產被跳過的原因分類。跳過不再靜默：呼叫端可依
+* 分類與 {@link SkippedAsset#detail} 明示資產編號與原因。
+*/
+public enum BatchSkipReason {
+/** 按量法資產該折舊月份無有效（ACTIVE）用量登錄（含用量已作廢未重登）。 */
+USAGE_NOT_RECORDED("按量法未登錄用量"),
+/** 按量法資產主檔與用量歷史快照皆無預估總量，無法計算月折舊額。 */
+ESTIMATED_TOTAL_NOT_SET("未設定預估總量"),
+/** 已提足折舊：已過帳累計已達可折舊總額，或帳面價值已達殘值。 */
+FULLY_DEPRECIATED("已提足折舊"),
+/** 月折舊額為零（可折舊總額極小、年限極長或本期用量過小，HALF_UP 為 0 分）。 */
+ZERO_MONTHLY_AMOUNT("月折舊額為零"),
+/** 該資產該月份已有已過帳折舊分錄，不得重複提列。 */
+ALREADY_POSTED_THIS_MONTH("該月已過帳折舊");
+
+private final String chineseLabel;
+
+BatchSkipReason(String chineseLabel) {
+this.chineseLabel = chineseLabel;
+}
+
+/** 中文原因名稱（供 UI／訊息明示）。 */
+public String chineseLabel() {
+return chineseLabel;
+}
+}
+
+/** 批次折舊被跳過的一筆資產：資產編號、原因分類與中文說明。 */
+public record SkippedAsset(
+String assetCode,
+BatchSkipReason reason,
+String detail
+) {
+}
+
+/**
+* 批次折舊結果（H4）：已建立的折舊草稿與明示的跳過清單，
+* 兩者皆依資產編號排序、皆為不可變清單。
+*/
+public record BatchDepreciationResult(
+List<Voucher> created,
+List<SkippedAsset> skipped
+) {
+public BatchDepreciationResult {
+created = List.copyOf(created);
+skipped = List.copyOf(skipped);
+}
+}
+
 private final VoucherCommandService voucherService;
 private final AccountQueryService accountDao;
 private final AdjustmentService adjustmentService;
+private final AuditDao auditDao = new AuditDao();
 
 public FixedAssetService() {
 this(new VoucherService(), new AccountDao(), new AdjustmentService());
@@ -283,58 +335,155 @@ voucherDate, maker, assetCode, usage, estimatedTotal);
 }
 
 /**
-* 對全部 ACTIVE 資產各提列當月折舊草稿一張。
+* 對全部 ACTIVE 資產各提列當月折舊草稿一張，並回傳明示的跳過清單（H4）。
 *
-* <p>跳過（不建立分錄、不拋錯）：已提足折舊者（帳面價值已等於殘值或已過帳累計數
-* 已達可折舊總額）、月折舊額為零者（可折舊總額極小、年限極長致 HALF_UP 為 0 分）、
-* 按量法資產（生產數量法／工作時間法須依當月實際用量個別提列，
-* 批次不代填用量、不得靜默改用直線法，故跳過、須個別提列）。
-* 其餘資產各以自身交易建立一張草稿；某資產建立失敗不影響已建立的其他草稿。</p>
+* <p>方法判定以草稿日期當日生效的方法為準（依變更歷程解析，與個別提列
+* 一致）。按量法資產（生產數量法／工作時間法）若該折舊月份（草稿日期
+* 年月）已有有效（ACTIVE）用量登錄，一併提列：走與個別提列相同的
+* {@link AdjustmentService#createDepreciationForAssetDraft} 路徑，用量由
+* 用量歷史解析、預估總量由主檔／用量快照解析，用量列補連結草稿
+* voucher_id，金額口徑與個別提列一致（批次不另行重算金額、不代填
+* 用量、不得靜默改用直線法）。用量已作廢（H3）且未重登者視同未登錄。</p>
 *
-* @return 已建立的折舊草稿（依資產編號排序）
+* <p>跳過（不建立分錄、不使整批失敗）並列入跳過清單明示原因：
+* 按量法未登錄用量、未設定預估總量、已提足折舊（已過帳累計數已達
+* 可折舊總額，或非按量法帳面價值已等於殘值）、月折舊額為零、
+* 該月已過帳折舊（重複提列防護與個別提列相同；作廢或已沖銷的原分錄
+* 不計入，故不影響重提）。預檢口徑與建立路徑一致：已提足／已過帳／
+* 未登錄用量／非按量法月額為零先行判定；按量法月額（用量過小致
+* 0 分、預估總量未設定等）不另行預算，交由建立路徑決定，其可跳過的
+* 業務拒絕（無用量、無預估總量、已提足、月額為零、重複提列）轉入
+* 跳過清單並帶原拒絕訊息；其餘例外（科目不存在、制單人無效、資料庫
+* 異常等系統／設定錯誤）不吞掉，照舊拋出使整批中止，已建立的其他
+* 草稿不受影響（各資產以自身交易建立）。</p>
+*
+* @return 已建立草稿與跳過清單（皆依資產編號排序）
 */
-public List<Voucher> depreciateAllActiveAssets(String voucherDate, String maker) {
+public BatchDepreciationResult depreciateAllActiveAssetsWithReport(
+String voucherDate, String maker) {
+List<FixedAsset> assets = listAssets("ACTIVE");
 List<Voucher> created = new ArrayList<>();
-for (FixedAsset asset: listAssets("ACTIVE")) {
+List<SkippedAsset> skipped = new ArrayList<>();
+if (assets.isEmpty()) {
+return new BatchDepreciationResult(created, skipped);
+}
+String date = requireDate(voucherDate, "折舊日期");
+String month = date.substring(0, 7);
+for (FixedAsset asset: assets) {
 // 批次提列亦以草稿日期當日生效的方法為準（依變更歷程解析，與個別提列一致）。
 FixedAsset effectiveAsset = asset;
+AdjustmentService.DepreciationUsage usageRow = null;
 try (Connection conn = DbManager.get()) {
 List<AdjustmentService.DepreciationMethodChange> history =
 AdjustmentService.loadDepreciationMethodHistory(conn, asset.assetCode());
 FixedAsset.DepreciationMethod effective = AdjustmentService.resolveMethodAt(
-history, asset.depreciationMethodEnum(),
-requireDate(voucherDate, "折舊日期"));
+history, asset.depreciationMethodEnum(), date);
 effectiveAsset = AdjustmentService.withMethod(asset, effective);
+if (effective.isUsageBased()) {
+// 僅 ACTIVE 列（H3 作廢列不計）：作廢未重登視同未登錄用量。
+usageRow = AdjustmentService.findDepreciationUsage(
+conn, asset.assetCode(), month);
+}
 } catch (SQLException e) {
 throw new BusinessException("查詢折舊方法變更歷程失敗: " + e.getMessage(), e);
 }
-if (effectiveAsset.isUsageBasedMethod()) {
-continue;
-}
 long posted = adjustmentService.accumulatedDepreciationPosted(
 asset.assetCode(), asset.accumulatedDepreciationAccountCode());
-long monthly = AdjustmentService.monthlyDepreciationMinor(effectiveAsset,
-requireDate(voucherDate, "折舊日期"), posted, null, null);
+long base = depreciableBaseMinor(asset);
+if (base - posted <= 0) {
+skipped.add(new SkippedAsset(asset.assetCode(),
+BatchSkipReason.FULLY_DEPRECIATED,
+"已過帳累計折舊 " + MoneyUtil.format(posted)
++ " 元已達可折舊總額 " + MoneyUtil.format(base) + " 元"));
+continue;
+}
+// 該資產本月已有已過帳折舊時跳過（否則批次會因單一資產的重複提列拒絕
+// 而整批失敗）；按量法同樣適用。作廢或已沖銷的原分錄不計入，不影響重提。
+if (adjustmentService.hasPostedMonthlyDepreciation(asset.assetCode(), month)) {
+skipped.add(new SkippedAsset(asset.assetCode(),
+BatchSkipReason.ALREADY_POSTED_THIS_MONTH,
+month + " 已有已過帳折舊分錄，不得重複提列"));
+continue;
+}
+if (effectiveAsset.isUsageBasedMethod()) {
+if (usageRow == null) {
+skipped.add(new SkippedAsset(asset.assetCode(),
+BatchSkipReason.USAGE_NOT_RECORDED,
+effectiveAsset.depreciationMethodName() + "資產於 " + month
++ " 未登錄用量（無有效用量紀錄），請先登錄用量後再提列"));
+continue;
+}
+// 已登錄用量者不做月額預算：金額由建立路徑依用量歷史／主檔總量
+// 解析（與個別提列同一口徑，避免雙重解析不一致）；用量過小致
+// 月額 0 分、預估總量未設定等業務拒絕於下方轉入跳過清單。
+} else {
+long monthly = AdjustmentService.monthlyDepreciationMinor(
+effectiveAsset, date, posted, null, null);
 if (monthly <= 0) {
+skipped.add(new SkippedAsset(asset.assetCode(),
+BatchSkipReason.ZERO_MONTHLY_AMOUNT, "本月折舊額為 0 分"));
 continue;
 }
-if (computeBookValue(asset, requireDate(voucherDate, "折舊日期")).bookValueMinor()
+if (computeBookValue(asset, date).bookValueMinor()
 <= asset.salvageValueMinor()) {
+skipped.add(new SkippedAsset(asset.assetCode(),
+BatchSkipReason.FULLY_DEPRECIATED,
+"帳面價值已達殘值 " + MoneyUtil.format(asset.salvageValueMinor()) + " 元"));
 continue;
 }
-if (depreciableBaseMinor(asset) - posted <= 0) {
-continue;
 }
-// 該資產本月已有已過帳折舊時跳過（與已提足者同列；否則批次會因單一資產
-// 的重複提列拒絕而整批失敗）。作廢或已沖銷的原分錄不計入，故不影響重提。
-if (adjustmentService.hasPostedMonthlyDepreciation(asset.assetCode(),
-requireDate(voucherDate, "折舊日期").substring(0, 7))) {
-continue;
-}
+try {
 created.add(adjustmentService.createDepreciationForAssetDraft(
-voucherDate, maker, asset.assetCode()));
+date, maker, asset.assetCode()));
+} catch (BusinessException e) {
+BatchSkipReason reason = classifySkippableBatchRejection(e);
+if (reason == null) {
+throw e;
 }
-return created;
+skipped.add(new SkippedAsset(asset.assetCode(), reason, e.getMessage()));
+}
+}
+return new BatchDepreciationResult(created, skipped);
+}
+
+/**
+* 將建立路徑的可跳過業務拒絕分類為跳過原因；非可跳過者回傳 null
+* （呼叫端照舊拋出，不吞系統／設定錯誤）。訊息措辭與
+* AdjustmentService 的拒絕訊息對應：重複提列、已提足、月額為零、
+* 未提供本期用量、未提供預估總量。
+*/
+private static BatchSkipReason classifySkippableBatchRejection(BusinessException e) {
+String message = e.getMessage() == null? "": e.getMessage();
+if (message.contains("已有已過帳折舊分錄")) {
+return BatchSkipReason.ALREADY_POSTED_THIS_MONTH;
+}
+if (message.contains("已提足折舊")) {
+return BatchSkipReason.FULLY_DEPRECIATED;
+}
+if (message.contains("折舊額為 0 分")) {
+return BatchSkipReason.ZERO_MONTHLY_AMOUNT;
+}
+if (message.contains("必須提供本期")) {
+return BatchSkipReason.USAGE_NOT_RECORDED;
+}
+if (message.contains("必須提供預計總")) {
+return BatchSkipReason.ESTIMATED_TOTAL_NOT_SET;
+}
+return null;
+}
+
+/**
+* 對全部 ACTIVE 資產各提列當月折舊草稿一張（舊簽名保留）。
+*
+* <p>委派 {@link #depreciateAllActiveAssetsWithReport} 並僅回傳已建立的
+* 草稿；跳過情形與原因請用新方法取得明示清單。H4 起按量法資產
+* 已登錄當月用量者一併提列，未登錄者跳過（建立行為與新方法一致）。</p>
+*
+* @return 已建立的折舊草稿（依資產編號排序）
+*/
+public List<Voucher> depreciateAllActiveAssets(String voucherDate, String maker) {
+return new ArrayList<>(
+depreciateAllActiveAssetsWithReport(voucherDate, maker).created());
 }
 
 // =========================================================================
@@ -768,14 +917,15 @@ throw new BusinessException("查詢折舊方法變更歷程失敗: " + e.getMess
 }
 
 // =========================================================================
-// 5c. 每月用量登錄與預估總量變更（v10）
+// 5c. 每月用量登錄／作廢更正與預估總量變更（v10；v12 H3）
 // =========================================================================
 
 /**
  * 登錄某資產某折舊月份的實際用量（寫入 depreciation_usage_history）。
  *
- * <p>僅 ACTIVE 且該月份生效方法為按量法的資產可登錄；同一月份僅一筆，
- * 重複登錄拒絕、歷史不可改寫（資料庫觸發器保護）。登錄本身不建立傳票：
+ * <p>僅 ACTIVE 且該月份生效方法為按量法的資產可登錄；同一月份僅一筆
+ * 有效列，重複登錄拒絕並提示作廢更正（{@link #correctUsage}，僅
+ * CHECKER；歷史數值不可直接改寫，資料庫觸發器保護）。登錄本身不建立傳票：
  * 之後以 {@link #depreciateAsset} 提列該月折舊時未另傳用量即用本紀錄，
  * 並將紀錄補連結至折舊草稿。預估總量快照取主檔現行估計（可為 null）。</p>
  *
@@ -830,7 +980,7 @@ throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
 }
 }
 
-/** 列出資產的每月用量歷史（依折舊月份升冪；未登錄者為空表）。 */
+/** 列出資產的每月用量歷史有效列（僅 ACTIVE，依折舊月份升冪；未登錄者為空表）。 */
 public List<AdjustmentService.DepreciationUsage> listUsageHistory(String assetCode) {
 String code = requireAssetCode(assetCode);
 try (Connection conn = DbManager.get()) {
@@ -838,6 +988,114 @@ AdjustmentService.ensureFixedAssetTable(conn);
 return AdjustmentService.loadDepreciationUsageHistory(conn, code);
 } catch (SQLException e) {
 throw new BusinessException("查詢用量歷史失敗: " + e.getMessage(), e);
+}
+}
+
+/** 列出資產的每月用量歷史含作廢歷史（ACTIVE 與 VOID 皆回傳，供 UI／查詢）。 */
+public List<AdjustmentService.DepreciationUsage> listUsageHistoryIncludingVoid(String assetCode) {
+String code = requireAssetCode(assetCode);
+try (Connection conn = DbManager.get()) {
+AdjustmentService.ensureFixedAssetTable(conn);
+return AdjustmentService.loadDepreciationUsageHistoryIncludingVoid(conn, code);
+} catch (SQLException e) {
+throw new BusinessException("查詢用量歷史失敗: " + e.getMessage(), e);
+}
+}
+
+
+/**
+ * 用量作廢更正（v12 H3）：原用量列標記 VOID 保留備查，同交易插入新列
+ * （supersedes_id 指向原列），不改寫歷史數值；理論累計重算僅計有效列，
+ * 故更正後 {@link #bookValueAt}／處分 true-up 即依新用量計算。
+ *
+ * <p>僅 CHECKER 可執行、理由必填、新用量須 &gt; 0；資產須 ACTIVE 且該月
+ * 生效方法為按量法（比照 {@link #recordUsage}）。該月無有效用量列時
+ * 拒絕並提示直接登錄；該月折舊已過帳時拒絕，須先以紅字沖銷原折舊
+ * 傳票再更正用量（不自動變更已過帳金額）。預估總量快照比照
+ * recordUsage 取主檔現行估計，主檔未設定時沿用原列快照（不遺失
+ * 提列當下估計）。新列不連結傳票，之後提列該月折舊時補連結；
+ * 原列連結的未過帳草稿不自動作廢，呼叫端應另行作廢該草稿。
+ * 審計寫入 USAGE_VOID_CORRECT 一筆。</p>
+ *
+ * @return 更正後的新用量列（ACTIVE）
+ */
+public AdjustmentService.DepreciationUsage correctUsage(String assetCode,
+                                                        String periodYearMonth,
+                                                        BigDecimal newUsage,
+                                                        String reason,
+                                                        String operator) {
+String code = requireAssetCode(assetCode);
+String period = AdjustmentService.requirePeriodYearMonth(periodYearMonth);
+if (newUsage == null || newUsage.compareTo(BigDecimal.ZERO) <= 0) {
+throw new BusinessException("資產 " + code + " 更正後用量必須大於零: " + newUsage);
+}
+if (reason == null || reason.isBlank()) {
+throw new BusinessException("用量作廢更正理由不可為空");
+}
+String normOp = SessionContext.resolveOperator(operator);
+SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+try (Connection conn = DbManager.get()) {
+boolean originAutoCommit = conn.getAutoCommit();
+conn.setAutoCommit(false);
+try {
+FixedAsset asset = loadAsset(conn, code);
+if (!asset.isActive()) {
+throw new BusinessException("資產 " + code + " 目前狀態為 " + asset.status()
++ "，僅 ACTIVE 資產可更正用量");
+}
+List<AdjustmentService.DepreciationMethodChange> history =
+AdjustmentService.loadDepreciationMethodHistory(conn, code);
+FixedAsset.DepreciationMethod effective = AdjustmentService.resolveMethodAt(
+history, asset.depreciationMethodEnum(), period + "-01");
+if (!effective.isUsageBased()) {
+throw new BusinessException("資產 " + code + " 於 " + period + " 採"
++ effective.chineseName() + "，非用量型方法不得更正用量");
+}
+AdjustmentService.DepreciationUsage original =
+AdjustmentService.findDepreciationUsage(conn, code, period);
+if (original == null) {
+throw new BusinessException("資產 " + code + " 在 " + period
++ " 尚無有效用量紀錄，無須作廢更正，請直接登錄用量");
+}
+if (AdjustmentService.hasPostedMonthlyDepreciation(conn, code, period)) {
+throw new BusinessException("資產 " + code + " 在 " + period
++ " 已有已過帳折舊分錄，不得直接更正用量；請先以紅字沖銷原折舊傳票，"
++ "再作廢更正用量並重新提列");
+}
+String now = java.time.LocalDateTime.now().toString();
+int voided = AdjustmentService.markDepreciationUsageVoid(
+conn, original.id(), reason.trim(), normOp, now);
+if (voided != 1) {
+throw new BusinessException("資產 " + code + " 在 " + period
++ " 的用量紀錄已作廢，不可重複作廢更正");
+}
+Long persisted = effective == FixedAsset.DepreciationMethod.UNITS_OF_PRODUCTION
+? asset.estimatedTotalUnits() : asset.estimatedTotalHours();
+BigDecimal snapshot = persisted != null
+? BigDecimal.valueOf(persisted) : original.estimatedTotal();
+long newId = AdjustmentService.recordDepreciationUsage(conn, code, period,
+newUsage, snapshot, null, normOp, original.id());
+auditDao.log(conn, "USAGE_VOID_CORRECT", "depreciation_usage_history", newId, normOp,
+"assetCode=" + code + "; period=" + period
++ "; usage=" + original.usage().stripTrailingZeros().toPlainString(),
+"supersedesId=" + original.id() + "; assetCode=" + code + "; period=" + period
++ "; usage=" + newUsage.stripTrailingZeros().toPlainString()
++ "; reason=" + reason.trim());
+AdjustmentService.DepreciationUsage created =
+AdjustmentService.findDepreciationUsage(conn, code, period);
+conn.commit();
+return created;
+} catch (Exception e) {
+conn.rollback();
+if (e instanceof BusinessException be) {
+throw be;
+}
+throw new BusinessException("用量作廢更正失敗: " + e.getMessage(), e);
+} finally {
+conn.setAutoCommit(originAutoCommit);
+}
+} catch (SQLException e) {
+throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
 }
 }
 

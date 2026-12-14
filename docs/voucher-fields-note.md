@@ -82,12 +82,26 @@
 - 程式：`CustodyService.registerCustody(voucherId, attachmentId, custodian,
   storageLocation, custodyDate, custodyNo, notes, operator)`，
   至少須對應一張傳票或一個附件；保管人、處所、日期、編號必填；
-  保管編號 `custody_no` 全庫唯一，重複登記報錯。
+  保管編號 `custody_no` 僅有效列（`ACTIVE`）唯一（schema v12 partial
+  unique index），重複登記報錯。
+- 作廢更正（schema v12，H1）：登記錯誤不改寫歷史——
+  `CustodyService.correctCustody(custodyId, voidReason, custodian,
+  storageLocation, custodyDate, custodyNo, notes, operator)` 僅 CHECKER
+  可執行、理由必填；原列標記 `VOID`（`void_reason`／`voided_by`／
+  `voided_at`）保留備查，同交易插入新列（`supersedes_id` 指向原列、
+  對應傳票／附件沿用原列），寫入 `CUSTODY_VOID_CORRECT` 審計。
+  作廢後可沿用同一保管編號重登；新編號與其他有效列衝突時拒絕；
+  已作廢列不可重複作廢。預設查詢（`listByVoucher`／`listAll`）僅回
+  有效列，含歷史查詢用 `listByVoucherIncludingVoid`／
+  `listAllIncludingVoid`。
 - 調閱登記：`CustodyService.recordAccess(custodyId, accessedBy, purpose, operator)`，
-  調閱人、時間（系統時間）、事由寫入 `custody_access_log`。
-- 權限：登記保管僅 MAKER／CHECKER；調閱登記 MAKER／CHECKER／AUDITOR 可；
-  ADMIN 不可操作。
-- UI：傳票分頁「保管登記」按鈕開啟對話框（登記＋既有紀錄清單＋調閱登記）。
+  調閱人、時間（系統時間）、事由寫入 `custody_access_log`；
+  已作廢紀錄不可登記調閱（請用更正後紀錄），既有調閱紀錄保留可查。
+- 權限：登記保管僅 MAKER／CHECKER；作廢更正僅 CHECKER；
+  調閱登記 MAKER／CHECKER／AUDITOR 可；ADMIN 不可操作。
+- UI：傳票分頁「保管登記」按鈕開啟對話框（登記＋含作廢歷史清單＋
+  調閱登記＋作廢更正；選取紀錄預填原資料，改錯處並填理由送出，
+  CHECKER 強制在服務層）。
 
 ## 7. 已過帳附件作廢閘門
 

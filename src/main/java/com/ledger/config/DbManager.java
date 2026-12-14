@@ -25,8 +25,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import com.ledger.dao.AuditDao;
 
 /**
  * 資料庫管理中心（port 自 r10–r13 鏈，依 main 現況調整）。
@@ -49,8 +53,21 @@ import java.util.regex.Pattern;
  *       （SQLite 單一寫入者會 BUSY，且原子性遭破壞）；交易範圍內的所有工作
  *       必須共用外層傳入的同一條 {@code Connection}（conn overload／conn 傳遞，
  *       見下方約定）。診斷 API {@link #getActiveLeaseCount()} 回傳目前開啟中的
- *       租用連線數。</li>
- *   <li>遷移：schema v10；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *       租用連線數（含輔助租賃，見下）。</li>
+ *   <li>輔助租賃／上限／逾時回收（H2，2026-12-14）：系統型直連（租戶授權庫
+ *       {@code tenant_auth.db}、使用者庫 {@code system_users.db}、備份檔／演練
+ *       暫存庫）經 {@link #openAuxiliaryLease(String, LeaseKind)} 納入同一租賃
+ *       登記記帳，但<b>不</b>執行帳套 schema 遷移、<b>不</b>經租戶授權閘門
+ *       （授權檢查本身即使用授權庫，經閘門會遞迴）；入口以 kind＋路徑白名單
+ *       ＋呼叫端檢查限制用途，不得用來繞過授權開啟帳套庫。同時租賃總數
+ *       （帳套＋輔助）上限 {@link #MAX_ACTIVE_LEASES}（32）條，超過拒絕新租賃；
+ *       非備份租賃開啟逾 {@link #LEASE_TIMEOUT_MILLIS}（30 分鐘）未歸還者，
+ *       於下一次新租賃開啟前掃描強制回收（不另開背景執行緒），回收寫入
+ *       {@code LEASE_TIMEOUT_RECLAIMED} 審計（盡力而為，失敗僅 log 警告）；
+ *       備份租賃（kind=BACKUP）豁免逾時回收（計入上限），避免長備份／演練
+ *       中途斷連。唯讀身分探測 {@link #readInternalClientIdReadOnly} 不納入
+ *       記帳（理由見該方法說明）。</li>
+ *   <li>遷移：schema v12；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -68,7 +85,7 @@ import java.util.regex.Pattern;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 11;
+    public static final int CURRENT_SCHEMA_VERSION = 12;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -94,16 +111,107 @@ public final class DbManager {
     private static volatile Set<String> currentDbRegisteredTenants = Set.of();
     private static final ThreadLocal<String> currentTenant = new ThreadLocal<>();
 
+    private static final Logger LOG = Logger.getLogger(DbManager.class.getName());
+
     /**
-     * 租用登記：底層實體連線 -&gt; 租用資訊（正規化 dbPath、租戶 id；
-     * 預設庫／getForDb 的租戶 id 為 null）。每次 get()／getForTenant()／
-     * getForDb() 皆新建一條實體連線並登記；Proxy close() 時移除登記並關閉
-     * 底層連線；closeCurrent()／closeTenant()／closeAllTenants() 強制關閉
-     * 範圍內所有仍登記的租用連線。
+     * 同時租賃總數上限（H2）：帳套租賃（get／getForTenant／getForDb）與
+     * 輔助租賃（{@link #openAuxiliaryLease}）合計不得超過此數，超過時新
+     * 租賃以 SQLException 拒絕（訊息含目前數與上限）。正常單次操作同時
+     * 持有的連線數遠低於此（交易連線 1 條＋授權查詢輔助連線 1 條短暫
+     * 持有、備份演練 2 條、AuthService 初始化巢狀 2 條），32 條為防
+     * 連線洩漏累積的安全上限，而非正常流程會觸及的門檻；授權檢查路徑
+     * 在上限已滿時被拒即 fail-closed（拒絕開啟租戶庫），不放行。
+     */
+    public static final int MAX_ACTIVE_LEASES = 32;
+
+    /**
+     * 租賃逾時回收門檻（H2）：非豁免租賃開啟後逾此時間（30 分鐘）仍未
+     * 歸還者，於下一次新租賃開啟前掃描時強制回收（關閉底層連線、移除
+     * 登記、盡力寫入 LEASE_TIMEOUT_RECLAIMED 審計）。不另開背景執行緒，
+     * 避免生命週期複雜化；無新租賃開啟時逾時連線暫留至下次開啟才回收。
+     * 備份租賃（kind=BACKUP）豁免回收，見 {@link LeaseKind#BACKUP}。
+     */
+    public static final long LEASE_TIMEOUT_MILLIS = 30L * 60L * 1000L;
+
+    /** 使用者帳號庫路徑（AuthService 使用；非帳套庫，不得作為帳套開啟／遷移）。 */
+    public static final String USER_AUTH_DB_PATH = "data/system_users.db";
+
+    /**
+     * 租賃種類（H2）。{@link #LEDGER} 為帳套租賃，僅能經
+     * {@link #get()}／{@link #getForTenant(String)}／{@link #getForDb(String)}
+     * 取得（經租戶授權閘門＋schema 遷移）；其餘為輔助租賃，經
+     * {@link #openAuxiliaryLease(String, LeaseKind)} 取得，納入同一登記
+     * 記帳與上限，但不遷移、不經授權閘門，路徑與呼叫端受嚴格限制。
+     */
+    public enum LeaseKind {
+        /** 帳套庫租賃（授權閘門＋遷移；不豁免逾時回收）。 */
+        LEDGER,
+        /** 租戶授權庫（僅 {@code data/system/tenant_auth.db}，僅 TenantSecurityService）。 */
+        TENANT_AUTH,
+        /** 使用者帳號庫（僅 {@code data/system_users.db}，僅 AuthService）。 */
+        USER_AUTH,
+        /**
+         * 備份檔／還原演練暫存庫（僅 BackupService，僅既有檔案）。
+         * 豁免逾時回收（長備份／演練不得中途斷連），但計入租賃上限。
+         */
+        BACKUP
+    }
+
+    /**
+     * 測試專用租賃上限覆寫（H2）。僅測試模式
+     * （{@link SessionContext#isTestMode()}）生效，正式環境一律忽略；
+     * 測試用畢必須還原為 {@code null}。比照
+     * {@code VoucherService.todayOverrideForTest} 慣例。
+     */
+    public static volatile Integer maxLeasesOverrideForTest = null;
+
+    /**
+     * 測試專用租賃逾時覆寫（毫秒，H2）。僅測試模式生效，正式環境忽略；
+     * 負值表示所有非豁免租賃於下一次開啟前掃描即視為逾時（供測試確定性
+     * 觸發回收，免 sleep）。測試用畢必須還原為 {@code null}。
+     */
+    public static volatile Long leaseTimeoutOverrideForTest = null;
+
+    private static int effectiveMaxLeases() {
+        Integer override = maxLeasesOverrideForTest;
+        if (override != null && SessionContext.isTestMode()) {
+            return override;
+        }
+        return MAX_ACTIVE_LEASES;
+    }
+
+    private static long effectiveLeaseTimeoutMillis() {
+        Long override = leaseTimeoutOverrideForTest;
+        if (override != null && SessionContext.isTestMode()) {
+            return override;
+        }
+        return LEASE_TIMEOUT_MILLIS;
+    }
+
+    /**
+     * 租用登記：底層實體連線 -&gt; 租用資訊（正規化 dbPath、租戶 id、種類、
+     * 開啟時間、逾時豁免旗標；預設庫／getForDb／輔助租賃的租戶 id 為
+     * null）。每次 get()／getForTenant()／getForDb()／openAuxiliaryLease()
+     * 皆新建一條實體連線並登記；Proxy close() 時移除登記並關閉底層連線；
+     * closeCurrent()／closeTenant()／closeAllTenants() 強制關閉範圍內
+     * 帳套租賃（不誤關輔助租賃）。
+     *
+     * <p>登記的上限檢查／逾時回收／新增／移除一律在 {@link #LEASE_LOCK}
+     * 內原子進行；實體連線的建立與關閉、回收審計寫入在鎖外進行，避免
+     * 持鎖做 IO。專用鎖（而非 DbManager class monitor）亦避免與
+     * TenantSecurityService 的 synchronized 方法形成鎖序反轉：授權路徑
+     * 為 DbManager monitor -&gt; TenantSecurityService monitor，輔助租賃
+     * 為 TenantSecurityService monitor -&gt; LEASE_LOCK，兩者不交叉。</p>
      */
     private static final Map<Connection, LeaseInfo> activeLeases = new ConcurrentHashMap<>();
 
-    private record LeaseInfo(String dbPath, String tenantId) {
+    private static final Object LEASE_LOCK = new Object();
+
+    private static final StackWalker STACK_WALKER =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    private record LeaseInfo(String dbPath, String tenantId, LeaseKind kind,
+                             long openedAtMillis, boolean timeoutExempt) {
     }
 
     private DbManager() {
@@ -134,14 +242,268 @@ public final class DbManager {
     }
 
     /**
-     * 開啟一條租用連線：新建底層連線、登記租用、回傳 Proxy。
-     * Proxy 的 close() 真正關閉底層連線並移除登記（可重複呼叫）；
-     * isClosed() 反映底層連線狀態；其餘方法直接委派到底層連線。
+     * 開啟一條帳套租用連線：開啟前先回收逾時租賃並檢查上限，新建底層
+     * 連線（pragmas＋遷移）、登記租用、回傳 Proxy。Proxy 的 close()
+     * 真正關閉底層連線並移除登記（可重複呼叫）；isClosed() 反映底層
+     * 連線狀態；其餘方法直接委派到底層連線。
+     *
+     * <p>上限檢查在登記當下於 {@link #LEASE_LOCK} 內重驗（建立連線在
+     * 鎖外，競態下超限者關閉剛建立的連線並拒絕），確保同時租賃總數
+     * 永不超過上限。</p>
      */
     private static Connection openLease(String dbPath, String tenantId) throws SQLException {
+        reclaimExpiredLeases();
+        synchronized (LEASE_LOCK) {
+            assertLeaseCapacityLocked();
+        }
         Connection raw = createRawConnection(dbPath);
-        String norm = normalizeDbPath(dbPath);
-        activeLeases.put(raw, new LeaseInfo(norm, tenantId));
+        try {
+            synchronized (LEASE_LOCK) {
+                assertLeaseCapacityLocked();
+                activeLeases.put(raw, new LeaseInfo(normalizeDbPath(dbPath), tenantId,
+                        LeaseKind.LEDGER, System.currentTimeMillis(), false));
+            }
+        } catch (SQLException | RuntimeException e) {
+            closeUnderlyingQuietly(raw);
+            throw e;
+        }
+        return leaseProxy(raw);
+    }
+
+    /**
+     * 開啟一條輔助租用連線（H2）：供系統型直連納入租賃記帳——租戶授權庫
+     * （TenantSecurityService）、使用者帳號庫（AuthService）、備份檔／
+     * 演練暫存庫（BackupService）。與帳套租賃共用同一登記、同一上限
+     * （{@link #MAX_ACTIVE_LEASES}）與逾時回收（BACKUP 豁免），回傳
+     * Proxy 語意與帳套租賃相同（close() 真正釋放）。
+     *
+     * <p><b>邊界（防濫用繞過租戶授權）</b>：輔助連線<b>不</b>執行帳套
+     * schema 遷移（授權庫／帳號庫／備份檔內容與版本不得被改動），
+     * <b>不</b>經租戶授權閘門（授權檢查本身即開啟授權庫，經閘門會
+     * 遞迴），因此入口嚴格限制用途，違者以 SQLException 拒絕（使既有
+     * 呼叫端的 fail-closed catch 語意不變）：</p>
+     * <ul>
+     *   <li>kind 必須為 TENANT_AUTH／USER_AUTH／BACKUP；帳套庫一律經
+     *       {@link #get()}／{@link #getForTenant(String)}／
+     *       {@link #getForDb(String)}。</li>
+     *   <li>TENANT_AUTH 僅可開啟 {@code data/system/tenant_auth.db}、
+     *       USER_AUTH 僅可開啟 {@code data/system_users.db}（相對路徑或
+     *       其絕對路徑等價形式）；以此二 kind 開啟帳套庫路徑（如
+     *       {@code data/client_A.db}）一律拒絕。</li>
+     *   <li>BACKUP 僅可開啟既有檔案（不建立新檔，不存在即拒絕），且
+     *       不得為系統庫（{@code data/system/} 下、使用者帳號庫）或租戶
+     *       庫根目錄（{@code data/tenants/}）下之路徑。還原流程讀取目標
+     *       帳套的 client_id 屬既有合法用途（目標路徑可為一般帳套路徑），
+     *       其租戶授權由 BackupService 另行檢查。</li>
+     *   <li>呼叫端檢查（正式環境）：TENANT_AUTH 僅 TenantSecurityService、
+     *       USER_AUTH 僅 AuthService、BACKUP 僅 BackupService 可直接呼叫
+     *       （StackWalker 驗證，比照 SessionContext.establishSession 慣例；
+     *       測試模式放行以供測試直接驗證記帳／回收）。同 JVM 內程式本非
+     *       信任邊界（可逕以 DriverManager 開檔），此檢查定位為防誤用／
+     *       防未來程式碼無意繞過授權，而非對抗惡意同程序程式碼。</li>
+     *   <li>{@code :memory:} 與帶 URI 參數（{@code ?}）之路徑一律拒絕。</li>
+     * </ul>
+     *
+     * <p>本入口不設定任何 pragma：各呼叫端維持其現行 pragma 語意
+     * （開啟後自行設定，或如 TenantSecurityService 多數查詢不設定）。</p>
+     */
+    public static Connection openAuxiliaryLease(String dbPath, LeaseKind kind) throws SQLException {
+        validateAuxiliaryRequest(dbPath, kind);
+        reclaimExpiredLeases();
+        synchronized (LEASE_LOCK) {
+            assertLeaseCapacityLocked();
+        }
+        Connection raw = DriverManager.getConnection("jdbc:sqlite:" + dbPath.trim());
+        try {
+            synchronized (LEASE_LOCK) {
+                assertLeaseCapacityLocked();
+                activeLeases.put(raw, new LeaseInfo(normalizeDbPath(dbPath), null,
+                        kind, System.currentTimeMillis(), kind == LeaseKind.BACKUP));
+            }
+        } catch (SQLException | RuntimeException e) {
+            closeUnderlyingQuietly(raw);
+            throw e;
+        }
+        return leaseProxy(raw);
+    }
+
+    /** 輔助租賃邊界驗證（kind／路徑白名單／呼叫端）；違者 SQLException 拒絕。 */
+    private static void validateAuxiliaryRequest(String dbPath, LeaseKind kind) throws SQLException {
+        if (kind == null || kind == LeaseKind.LEDGER) {
+            throw new SQLException("輔助租賃 kind 必須為 TENANT_AUTH/USER_AUTH/BACKUP；"
+                    + "帳套庫請經 get()/getForTenant()/getForDb() 開啟");
+        }
+        if (dbPath == null || dbPath.isBlank()
+                || ":memory:".equalsIgnoreCase(dbPath.trim()) || dbPath.contains("?")) {
+            throw new SQLException("輔助租賃路徑不合法: " + dbPath);
+        }
+        String trimmed = dbPath.trim();
+        // 呼叫端檢查（正式環境）：僅對應服務可直接呼叫；測試模式放行。
+        if (!SessionContext.isTestMode()) {
+            String expectedCaller = switch (kind) {
+                case TENANT_AUTH -> "com.ledger.config.TenantSecurityService";
+                case USER_AUTH -> "com.ledger.service.AuthService";
+                case BACKUP -> "com.ledger.service.BackupService";
+                case LEDGER -> "";
+            };
+            String caller = STACK_WALKER.walk(frames -> frames
+                    .map(StackWalker.StackFrame::getDeclaringClass)
+                    .filter(c -> c != DbManager.class)
+                    .findFirst()
+                    .map(Class::getName)
+                    .orElse(""));
+            if (!expectedCaller.equals(caller)) {
+                throw new SQLException("輔助租賃 kind=" + kind + " 僅供 " + expectedCaller
+                        + " 直接呼叫（實際呼叫端: " + caller + "）");
+            }
+        }
+        switch (kind) {
+            case TENANT_AUTH -> {
+                if (!sameDbPath(trimmed, TenantSecurityService.AUTH_DB_PATH)) {
+                    throw new SQLException("TENANT_AUTH 輔助租賃僅可開啟租戶授權庫 "
+                            + TenantSecurityService.AUTH_DB_PATH + "，拒絕: " + dbPath);
+                }
+            }
+            case USER_AUTH -> {
+                if (!sameDbPath(trimmed, USER_AUTH_DB_PATH)) {
+                    throw new SQLException("USER_AUTH 輔助租賃僅可開啟使用者帳號庫 "
+                            + USER_AUTH_DB_PATH + "，拒絕: " + dbPath);
+                }
+            }
+            case BACKUP -> {
+                Path abs = Paths.get(trimmed).toAbsolutePath().normalize();
+                Path systemRoot = Paths.get("data/system").toAbsolutePath().normalize();
+                Path tenantRoot = Paths.get(TenantPathResolver.TENANT_ROOT)
+                        .toAbsolutePath().normalize();
+                if (abs.startsWith(systemRoot) || abs.startsWith(tenantRoot)
+                        || sameDbPath(trimmed, USER_AUTH_DB_PATH)
+                        || sameDbPath(trimmed, TenantSecurityService.AUTH_DB_PATH)) {
+                    throw new SQLException("BACKUP 輔助租賃不得開啟系統庫或租戶庫路徑，拒絕: " + dbPath);
+                }
+                if (!Files.isRegularFile(Paths.get(trimmed))) {
+                    throw new SQLException("BACKUP 輔助租賃僅可開啟既有檔案（不建立新檔），拒絕: " + dbPath);
+                }
+            }
+            case LEDGER -> throw new SQLException("帳套庫不得經輔助租賃開啟");
+        }
+    }
+
+    /** 路徑等價判定：正規化字串相同，或絕對路徑正規化後相同（涵蓋 ./ 與絕對形式）。 */
+    private static boolean sameDbPath(String a, String b) {
+        String na = normalizeDbPath(a);
+        while (na.startsWith("./")) {
+            na = na.substring(2);
+        }
+        if (na.equals(normalizeDbPath(b))) {
+            return true;
+        }
+        try {
+            return Paths.get(a.trim()).toAbsolutePath().normalize()
+                    .equals(Paths.get(b).toAbsolutePath().normalize());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 上限檢查（呼叫端須持有 {@link #LEASE_LOCK}）：先清除已關閉的殘留
+     * 登記，再以登記總數（帳套＋輔助）比對上限，達上限即拒絕新租賃。
+     */
+    private static void assertLeaseCapacityLocked() throws SQLException {
+        activeLeases.entrySet().removeIf(e -> {
+            try {
+                return e.getKey().isClosed();
+            } catch (SQLException ex) {
+                return true;
+            }
+        });
+        int max = effectiveMaxLeases();
+        int current = activeLeases.size();
+        if (current >= max) {
+            throw new SQLException("連線租賃已達上限：目前 " + current + " 條，上限 " + max
+                    + " 條，拒絕新租賃（請釋放未關閉的連線後再試）");
+        }
+    }
+
+    /**
+     * 逾時回收掃描（H2）：於每次新租賃（帳套或輔助）開啟前執行。非豁免
+     * 租賃開啟逾 {@link #effectiveLeaseTimeoutMillis()} 未歸還者強制回收
+     * （移除登記、關閉底層連線，未提交交易一併回滾）；BACKUP 豁免。
+     * 已關閉的殘留登記順帶清除。回收後盡力寫入目前帳套審計
+     * （LEASE_TIMEOUT_RECLAIMED），審計失敗僅 log 警告，絕不阻斷回收
+     * 或新租賃。審計連線為短命直連、不納入租賃記帳（納入會遞迴觸發
+     * 回收掃描且受上限影響）；目前帳套檔不存在／為 :memory: 時跳過
+     * 審計（不建立檔案）。
+     */
+    private static void reclaimExpiredLeases() {
+        long timeout = effectiveLeaseTimeoutMillis();
+        long now = System.currentTimeMillis();
+        List<Map.Entry<Connection, LeaseInfo>> expired = new ArrayList<>();
+        synchronized (LEASE_LOCK) {
+            java.util.Iterator<Map.Entry<Connection, LeaseInfo>> it =
+                    activeLeases.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Connection, LeaseInfo> e = it.next();
+                boolean closed;
+                try {
+                    closed = e.getKey().isClosed();
+                } catch (SQLException ex) {
+                    closed = true;
+                }
+                if (closed) {
+                    it.remove();
+                    continue;
+                }
+                LeaseInfo info = e.getValue();
+                if (!info.timeoutExempt() && now - info.openedAtMillis() > timeout) {
+                    expired.add(Map.entry(e.getKey(), info));
+                    it.remove();
+                }
+            }
+        }
+        for (Map.Entry<Connection, LeaseInfo> e : expired) {
+            LeaseInfo info = e.getValue();
+            long heldMillis = now - info.openedAtMillis();
+            closeUnderlyingQuietly(e.getKey());
+            LOG.warning("連線租賃逾時回收: kind=" + info.kind() + " dbPath=" + info.dbPath()
+                    + " tenantId=" + info.tenantId() + " heldMillis=" + heldMillis
+                    + " timeoutMillis=" + timeout);
+            auditLeaseReclaimBestEffort(info, heldMillis, timeout);
+        }
+    }
+
+    /** 回收審計（盡力而為）：寫入目前帳套 audit_log；任何失敗僅 log，不拋出。 */
+    private static void auditLeaseReclaimBestEffort(LeaseInfo info, long heldMillis, long timeout) {
+        try {
+            String path = currentDbPath;
+            if (path == null || ":memory:".equalsIgnoreCase(path.trim())) {
+                return;
+            }
+            Path file = Paths.get(path);
+            if (!Files.isRegularFile(file) || Files.size(file) == 0) {
+                return;
+            }
+            String operator = SessionContext.getUser();
+            if (operator == null || operator.isBlank()) {
+                operator = "SYSTEM";
+            }
+            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + path);
+                 Statement st = conn.createStatement()) {
+                st.execute("PRAGMA busy_timeout = 1000;");
+                new AuditDao().log(conn, "LEASE_TIMEOUT_RECLAIMED", "database", null, operator,
+                        null, "kind=" + info.kind() + "; dbPath=" + info.dbPath()
+                                + "; tenantId=" + info.tenantId()
+                                + "; heldMillis=" + heldMillis
+                                + "; timeoutMillis=" + timeout);
+            }
+        } catch (Exception e) {
+            LOG.log(Level.WARNING,
+                    "租賃逾時回收審計寫入失敗（回收本身不受影響）: " + e.getMessage(), e);
+        }
+    }
+
+    /** 租用 Proxy：close() 真正釋放（可重複呼叫），其餘方法委派底層連線。 */
+    private static Connection leaseProxy(Connection raw) {
         final Connection target = raw;
         return (Connection) Proxy.newProxyInstance(
                 Connection.class.getClassLoader(),
@@ -168,25 +530,28 @@ public final class DbManager {
         if (raw == null) {
             return;
         }
-        activeLeases.remove(raw);
-        try {
-            if (!raw.isClosed()) {
-                raw.close();
-            }
-        } catch (SQLException ignored) {
+        synchronized (LEASE_LOCK) {
+            activeLeases.remove(raw);
         }
+        closeUnderlyingQuietly(raw);
     }
 
     /** 關閉所有符合條件的租用連線（由 closeCurrent／closeTenant／closeAllTenants 使用）。 */
     private static void closeLeases(java.util.function.Predicate<LeaseInfo> filter) {
         List<Connection> toClose = new ArrayList<>();
-        for (Map.Entry<Connection, LeaseInfo> e : activeLeases.entrySet()) {
-            if (filter.test(e.getValue())) {
-                toClose.add(e.getKey());
+        synchronized (LEASE_LOCK) {
+            java.util.Iterator<Map.Entry<Connection, LeaseInfo>> it =
+                    activeLeases.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Connection, LeaseInfo> e = it.next();
+                if (filter.test(e.getValue())) {
+                    toClose.add(e.getKey());
+                    it.remove();
+                }
             }
         }
         for (Connection raw : toClose) {
-            releaseLease(raw);
+            closeUnderlyingQuietly(raw);
         }
     }
 
@@ -273,8 +638,9 @@ public final class DbManager {
     }
 
     /**
-     * 診斷 API（r13 逐次租用語意）：回傳目前開啟中的租用連線數
-     * （預設庫＋各租戶庫的未釋放租用合計）。
+     * 診斷 API（r13 逐次租用語意；H2 擴大記帳範圍）：回傳目前開啟中的
+     * 租用連線總數（帳套租賃＋輔助租賃合計，與上限
+     * {@link #MAX_ACTIVE_LEASES} 的計算範圍一致）。
      */
     public static int getActiveLeaseCount() {
         int total = 0;
@@ -289,7 +655,27 @@ public final class DbManager {
         return total;
     }
 
-    /** 指定租戶目前開啟中的租用連線數（正規路徑與 legacy 路徑皆納入計算）。 */
+    /** 指定種類目前開啟中的租用連線數（H2 診斷／測試用）。 */
+    public static int getActiveLeaseCountByKind(LeaseKind kind) {
+        if (kind == null) {
+            return 0;
+        }
+        int count = 0;
+        for (Map.Entry<Connection, LeaseInfo> e : activeLeases.entrySet()) {
+            if (e.getValue().kind() != kind) {
+                continue;
+            }
+            try {
+                if (!e.getKey().isClosed()) {
+                    count++;
+                }
+            } catch (SQLException ignored) {
+            }
+        }
+        return count;
+    }
+
+    /** 指定租戶目前開啟中的帳套租用連線數（正規路徑與 legacy 路徑皆納入；輔助租賃不計）。 */
     public static int getActiveLeaseCountForTenant(String tenantId) {
         if (tenantId == null || tenantId.isBlank()) {
             return 0;
@@ -302,7 +688,7 @@ public final class DbManager {
         paths.add(normalizeDbPath(resolveLegacyTenantDbPath(tenantId)));
         int count = 0;
         for (LeaseInfo info : activeLeases.values()) {
-            if (paths.contains(info.dbPath())) {
+            if (info.kind() == LeaseKind.LEDGER && paths.contains(info.dbPath())) {
                 count++;
             }
         }
@@ -327,11 +713,13 @@ public final class DbManager {
         java.util.Set<String> paths = new java.util.HashSet<>();
         paths.add(normalizeDbPath(resolveTenantDbPath(canonical)));
         paths.add(normalizeDbPath(resolveLegacyTenantDbPath(canonical)));
-        closeLeases(info -> paths.contains(info.dbPath()));
+        // 僅關閉該租戶的帳套租賃；輔助租賃（tenantId 為 null）不在範圍。
+        closeLeases(info -> info.kind() == LeaseKind.LEDGER && paths.contains(info.dbPath()));
     }
 
     public static synchronized void closeAllTenants() {
-        closeLeases(info -> info.tenantId() != null);
+        // 僅關閉租戶帳套租賃＋目前帳套租賃；輔助租賃不在範圍（H2）。
+        closeLeases(info -> info.kind() == LeaseKind.LEDGER && info.tenantId() != null);
         closeCurrent();
     }
 
@@ -479,6 +867,13 @@ public final class DbManager {
      * 檔案不存在／空檔／非 DB／無 system_meta／無 client_id 列時回傳 null
      * （交由路徑檔名判定）；絕不建立檔案、不執行遷移、不寫入目標庫。
      * 符號連結檔案不跟隨（回傳 null，路徑檢查另行拒絕符號連結）。
+     *
+     * <p><b>不納入租賃記帳（H2 決定）</b>：此探測為唯讀（mode=ro）、
+     * 短命（單一查詢即關閉），且位於租戶授權判定路徑上頻繁呼叫；若
+     * 納入記帳，上限已滿時探測失敗回傳 null 會改變授權判定面（內部
+     * 身分缺失改由檔名判定，可能誤拒或弱化改名複製的辨識）。故維持
+     * 未登記直連，僅以唯讀＋不建檔＋短命控制其風險；回收審計的短命
+     * 直連同理（見 reclaimExpiredLeases 說明）。</p>
      */
     static String readInternalClientIdReadOnly(Path dbFile) {
         if (dbFile == null) {
@@ -524,10 +919,14 @@ public final class DbManager {
         return currentDbPath;
     }
 
-    /** 關閉目前預設庫的所有未釋放租用連線（切換帳套與測試 setUp 的安全網）。 */
+    /**
+     * 關閉目前預設庫的所有未釋放帳套租用連線（切換帳套與測試 setUp 的
+     * 安全網）。輔助租賃即使路徑與目前帳套相同（如備份流程讀取目標
+     * 帳套 client_id 的 BACKUP 連線）亦不誤關（H2）。
+     */
     public static synchronized void closeCurrent() {
         String current = normalizeDbPath(currentDbPath);
-        closeLeases(info -> info.dbPath().equals(current));
+        closeLeases(info -> info.kind() == LeaseKind.LEDGER && info.dbPath().equals(current));
     }
 
     /**
@@ -677,16 +1076,17 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v11，含全部
-            // v9／v10／v11 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v12，含全部
+            // v9／v10／v11／v12 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10／v11 物件，此四遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11／v12 物件，此五遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
             migrateToV11(conn);
+            migrateToV12(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -707,6 +1107,16 @@ public final class DbManager {
         if (version < CURRENT_SCHEMA_VERSION) {
             // 升級舊資料庫：包覆於交易中以保證結構遷移原子性（版本號寫入 system_meta 隨交易回滾）
             boolean originAutoCommit = conn.getAutoCommit();
+            // v12 含表重建（custody_records 被 custody_access_log 外鍵參照）：
+            // 依 SQLite 官方重建程序，foreign_keys 須於交易外關閉、提交前
+            // foreign_key_check、提交後還原原設定。呼叫端已在交易內時無法
+            // 切換（PRAGMA 在交易內為 no-op），改由 migrateToV12 以
+            // legacy_alter_table＋defer_foreign_keys 完成重建。
+            boolean originForeignKeys = foreignKeysEnabled(conn);
+            boolean toggleForeignKeys = originAutoCommit && version < 12;
+            if (toggleForeignKeys) {
+                setForeignKeys(conn, false);
+            }
             conn.setAutoCommit(false);
             try {
                 if (version < 2) {
@@ -741,6 +1151,12 @@ public final class DbManager {
                 if (version < 11) {
                     migrateToV11(conn);
                 }
+                if (version < 12) {
+                    migrateToV12(conn);
+                }
+                if (toggleForeignKeys) {
+                    assertForeignKeyCheck(conn);
+                }
                 // 寫入 system_meta（在交易內，若遷移拋出例外，版本號隨事務 100% 回滾）
                 setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
                 recordMigrationAudit(conn, version, CURRENT_SCHEMA_VERSION);
@@ -751,6 +1167,35 @@ public final class DbManager {
                 throw new SQLException("資料庫升級遷移失敗，已安全回滾: " + e.getMessage(), e);
             } finally {
                 conn.setAutoCommit(originAutoCommit);
+                if (toggleForeignKeys) {
+                    setForeignKeys(conn, originForeignKeys);
+                }
+            }
+        }
+    }
+
+    /** 讀取目前連線的 PRAGMA foreign_keys 設定（1＝開啟）。 */
+    private static boolean foreignKeysEnabled(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA foreign_keys")) {
+            return rs.next() && rs.getInt(1) != 0;
+        }
+    }
+
+    /** 設定 PRAGMA foreign_keys（交易內呼叫為 no-op，呼叫端須於交易外切換）。 */
+    private static void setForeignKeys(Connection conn, boolean enabled) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("PRAGMA foreign_keys = " + (enabled ? "ON" : "OFF"));
+        }
+    }
+
+    /** PRAGMA foreign_key_check：有任一違規即拋錯（呼叫端交易隨之回滾）。 */
+    private static void assertForeignKeyCheck(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA foreign_key_check")) {
+            if (rs.next()) {
+                throw new SQLException("foreign_key_check 違規：table=" + rs.getString(1)
+                        + " rowid=" + rs.getString(2) + " parent=" + rs.getString(3));
             }
         }
     }
@@ -1497,6 +1942,376 @@ public final class DbManager {
             if (manageTransaction) {
                 conn.setAutoCommit(originAutoCommit);
             }
+        }
+    }
+
+    /** v12 兩張重建表的結構狀態（逐表守衛，見 {@link #migrateToV12}）。 */
+    private enum V12TableState {
+        /** 表不存在：以 v12 定義直接建表。 */
+        MISSING,
+        /** v11 結構（無作廢欄位）：執行遷移檔該表重建段。 */
+        LEGACY,
+        /** 部分新欄位或新欄位齊全但舊 UNIQUE 仍在：Java 動態重建並保留既有作廢欄位值。 */
+        PARTIAL,
+        /** 已是 v12 結構：跳過重建，僅補建索引／更新觸發器定義。 */
+        CURRENT
+    }
+
+    /**
+     * 遷移至 v12（保管索引／用量歷史作廢更正，H1＋H3，
+     * MIGRATION-v12-custody-usage-correction.sql 的 Java 對等執行器，冪等）。
+     *
+     * <p>內容：custody_records 與 depreciation_usage_history 各新增
+     * status（ACTIVE／VOID）／void_reason／voided_by／voided_at／
+     * supersedes_id，欄位／表級 UNIQUE 改為 partial unique index（僅
+     * ACTIVE 列唯一，作廢後可沿用編號／同月份重登）；用量不可變觸發器
+     * 調整為允許 voucher_id 補連結或作廢標記，其餘 UPDATE／DELETE
+     * 一律拒絕。既有列一律 status='ACTIVE'，id 與資料原值保留；
+     * custody_access_log 以表名參照 custody_records 且 id 不變，
+     * 調閱紀錄完整保留。</p>
+     *
+     * <p>執行方式：讀取 classpath 資源
+     * {@code /sql/MIGRATION-v12-custody-usage-correction.sql} 逐句執行，
+     * 但表重建無法以純 SQL 判斷「已是新結構」而跳過（重跑會把 VOID 列
+     * 重置），故比照 {@link #isRedundantAddColumn} 守衛慣例擴充為逐表
+     * 狀態守衛（{@link V12TableState}，以 PRAGMA table_info 欄位與
+     * sqlite_master 表定義是否仍含 UNIQUE 判定）：LEGACY 表執行遷移檔
+     * 重建段；CURRENT 表跳過重建、僅執行索引／觸發器補建句（觸發器以
+     * DROP＋CREATE 更新為新定義，舊庫的 CREATE TRIGGER IF NOT EXISTS
+     * 不會更新既有定義）；MISSING／PARTIAL 表由 Java 以與遷移檔／
+     * schema.sql 相同定義補建／動態重建（PARTIAL 保留既有作廢欄位值）。
+     * 重複執行不報錯、不改寫資料。</p>
+     *
+     * <p>外鍵處理：單獨呼叫（自行管理交易）時於交易外關閉
+     * foreign_keys、提交前 foreign_key_check、提交後還原；由
+     * {@link #migrateSchema} 升級交易內呼叫時，migrateSchema 已於交易外
+     * 關閉 foreign_keys（呼叫端自有交易時則以 legacy_alter_table＋
+     * defer_foreign_keys 延後檢查至呼叫端提交）。</p>
+     */
+    public static void migrateToV12(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        boolean originForeignKeys = foreignKeysEnabled(conn);
+        boolean originLegacyAlterTable = legacyAlterTableEnabled(conn);
+        if (manageTransaction) {
+            setForeignKeys(conn, false);
+            conn.setAutoCommit(false);
+        }
+        try {
+            V12TableState custodyState = v12TableState(conn, "custody_records");
+            V12TableState usageState = v12TableState(conn, "depreciation_usage_history");
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA legacy_alter_table = ON");
+                st.execute("PRAGMA defer_foreign_keys = ON");
+            }
+            if (custodyState == V12TableState.MISSING) {
+                createCustodyTablesV12(conn);
+            } else if (custodyState == V12TableState.PARTIAL) {
+                rebuildCustodyPartialV12(conn);
+            }
+            if (usageState == V12TableState.MISSING) {
+                createUsageTableV12(conn);
+            } else if (usageState == V12TableState.PARTIAL) {
+                rebuildUsagePartialV12(conn);
+            }
+            List<String> statements =
+                    loadMigrationStatements("/sql/MIGRATION-v12-custody-usage-correction.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (!shouldExecuteV12Statement(sql, custodyState, usageState)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            // 調閱紀錄表若缺失（極舊庫）補建，定義與 schema.sql §7b 相同。
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE IF NOT EXISTS custody_access_log ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "custody_id INTEGER NOT NULL REFERENCES custody_records(id), "
+                        + "accessed_by TEXT NOT NULL, "
+                        + "accessed_at TEXT NOT NULL, "
+                        + "purpose TEXT)");
+            }
+            if (manageTransaction) {
+                assertForeignKeyCheck(conn);
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v12 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA legacy_alter_table = "
+                        + (originLegacyAlterTable ? "ON" : "OFF"));
+            } catch (SQLException ignored) {
+                // 連線已損壞時還原失敗不掩蓋原例外；legacy_alter_table 為連線狀態。
+            }
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+                setForeignKeys(conn, originForeignKeys);
+            }
+        }
+    }
+
+    /** 讀取目前連線的 PRAGMA legacy_alter_table 設定（1＝開啟）。 */
+    private static boolean legacyAlterTableEnabled(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA legacy_alter_table")) {
+            return rs.next() && rs.getInt(1) != 0;
+        }
+    }
+
+    /** 判定一張 v12 重建表的結構狀態（欄位齊全且表定義無 UNIQUE 才算 CURRENT）。 */
+    private static V12TableState v12TableState(Connection conn, String table) throws SQLException {
+        if (!tableExists(conn, table)) {
+            return V12TableState.MISSING;
+        }
+        String[] newColumns = {"status", "void_reason", "voided_by", "voided_at", "supersedes_id"};
+        int present = 0;
+        for (String column : newColumns) {
+            if (columnExists(conn, table, column)) {
+                present++;
+            }
+        }
+        if (present == 0) {
+            return V12TableState.LEGACY;
+        }
+        String tableSql = null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?")) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    tableSql = rs.getString(1);
+                }
+            }
+        }
+        boolean hasTableUnique = tableSql != null
+                && tableSql.toUpperCase().contains("UNIQUE");
+        if (present == newColumns.length && !hasTableUnique) {
+            return V12TableState.CURRENT;
+        }
+        return V12TableState.PARTIAL;
+    }
+
+    /**
+     * v12 遷移檔逐句守衛：PRAGMA 句一律執行；保管／用量段依逐表狀態決定
+     * （LEGACY 全段執行、CURRENT 僅索引／觸發器補建句、MISSING／PARTIAL
+     * 跳過改由 Java 處理）。段落歸屬以句中表名／物件名判定，遷移檔每句
+     * 皆含所屬表名或 dep_usage／custody 物件名。
+     */
+    private static boolean shouldExecuteV12Statement(String sql,
+                                                     V12TableState custodyState,
+                                                     V12TableState usageState) {
+        String lower = sql.toLowerCase();
+        boolean custodyStatement = lower.contains("custody");
+        boolean usageStatement = lower.contains("dep_usage")
+                || lower.contains("depreciation_usage");
+        if (!custodyStatement && !usageStatement) {
+            return true;
+        }
+        String upper = sql.trim().toUpperCase();
+        boolean ensureStatement = upper.startsWith("CREATE UNIQUE INDEX")
+                || upper.startsWith("CREATE INDEX")
+                || upper.startsWith("DROP TRIGGER")
+                || upper.startsWith("CREATE TRIGGER");
+        V12TableState state = custodyStatement ? custodyState : usageState;
+        return switch (state) {
+            case LEGACY -> true;
+            case CURRENT -> ensureStatement;
+            case MISSING, PARTIAL -> false;
+        };
+    }
+
+    /** 以 v12 定義建立 custody_records＋partial unique index＋調閱紀錄表（表缺失時）。 */
+    private static void createCustodyTablesV12(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS custody_records ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
+                    + "custodian TEXT NOT NULL, "
+                    + "storage_location TEXT NOT NULL, "
+                    + "custody_date TEXT NOT NULL, "
+                    + "custody_no TEXT NOT NULL, "
+                    + "notes TEXT, "
+                    + "created_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')), "
+                    + "void_reason TEXT, "
+                    + "voided_by TEXT, "
+                    + "voided_at TEXT, "
+                    + "supersedes_id INTEGER REFERENCES custody_records(id))");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active "
+                    + "ON custody_records(custody_no) WHERE status = 'ACTIVE'");
+            st.execute("CREATE TABLE IF NOT EXISTS custody_access_log ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "custody_id INTEGER NOT NULL REFERENCES custody_records(id), "
+                    + "accessed_by TEXT NOT NULL, "
+                    + "accessed_at TEXT NOT NULL, "
+                    + "purpose TEXT)");
+        }
+    }
+
+    /** PARTIAL 狀態 custody_records 動態重建：保留既有作廢欄位值，缺欄補預設。 */
+    private static void rebuildCustodyPartialV12(Connection conn) throws SQLException {
+        String statusExpr = columnExists(conn, "custody_records", "status")
+                ? "COALESCE(status, 'ACTIVE')" : "'ACTIVE'";
+        String voidReasonExpr = columnExists(conn, "custody_records", "void_reason")
+                ? "void_reason" : "NULL";
+        String voidedByExpr = columnExists(conn, "custody_records", "voided_by")
+                ? "voided_by" : "NULL";
+        String voidedAtExpr = columnExists(conn, "custody_records", "voided_at")
+                ? "voided_at" : "NULL";
+        String supersedesExpr = columnExists(conn, "custody_records", "supersedes_id")
+                ? "supersedes_id" : "NULL";
+        try (Statement st = conn.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS custody_records_new_v12");
+            st.execute("CREATE TABLE custody_records_new_v12 ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
+                    + "custodian TEXT NOT NULL, "
+                    + "storage_location TEXT NOT NULL, "
+                    + "custody_date TEXT NOT NULL, "
+                    + "custody_no TEXT NOT NULL, "
+                    + "notes TEXT, "
+                    + "created_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')), "
+                    + "void_reason TEXT, "
+                    + "voided_by TEXT, "
+                    + "voided_at TEXT, "
+                    + "supersedes_id INTEGER REFERENCES custody_records(id))");
+            st.execute("INSERT INTO custody_records_new_v12 "
+                    + "(id, voucher_id, attachment_id, custodian, storage_location, custody_date, "
+                    + "custody_no, notes, created_at, status, void_reason, voided_by, voided_at, "
+                    + "supersedes_id) SELECT id, voucher_id, attachment_id, custodian, "
+                    + "storage_location, custody_date, custody_no, notes, created_at, "
+                    + statusExpr + ", " + voidReasonExpr + ", " + voidedByExpr + ", "
+                    + voidedAtExpr + ", " + supersedesExpr + " FROM custody_records");
+            st.execute("DROP TABLE custody_records");
+            st.execute("ALTER TABLE custody_records_new_v12 RENAME TO custody_records");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active "
+                    + "ON custody_records(custody_no) WHERE status = 'ACTIVE'");
+        }
+    }
+
+    /** 以 v12 定義建立 depreciation_usage_history＋索引＋不可變觸發器（表缺失時）。 */
+    private static void createUsageTableV12(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS depreciation_usage_history ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "asset_code TEXT NOT NULL, "
+                    + "period_year_month TEXT NOT NULL, "
+                    + "usage_amount TEXT NOT NULL, "
+                    + "estimated_total TEXT, "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "operator TEXT NOT NULL, "
+                    + "created_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')), "
+                    + "void_reason TEXT, "
+                    + "voided_by TEXT, "
+                    + "voided_at TEXT, "
+                    + "supersedes_id INTEGER REFERENCES depreciation_usage_history(id))");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_dep_usage_asset_period "
+                    + "ON depreciation_usage_history(asset_code, period_year_month)");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_dep_usage_asset_period_active "
+                    + "ON depreciation_usage_history(asset_code, period_year_month) "
+                    + "WHERE status = 'ACTIVE'");
+        }
+        createUsageTriggersV12(conn);
+    }
+
+    /** PARTIAL 狀態 depreciation_usage_history 動態重建：保留既有作廢欄位值，缺欄補預設。 */
+    private static void rebuildUsagePartialV12(Connection conn) throws SQLException {
+        String statusExpr = columnExists(conn, "depreciation_usage_history", "status")
+                ? "COALESCE(status, 'ACTIVE')" : "'ACTIVE'";
+        String voidReasonExpr = columnExists(conn, "depreciation_usage_history", "void_reason")
+                ? "void_reason" : "NULL";
+        String voidedByExpr = columnExists(conn, "depreciation_usage_history", "voided_by")
+                ? "voided_by" : "NULL";
+        String voidedAtExpr = columnExists(conn, "depreciation_usage_history", "voided_at")
+                ? "voided_at" : "NULL";
+        String supersedesExpr = columnExists(conn, "depreciation_usage_history", "supersedes_id")
+                ? "supersedes_id" : "NULL";
+        try (Statement st = conn.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS depreciation_usage_history_new_v12");
+            st.execute("CREATE TABLE depreciation_usage_history_new_v12 ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "asset_code TEXT NOT NULL, "
+                    + "period_year_month TEXT NOT NULL, "
+                    + "usage_amount TEXT NOT NULL, "
+                    + "estimated_total TEXT, "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "operator TEXT NOT NULL, "
+                    + "created_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')), "
+                    + "void_reason TEXT, "
+                    + "voided_by TEXT, "
+                    + "voided_at TEXT, "
+                    + "supersedes_id INTEGER REFERENCES depreciation_usage_history(id))");
+            st.execute("INSERT INTO depreciation_usage_history_new_v12 "
+                    + "(id, asset_code, period_year_month, usage_amount, estimated_total, "
+                    + "voucher_id, operator, created_at, status, void_reason, voided_by, "
+                    + "voided_at, supersedes_id) SELECT id, asset_code, period_year_month, "
+                    + "usage_amount, estimated_total, voucher_id, operator, created_at, "
+                    + statusExpr + ", " + voidReasonExpr + ", " + voidedByExpr + ", "
+                    + voidedAtExpr + ", " + supersedesExpr
+                    + " FROM depreciation_usage_history");
+            st.execute("DROP TABLE depreciation_usage_history");
+            st.execute("ALTER TABLE depreciation_usage_history_new_v12 "
+                    + "RENAME TO depreciation_usage_history");
+            st.execute("CREATE INDEX IF NOT EXISTS idx_dep_usage_asset_period "
+                    + "ON depreciation_usage_history(asset_code, period_year_month)");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_dep_usage_asset_period_active "
+                    + "ON depreciation_usage_history(asset_code, period_year_month) "
+                    + "WHERE status = 'ACTIVE'");
+        }
+        createUsageTriggersV12(conn);
+    }
+
+    /**
+     * 以 v12 新定義重建用量不可變觸發器（DROP＋CREATE；與遷移檔／schema.sql
+     * §7c 相同定義：允許 voucher_id 補連結或作廢標記，其餘 UPDATE／DELETE 拒絕）。
+     */
+    private static void createUsageTriggersV12(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("DROP TRIGGER IF EXISTS trg_dep_usage_immutable_update");
+            st.execute("CREATE TRIGGER trg_dep_usage_immutable_update "
+                    + "BEFORE UPDATE ON depreciation_usage_history "
+                    + "WHEN NOT ("
+                    + "(OLD.voucher_id IS NULL AND NEW.voucher_id IS NOT NULL "
+                    + "AND NEW.asset_code = OLD.asset_code "
+                    + "AND NEW.period_year_month = OLD.period_year_month "
+                    + "AND NEW.usage_amount = OLD.usage_amount "
+                    + "AND NEW.estimated_total IS OLD.estimated_total "
+                    + "AND NEW.operator = OLD.operator "
+                    + "AND NEW.created_at = OLD.created_at "
+                    + "AND NEW.status = OLD.status "
+                    + "AND NEW.void_reason IS OLD.void_reason "
+                    + "AND NEW.voided_by IS OLD.voided_by "
+                    + "AND NEW.voided_at IS OLD.voided_at "
+                    + "AND NEW.supersedes_id IS OLD.supersedes_id) "
+                    + "OR "
+                    + "(OLD.status = 'ACTIVE' AND NEW.status = 'VOID' "
+                    + "AND OLD.void_reason IS NULL AND NEW.void_reason IS NOT NULL "
+                    + "AND OLD.voided_by IS NULL AND NEW.voided_by IS NOT NULL "
+                    + "AND OLD.voided_at IS NULL AND NEW.voided_at IS NOT NULL "
+                    + "AND NEW.asset_code = OLD.asset_code "
+                    + "AND NEW.period_year_month = OLD.period_year_month "
+                    + "AND NEW.usage_amount = OLD.usage_amount "
+                    + "AND NEW.estimated_total IS OLD.estimated_total "
+                    + "AND NEW.voucher_id IS OLD.voucher_id "
+                    + "AND NEW.operator = OLD.operator "
+                    + "AND NEW.created_at = OLD.created_at "
+                    + "AND NEW.supersedes_id IS OLD.supersedes_id)) "
+                    + "BEGIN SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止修改'); END");
+            st.execute("DROP TRIGGER IF EXISTS trg_dep_usage_immutable_delete");
+            st.execute("CREATE TRIGGER trg_dep_usage_immutable_delete "
+                    + "BEFORE DELETE ON depreciation_usage_history "
+                    + "BEGIN SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止刪除'); END");
         }
     }
 
