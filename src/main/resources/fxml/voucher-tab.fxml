@@ -10,6 +10,7 @@
         <Button text="+ 新增傳票" onAction="#onNewVoucher" styleClass="button"/>
         <Button text="✎ 修改草稿" onAction="#onEditVoucher" styleClass="button-secondary"/>
         <Button text="✔ 審核過帳" onAction="#onPostVoucher" styleClass="button-success"/>
+        <Button text="✔ 調整傳票過帳" onAction="#onPostAdjustment" styleClass="button-success"/>
         <Button text="↩ 紅字沖銷" onAction="#onReverseVoucher" styleClass="button-warning"/>
         <Button text="✖ 刪除草稿" onAction="#onDeleteVoucher" styleClass="button-danger"/>
         <Button text="📎 原始憑證" onAction="#onManageAttachments" styleClass="button-secondary"/>

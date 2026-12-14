@@ -39,9 +39,11 @@ import java.util.regex.Pattern;
  *       {@link TaiwanTaxComplianceService#calculatePeriodVatPayable} 試算。</li>
  * </ul>
  *
- * <p>已知限制：若期間內已先做營業稅結轉分錄（借 2126／貸 1142 等），
- * 結轉會反映於期間淨額而使組裝數字偏低；請於結轉前匯出或人工核對。
- * 期間淨額為負（沖銷大於原額等）時拒絕組裝並提示核對，不靜默截斷為 0。</p>
+ * <p>結轉偵測（G2）：期間內已做營業稅結轉分錄（借 2126／貸 1142、
+ * 借 1143／貸 1142、借 2126／貸 2127 等結轉型傳票，淨額扣除紅字沖銷後
+ * 仍大於 0）時，結轉已反映於期間淨額、組裝數字將偏低，故拒絕組裝並
+ * 明確提示（應於結轉前匯出或先沖銷結轉），不靜默給偏低數字。
+ * 期間淨額為負（沖銷大於原額等）時亦拒絕組裝並提示核對，不靜默截斷為 0。</p>
  *
  * <p>營所稅結算欄位對應：帳面淨利＝課稅年度內 REVENUE 貸方淨額 −
  * EXPENSE 借方淨額（排除年結結轉）；不可扣抵費用／免稅所得／虧損扣抵
@@ -95,6 +97,7 @@ public class TaxExportAssemblyService {
         LocalDate start = biMonthlyPeriodStart(rocYear, biMonthlyPeriod);
         LocalDate end = biMonthlyPeriodEndExclusive(rocYear, biMonthlyPeriod);
         try (Connection conn = DbManager.get()) {
+            requireNoVatSettlementInPeriod(conn, start, end);
             long sales = netCredit(conn,
                     "a.type = 'REVENUE' AND (a.code LIKE '41%' OR a.code LIKE '42%')", start, end);
             long outputVat = netCredit(conn, "a.code = '2126'", start, end);
@@ -159,6 +162,69 @@ public class TaxExportAssemblyService {
                     lossCarryforwardAppliedMinor, taxable, rate, cit.taxPayableMinor());
         } catch (SQLException e) {
             throw new BusinessException("組裝營所稅結算資料失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 偵測期間內營業稅結轉分錄（G2）：逐張已過帳傳票檢查結轉型科目組合
+     * （借 2126＋貸 1142、借 1143＋貸 1142、借 2126＋貸 2127），
+     * 金額取各組合較小邊之最大值；紅字沖銷型組合（貸 2126＋借 1142 等）
+     * 對沖扣減。淨結轉額大於 0 時拒絕組裝。
+     *
+     * <p>誤判面：同一張傳票同時含結轉型組合但實際為互不相關分錄合併登打者，
+     * 會被誤判為結轉而拒絕（fail-closed，拆分傳票即可）；結轉拆成多張、
+     * 每張都不含完整組合者偵測不到，仍須人工核對。僅偵測期間內傳票：
+     * 前期結轉（期初以前）不影響本期組裝，上期留抵公式本就涵蓋。</p>
+     */
+    private void requireNoVatSettlementInPeriod(Connection conn, LocalDate start, LocalDate end)
+            throws SQLException {
+        String sql = "SELECT v.voucher_no, a.code, "
+                + "SUM(e.debit_minor) AS dr, SUM(e.credit_minor) AS cr "
+                + "FROM voucher_entries e "
+                + "JOIN vouchers v ON v.id = e.voucher_id "
+                + "JOIN accounts a ON a.id = e.account_id "
+                + "WHERE " + POSTED_FILTER
+                + "AND a.code IN ('1142', '1143', '2126', '2127') "
+                + "AND v.voucher_date >= ? AND v.voucher_date < ? "
+                + "GROUP BY v.id, v.voucher_no, a.code ORDER BY v.id";
+        java.util.Map<String, long[]> byVoucher = new java.util.LinkedHashMap<>();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, start.toString());
+            ps.setString(2, end.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    long[] sums = byVoucher.computeIfAbsent(rs.getString(1), k -> new long[8]);
+                    int base = switch (rs.getString(2)) {
+                        case "1142" -> 0;
+                        case "1143" -> 2;
+                        case "2126" -> 4;
+                        default -> 6; // 2127
+                    };
+                    sums[base] += rs.getLong("dr");
+                    sums[base + 1] += rs.getLong("cr");
+                }
+            }
+        }
+        long netSettlement = 0;
+        java.util.List<String> settlementVouchers = new java.util.ArrayList<>();
+        for (var entry : byVoucher.entrySet()) {
+            long[] x = entry.getValue();
+            long dr1142 = x[0], cr1142 = x[1], dr1143 = x[2], cr1143 = x[3];
+            long dr2126 = x[4], cr2126 = x[5], dr2127 = x[6], cr2127 = x[7];
+            long settle = Math.max(Math.min(dr2126, cr1142),
+                    Math.max(Math.min(dr1143, cr1142), Math.min(dr2126, cr2127)));
+            long reversal = Math.max(Math.min(cr2126, dr1142),
+                    Math.max(Math.min(cr1143, dr1142), Math.min(cr2126, dr2127)));
+            if (settle > 0) {
+                settlementVouchers.add(entry.getKey());
+            }
+            netSettlement += settle - reversal;
+        }
+        if (netSettlement > 0) {
+            throw new BusinessException("拒絕組裝 401：本期期間內已偵測到營業稅結轉分錄（傳票 "
+                    + String.join("、", settlementVouchers) + "，結轉淨額 " + netSettlement
+                    + " 分），結轉已反映於 2126／1142 期間淨額，組裝數字將偏低；"
+                    + "請於結轉前匯出，或先紅字沖銷結轉分錄後再組裝（INTERNAL_ESTIMATE_ONLY）");
         }
     }
 

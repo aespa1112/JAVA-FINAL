@@ -225,4 +225,33 @@ public class OciTest {
         assertEquals(40_000L, amountOf(is, "TOTAL_COMPREHENSIVE_INCOME"),
                 "本期無損益時綜合損益總額等於 OCI");
     }
+
+    @Test
+    @DisplayName("O05: 現金流量表 34xx 單獨分類——現金對價不入籌資、非現金揭露、現金勾稽不破")
+    void testO05_CashFlowOciSeparateCategory() throws SQLException {
+        int year = 2048;
+        assertEquals(com.ledger.dao.ReportDaoExtra.CashFlowCategory.OCI,
+                com.ledger.dao.ReportDaoExtra.classifyAccount("3401", "未實現評價損益", "EQUITY"));
+        post(year + "-02-01", "銷貨收入 1,000 元", List.of(
+                entry("1101", "1000.00", "0"),
+                entry("4101", "0", "1000.00")));
+        // 有現金對價的 OCI：現金 500／3401 貸 500，不得計入籌資
+        post(year + "-02-03", "未實現評價利益（現金對價）500 元", List.of(
+                entry("1101", "500.00", "0"),
+                entry("3401", "0", "500.00")));
+        // 無現金 OCI：存貨 300／3402 貸 300，僅揭露
+        post(year + "-02-04", "換算差額（非現金）300 元", List.of(
+                entry("1201", "300.00", "0"),
+                entry("3402", "0", "300.00")));
+
+        var cf = reportService.getCashFlow(year + "-01-01", year + "-12-31");
+        assertEquals(100_000L, amountOf(cf, "CFO"), "營業現金流僅銷貨 1,000 元");
+        assertEquals(0L, amountOf(cf, "CFF"), "34xx 現金對價不得計入籌資現金流");
+        assertEquals(50_000L, amountOf(cf, "OCI_CASH"), "OCI 現金變動單獨列示 500 元");
+        assertEquals(30_000L, amountOf(cf, "OCI_NONCASH"), "OCI 非現金變動揭露 300 元");
+        assertEquals(150_000L, amountOf(cf, "NET"), "現金淨變動＝營業 1,000＋OCI 現金 500");
+        assertEquals(amountOf(cf, "END_CASH"), amountOf(cf, "ACTUAL_CASH"),
+                "推算期末現金須與帳列現金勾稽一致");
+        assertTrue(com.ledger.dao.ReportDaoExtra.isCashReconciled(cf));
+    }
 }

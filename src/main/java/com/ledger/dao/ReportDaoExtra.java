@@ -33,6 +33,7 @@ public class ReportDaoExtra {
         ACCUM_DEPR_AMORT,
         INVESTING,
         FINANCING,
+        OCI,
         DEPR_AMORT_EXPENSE,
         BAD_DEBT_EXPENSE,
         DISPOSAL_GAIN_LOSS,
@@ -99,6 +100,12 @@ public class ReportDaoExtra {
         }
         if (c.startsWith("14") || c.startsWith("15") || c.startsWith("17")) {
             return CashFlowCategory.INVESTING;
+        }
+        // 其他綜合損益 34xx（EQUITY）：不歸籌資，單獨分類揭露（G1）。
+        // 有現金對價者列「其他綜合損益相關之現金變動」，不扭曲營業／投資／籌資三類；
+        // 無現金者列非現金 OCI 變動揭露。現金勾稽由 OCI 現金變動併入淨變動維持。
+        if (c.startsWith(OCI_CODE_PREFIX) && "EQUITY".equalsIgnoreCase(type)) {
+            return CashFlowCategory.OCI;
         }
         if ("2101".equals(c) || c.startsWith("22") || c.startsWith("31") || c.startsWith("32")
                 || "3301".equals(c) || "3302".equals(c) || "EQUITY".equalsIgnoreCase(type)) {
@@ -308,6 +315,8 @@ public class ReportDaoExtra {
         long wcNet = 0;
         long invCashNet = 0;
         long finCashNet = 0;
+        long ociCashNet = 0;
+        long ociNonCashNet = 0;
         long nonCashInvFinTotal = 0;
 
         Map<String, Long> unpaidInvestingPayables = new HashMap<>();
@@ -319,6 +328,9 @@ public class ReportDaoExtra {
             boolean hasDisposal = false;
             boolean touchesInvesting = false;
             boolean touchesFinancing = false;
+            boolean touchesOci = false;
+            long ociDr = 0;
+            long ociCr = 0;
             long voucherCashDrMinusCr = 0;
             long invDrMinusCr = 0;
             long invCrMinusDrTotal = 0;
@@ -350,6 +362,11 @@ public class ReportDaoExtra {
                         touchesFinancing = true;
                         financingDr += r.debitMinor();
                         financingCr += r.creditMinor();
+                    }
+                    case OCI -> {
+                        touchesOci = true;
+                        ociDr += r.debitMinor();
+                        ociCr += r.creditMinor();
                     }
                     default -> {
                         // Checked in second pass
@@ -398,6 +415,19 @@ public class ReportDaoExtra {
                                 finCashNet += (crMinusDr - absorbed);
                             } else {
                                 finCashNet += crMinusDr;
+                            }
+                        }
+                        case OCI -> {
+                            if (crMinusDr > 0 && remainingNonCashToMatch > 0) {
+                                long absorbed = Math.min(crMinusDr, remainingNonCashToMatch);
+                                remainingNonCashToMatch -= absorbed;
+                                ociNonCashNet += absorbed;
+                                long excess = crMinusDr - absorbed;
+                                if (hasCash) ociCashNet += excess; else ociNonCashNet += excess;
+                            } else if (hasCash) {
+                                ociCashNet += crMinusDr;
+                            } else {
+                                ociNonCashNet += crMinusDr;
                             }
                         }
                         case CASH, INVESTING, ACCUM_DEPR_AMORT, DISPOSAL_GAIN_LOSS -> {
@@ -455,6 +485,9 @@ public class ReportDaoExtra {
                             }
                         }
                         case FINANCING -> finCashNet += crMinusDr;
+                        case OCI -> {
+                            if (hasCash) ociCashNet += crMinusDr; else ociNonCashNet += crMinusDr;
+                        }
                         case CASH, INVESTING, ACCUM_DEPR_AMORT -> {
                             // Handled above
                         }
@@ -464,8 +497,9 @@ public class ReportDaoExtra {
             }
 
             // 情況 C：不含直接固定資產異動（純折舊提列、非現金籌資、分期償付設備款、收回處分應收款或一般營運／籌資）
-            if (!hasCash && touchesFinancing && !hasDeprOrAmort) {
-                nonCashInvFinTotal += Math.max(financingDr, financingCr);
+            if (!hasCash && (touchesFinancing || touchesOci) && !hasDeprOrAmort) {
+                nonCashInvFinTotal += Math.max(financingDr + ociDr, financingCr + ociCr);
+                ociNonCashNet += ociCr - ociDr;
                 continue;
             }
 
@@ -527,6 +561,9 @@ public class ReportDaoExtra {
                             finCashNet += crMinusDr;
                         }
                     }
+                    case OCI -> {
+                        if (hasCash) ociCashNet += crMinusDr; else ociNonCashNet += crMinusDr;
+                    }
                     case ACCUM_DEPR_AMORT, INVESTING -> {
                         // Pure depreciation contra-asset lines never affect cash flow
                     }
@@ -542,7 +579,7 @@ public class ReportDaoExtra {
         long investing = invCashNet;
         long financing = finCashNet;
 
-        long netChange = operating + investing + financing;
+        long netChange = operating + investing + financing + ociCashNet;
         long beginCash = cashBalanceBefore(conn, startDate);
         long endCash = beginCash + netChange;
         long actualEndCash = cashBalanceAsOf(conn, endDate);
@@ -559,6 +596,10 @@ public class ReportDaoExtra {
         list.add(new FinancialStatementItem("營業活動", "CFO", "營業活動之淨現金流", operating));
         list.add(new FinancialStatementItem("投資活動", "CFI", "投資活動之淨現金流", investing));
         list.add(new FinancialStatementItem("籌資活動", "CFF", "籌資活動之淨現金流", financing));
+        list.add(new FinancialStatementItem("其他綜合損益", "OCI_CASH",
+                "其他綜合損益相關之現金變動（不列入營業／投資／籌資）", ociCashNet));
+        list.add(new FinancialStatementItem("其他綜合損益", "OCI_NONCASH",
+                "其他綜合損益非現金變動（揭露，不影響現金）", ociNonCashNet));
         list.add(new FinancialStatementItem("非現金交易", "NON_CASH", "不影響現金流量之投資及籌資活動", nonCashInvFinTotal));
         list.add(new FinancialStatementItem("合計", "NET", "本期現金增（減）淨額", netChange));
         list.add(new FinancialStatementItem("合計", "BEG_CASH", "期初現金及約當現金", beginCash));

@@ -877,6 +877,21 @@ public class RetentionPolicyService {
     public DestructionRecord recordDestructionApproval(String batchId, String dataType, String targetRef,
                                                        LocalDate recordDate, LocalDate asOfDate,
                                                        String reason, String operator) {
+        try {
+            return recordDestructionApprovalBatch(batchId, dataType, targetRef,
+                    recordDate, asOfDate, reason, operator);
+        } catch (BusinessException e) {
+            // G4：批次 overload 拒絕時與核心 overload 一致寫 DESTROY_DENIED
+            // （盡力而為，失敗不掩蓋原錯誤；內文含 batchId 供追溯）。
+            logDenied(dataType, targetRef, operator,
+                    "batchId=" + batchId + "; " + e.getMessage());
+            throw e;
+        }
+    }
+
+    private DestructionRecord recordDestructionApprovalBatch(String batchId, String dataType, String targetRef,
+                                                       LocalDate recordDate, LocalDate asOfDate,
+                                                       String reason, String operator) {
         String norm = SessionContext.resolveOperator(operator);
         if (OperatorRole.resolve(norm) != OperatorRole.CHECKER) {
             throw new BusinessException("權限不足：僅會計師（CHECKER）可核准會計檔案銷毀紀錄");
