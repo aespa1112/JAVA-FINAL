@@ -277,8 +277,12 @@ public final class TenantSecurityService {
         return isAuthorized(tenantId) && isUserGranted(username, tenantId);
     }
 
-    /** 列出使用者目前持有有效個人授權的租戶（查詢失敗時回傳空清單）。 */
-    public static List<String> listUserTenants(String username) {
+    /**
+     * 列出使用者目前持有有效個人授權的租戶（查詢失敗時回傳空清單）。
+     * 內部實作（G3）：不對外公開，外部查詢一律經
+     * {@link #listUserTenants(String, String)} 的 ADMIN 檢查。
+     */
+    private static List<String> listUserTenantsInternal(String username) {
         List<String> result = new ArrayList<>();
         if (!isHealthy()) {
             return result;
@@ -471,12 +475,11 @@ public final class TenantSecurityService {
 
     /**
      * 列出指定使用者持有有效個人授權的租戶。僅 ADMIN 可查詢
-     * （UI 入口；無角色檢查的 {@link #listUserTenants(String)} 僅供
-     * 程式內部／測試使用）。
+     * （UI 入口；無角色檢查的內部實作已收斂為 private，G3）。
      */
     public static List<String> listUserTenants(String username, String operator) {
         requireAdminOperator(operator);
-        return listUserTenants(username);
+        return listUserTenantsInternal(username);
     }
 
     public static void allowInMemoryForTest(String tenantId) {

@@ -1,5 +1,6 @@
 package com.ledger.controller.voucher;
 
+import com.ledger.config.SessionContext;
 import com.ledger.controller.TabHost;
 import com.ledger.dao.AccountDao;
 import com.ledger.dao.AuditDao;
@@ -12,6 +13,7 @@ import com.ledger.model.OperatorRole;
 import com.ledger.model.Voucher;
 import com.ledger.model.Voucher.VoucherKind;
 import com.ledger.model.VoucherEntry;
+import com.ledger.service.AdjustmentService;
 import com.ledger.service.AttachmentService;
 import com.ledger.service.CustodyService;
 import com.ledger.service.VoucherExportService;
@@ -90,6 +92,7 @@ public class VoucherTabController {
     private AttachmentService attachmentService;
     private VoucherExportService exportService;
     private CustodyService custodyService;
+    private AdjustmentService adjustmentService;
     private FtsDao ftsDao;
 
     public void setHost(TabHost host) {
@@ -106,6 +109,7 @@ public class VoucherTabController {
         attachmentService = new AttachmentService();
         exportService = new VoucherExportService();
         custodyService = new CustodyService();
+        adjustmentService = new AdjustmentService();
         ftsDao = new FtsDao();
 
         if (voucherTable != null) {
@@ -255,6 +259,55 @@ public class VoucherTabController {
                 return;
             }
             host.showError("過帳受阻", e.getMessage());
+        }
+    }
+
+    /**
+     * 調整傳票過帳入口（G5）：選取調整分錄草稿後經
+     * {@link AdjustmentService#postAdjustment} 過帳。CHECKER 與逾期例外理由
+     * 由服務層強制，UI 只傳 SessionContext 目前操作者、不自做角色檢查；
+     * 逾期要求例外理由時提示輸入並重試一次（比照一般過帳／年結作法）。
+     */
+    @FXML
+    public void onPostAdjustment() {
+        Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            host.showWarn("提示", "請先選取要過帳的調整傳票草稿");
+            return;
+        }
+        String operator = SessionContext.getUser();
+        try {
+            adjustmentService.postAdjustment(selected.id(), operator);
+            host.showInfo("調整傳票過帳成功",
+                    "傳票 " + selected.voucherNo() + " 已成功過帳！\n審核人: " + operator);
+            loadVouchers();
+            host.refreshReports();
+            host.refreshAudits();
+        } catch (Exception e) {
+            if (e.getMessage() != null && e.getMessage().contains("例外理由")) {
+                TextInputDialog reasonDialog = new TextInputDialog();
+                reasonDialog.setTitle("例外核准");
+                reasonDialog.setHeaderText(e.getMessage());
+                reasonDialog.setContentText("例外理由（將寫入審計紀錄）:");
+                reasonDialog.showAndWait().ifPresent(reason -> {
+                    if (reason == null || reason.isBlank()) {
+                        host.showWarn("提示", "未填寫例外理由，調整傳票過帳已取消。");
+                        return;
+                    }
+                    try {
+                        adjustmentService.postAdjustment(selected.id(), operator, reason.trim());
+                        host.showInfo("調整傳票過帳成功（例外核准）",
+                                "傳票 " + selected.voucherNo() + " 已過帳。\n例外理由已寫入審計紀錄。");
+                        loadVouchers();
+                        host.refreshReports();
+                        host.refreshAudits();
+                    } catch (Exception ex) {
+                        host.showError("調整傳票過帳受阻", ex.getMessage());
+                    }
+                });
+                return;
+            }
+            host.showError("調整傳票過帳受阻", e.getMessage());
         }
     }
 

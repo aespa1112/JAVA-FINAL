@@ -546,7 +546,7 @@ public class R10SecurityTest {
             TenantSecurityService.grantUser("amy", "u_tenant", "Admin");
             assertTrue(TenantSecurityService.isUserGranted("amy", "u_tenant"));
             assertTrue(TenantSecurityService.isUserAuthorized("amy", "u_tenant"));
-            assertEquals(List.of("u_tenant"), TenantSecurityService.listUserTenants("amy"));
+            assertEquals(List.of("u_tenant"), TenantSecurityService.listUserTenants("amy", "Admin"));
             try (Connection c = DbManager.getForTenant("u_tenant")) {
                 assertNotNull(c);
                 assertFalse(c.isClosed());
@@ -573,7 +573,7 @@ public class R10SecurityTest {
             DbManager.closeTenant("u_tenant2");
             assertFalse(TenantSecurityService.isUserGranted("amy", "u_tenant2"));
             assertFalse(TenantSecurityService.isUserAuthorized("amy", "u_tenant2"));
-            assertTrue(TenantSecurityService.listUserTenants("amy").isEmpty());
+            assertTrue(TenantSecurityService.listUserTenants("amy", "Admin").isEmpty());
             assertThrows(SecurityException.class, () -> DbManager.getForTenant("u_tenant2"));
             // 重新核發可恢復存取。
             TenantSecurityService.grantUser("amy", "u_tenant2", "Admin");

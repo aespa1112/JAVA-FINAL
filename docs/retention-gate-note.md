@@ -66,9 +66,10 @@ Period 分頁「查詢決算完成日」已區分兩種狀態：已登錄者顯�
 
 ## 已知限制
 
-- `requireEligibleForDestruction` 為事前檢查、不寫審計紀錄；未登錄年度的拒絕
-  由核准流程的 `DESTROY_DENIED` 審計日誌留存（核心 overload；批次 overload
-  不寫 `DESTROY_DENIED`）。
+- `requireEligibleForDestruction` 為事前檢查、不寫審計紀錄；核准流程的拒絕
+  由 `DESTROY_DENIED` 審計日誌留存，核心與批次 overload 一致（G 批
+  2026-12-14 補齊批次 overload，內文含 batchId；寫入盡力而為，
+  失敗不掩蓋原拒絕原因）。
 - 拒絕制僅阻擋「未登錄實際完成日」的核准；決算完成日事後登錄不改變已核准
   銷毀的效力，須另以人工覆核。
 - 外部未了結事項（訴訟、稅務查核等）仍須人工於核准時另行確認，

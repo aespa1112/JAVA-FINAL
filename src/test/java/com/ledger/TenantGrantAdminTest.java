@@ -194,4 +194,16 @@ public class TenantGrantAdminTest {
         }
         assertTrue(actions >= 10, "應檢查到全部按鈕 handler，實際 " + actions);
     }
+
+    @Test
+    @DisplayName("B2-07 listUserTenants 單參數版已收斂為內部實作，僅 ADMIN 版對外")
+    void listUserTenantsSingleArgNotPublic() {
+        assertThrows(NoSuchMethodException.class,
+                () -> TenantSecurityService.class.getMethod("listUserTenants", String.class),
+                "無角色檢查的單參數 listUserTenants 不得為 public");
+        for (String op : List.of("Amy", "Bob", "Charlie")) {
+            assertThrows(BusinessException.class,
+                    () -> TenantSecurityService.listUserTenants("amy", op));
+        }
+    }
 }

@@ -328,4 +328,22 @@ public class RetentionGateTest {
         retentionService.setClosingCompletionDate(2020, LocalDate.of(2021, 5, 1), "Bob");
         assertTrue(retentionService.isClosingCompletionDateRegistered(2020));
     }
+
+    @Test
+    @DisplayName("G12: 批次 overload 拒絕時寫入 DESTROY_DENIED（含 batchId），與核心 overload 一致")
+    void testG12_BatchOverloadDenialWritesAudit() throws SQLException {
+        // 2019 年未登記實際完成日、年限已屆滿：批次核准應拒絕並寫審計
+        BusinessException be = assertThrows(BusinessException.class, () ->
+                retentionService.recordDestructionApproval("BATCH-G12", "VOUCHER", "V-2019-G12",
+                        LocalDate.of(2019, 6, 1), LocalDate.of(2026, 12, 14),
+                        "保存年限屆滿，依規定銷毀", "Bob"));
+        assertTrue(be.getMessage().contains("尚未登記實際決算完成日"), be.getMessage());
+        assertEquals(0, countDestructionLogSafe());
+        assertEquals(1, countAuditAction("DESTROY_DENIED"),
+                "批次 overload 拒絕時應寫入 DESTROY_DENIED 審計日誌");
+        String denied = findAuditNewData("DESTROY_DENIED");
+        assertNotNull(denied);
+        assertTrue(denied.contains("BATCH-G12"), denied);
+        assertTrue(denied.contains("V-2019-G12"), denied);
+    }
 }

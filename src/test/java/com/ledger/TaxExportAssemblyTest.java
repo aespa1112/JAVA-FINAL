@@ -218,4 +218,26 @@ public class TaxExportAssemblyTest {
         assertTrue(exportService.exportCitCsv(assembly.assembleCit(
                 "12345678", "測試公司", 2026, 0L, 0L, 0L)).contains("INTERNAL_ESTIMATE_ONLY"));
     }
+
+    @Test
+    @DisplayName("G2: 期間內已做營業稅結轉時拒絕組裝 401；沖銷結轉後可組裝")
+    void assembleVat401RefusesAfterSettlementInPeriod() throws Exception {
+        postSale("2026-03-10", "1000000", "50000");
+        postPurchase("2026-04-15", "600000", "30000");
+        // 結轉分錄（期間內）：借2126 50,000、貸1142 30,000、貸2127 20,000
+        post("2026-04-30", entry("2126", "50000", "0"), entry("1142", "0", "30000"),
+                entry("2127", "0", "20000"));
+        BusinessException be = assertThrows(BusinessException.class,
+                () -> assembly.assembleVat401("12345678", "測試商行", 115, 2));
+        assertTrue(be.getMessage().contains("已偵測到營業稅結轉分錄"), be.getMessage());
+        assertTrue(be.getMessage().contains("結轉前匯出"), be.getMessage());
+
+        // 紅字沖銷結轉（反向分錄）後淨結轉額歸零，可正常組裝且數字正確
+        post("2026-04-30", entry("1142", "30000", "0"), entry("2127", "20000", "0"),
+                entry("2126", "0", "50000"));
+        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        assertEquals(MoneyUtil.toMinor("50000"), data.outputVatMinor());
+        assertEquals(MoneyUtil.toMinor("30000"), data.deductibleInputVatMinor());
+        assertEquals(MoneyUtil.toMinor("20000"), data.taxPayableMinor());
+    }
 }
