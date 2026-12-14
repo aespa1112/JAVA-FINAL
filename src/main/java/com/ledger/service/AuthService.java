@@ -1,5 +1,6 @@
 package com.ledger.service;
 
+import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
 import com.ledger.exception.BusinessException;
 import com.ledger.model.OperatorRole;
@@ -43,7 +44,8 @@ public class AuthService {
 
     public record UserAccount(String username, String displayName, OperatorRole role, boolean enabled) {}
 
-    private static final String DB_PATH = "data/system_users.db";
+    /** 使用者帳號庫路徑（單一來源：DbManager 輔助租賃白名單）。 */
+    private static final String DB_PATH = DbManager.USER_AUTH_DB_PATH;
     private static final int PBKDF2_ITERATIONS = 210_000;
     private static final int MAX_FAILED_ATTEMPTS = 5;
     private static final long LOCKOUT_MILLIS = 15 * 60 * 1000L;
@@ -61,11 +63,20 @@ public class AuthService {
         } catch (Exception e) {
             throw new SQLException("無法建立 system_users 目錄: " + e.getMessage(), e);
         }
-        Connection conn = DriverManager.getConnection("jdbc:sqlite:" + DB_PATH);
+        // 輔助租賃記帳（H2，kind=USER_AUTH）：納入租賃上限／逾時回收，
+        // 不執行帳套遷移、不經租戶授權閘門；pragma 語意維持不變。
+        Connection conn = DbManager.openAuxiliaryLease(DB_PATH, DbManager.LeaseKind.USER_AUTH);
         try (Statement st = conn.createStatement()) {
             st.execute("PRAGMA journal_mode = WAL;");
             st.execute("PRAGMA busy_timeout = 15000;");
             st.execute("PRAGMA synchronous = NORMAL;");
+        } catch (SQLException e) {
+            // pragma 失敗不得洩漏租賃連線（舊直連寫法會洩漏實體連線）。
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+            }
+            throw e;
         }
         return conn;
     }

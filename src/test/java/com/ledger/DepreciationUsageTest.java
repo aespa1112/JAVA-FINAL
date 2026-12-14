@@ -102,6 +102,26 @@ public class DepreciationUsageTest {
                         "傳票 " + voucher.voucherNo() + " 缺少科目 " + accountCode + " 的分錄"));
     }
 
+    /** 批次結果中指定資產的已建立草稿（摘要完整標籤比對，避免編號前綴誤認）。 */
+    private static Voucher createdOf(FixedAssetService.BatchDepreciationResult result,
+                                     String assetCode) {
+        return result.created().stream()
+                .filter(v -> v.summary().contains("（資產編號：" + assetCode + "）"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "批次結果應含資產 " + assetCode + " 的折舊草稿"));
+    }
+
+    /** 批次結果中指定資產的跳過紀錄。 */
+    private static FixedAssetService.SkippedAsset skippedOf(
+            FixedAssetService.BatchDepreciationResult result, String assetCode) {
+        return result.skipped().stream()
+                .filter(s -> s.assetCode().equals(assetCode))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "批次跳過清單應含資產 " + assetCode));
+    }
+
     private static void assertNoEntry(Voucher voucher, String accountCode) {
         assertTrue(voucher.entries().stream().noneMatch(e -> accountCode.equals(e.accountCode())),
                 "傳票 " + voucher.voucherNo() + " 不應有科目 " + accountCode + " 的分錄");
@@ -463,7 +483,8 @@ public class DepreciationUsageTest {
                 "changeDepreciationMethodButton", "depreciationNewTotalField",
                 "depreciationTotalAsOfDatePicker", "changeEstimatedTotalButton",
                 "depreciationUsagePeriodField", "depreciationUsageField",
-                "recordUsageButton", "depreciationVoucherDatePicker",
+                "recordUsageButton", "depreciationUsageReasonField", "correctUsageButton",
+                "depreciationVoucherDatePicker",
                 "depreciateUsageAssetButton", "depreciationUsageList",
                 "depreciationHint"
         };
@@ -473,7 +494,7 @@ public class DepreciationUsageTest {
         }
         String[] handlers = {
                 "onQueryDepreciationAsset", "onChangeDepreciationMethod",
-                "onChangeEstimatedTotal", "onRecordUsage", "onDepreciateUsageAsset"
+                "onChangeEstimatedTotal", "onRecordUsage", "onCorrectUsage", "onDepreciateUsageAsset"
         };
         for (String handler : handlers) {
             assertTrue(fxml.contains("onAction=\"#" + handler + "\""),
@@ -486,5 +507,375 @@ public class DepreciationUsageTest {
         assertTrue(fxml.contains("fx:id=\"companyNameField\""));
         assertTrue(fxml.contains("fx:id=\"regulationCurrentList\""));
         assertTrue(fxml.contains("onAction=\"#onRegisterRegulation\""));
+    }
+
+    // =========================================================================
+    // U09：用量作廢更正成功（原列 VOID、新列生效、理論累計依新用量重算、審計）
+    // =========================================================================
+
+    @Test
+    @DisplayName("U09: 用量作廢更正成功，原列 VOID 保留、新列 supersedes，理論累計依新用量重算")
+    void testU09_CorrectUsageSuccess() throws SQLException {
+        acquireUsage("FA-U09", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U09", "2026-02", new BigDecimal("100"), "Amy");
+        // 更正前理論累計＝100×100,000÷10,000＝1,000
+        assertEquals(1_000L, fixedAssetService.bookValueAt("FA-U09", "2026-02-01")
+                .accumulatedDepreciationMinor());
+
+        AdjustmentService.DepreciationUsage created = fixedAssetService.correctUsage(
+                "FA-U09", "2026-02", new BigDecimal("250"), "產量誤植", "Bob");
+        assertEquals("ACTIVE", created.status());
+        assertEquals(0, new BigDecimal("250").compareTo(created.usage()));
+        assertNotNull(created.supersedesId());
+        assertEquals(0, new BigDecimal("10000").compareTo(created.estimatedTotal()),
+                "預估總量快照取主檔現行估計");
+
+        List<AdjustmentService.DepreciationUsage> active =
+                fixedAssetService.listUsageHistory("FA-U09");
+        assertEquals(1, active.size(), "預設查詢僅回 ACTIVE 列");
+        assertEquals(created.id(), active.get(0).id());
+
+        List<AdjustmentService.DepreciationUsage> history =
+                fixedAssetService.listUsageHistoryIncludingVoid("FA-U09");
+        assertEquals(2, history.size(), "歷史查詢見 ACTIVE＋VOID 兩列");
+        AdjustmentService.DepreciationUsage voided = history.stream()
+                .filter(r -> !r.isActive()).findFirst().orElseThrow();
+        assertEquals(created.supersedesId(), voided.id());
+        assertEquals("產量誤植", voided.voidReason());
+        assertEquals("Bob", voided.voidedBy());
+        assertNotNull(voided.voidedAt());
+        assertEquals(0, new BigDecimal("100").compareTo(voided.usage()), "原列數值保留不改寫");
+
+        // 理論累計依新用量重算＝250×100,000÷10,000＝2,500（VOID 列不計）
+        FixedAssetService.BookValue bv = fixedAssetService.bookValueAt("FA-U09", "2026-02-01");
+        assertEquals(2_500L, bv.accumulatedDepreciationMinor());
+        assertEquals(97_500L, bv.bookValueMinor());
+
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT COUNT(*) FROM audit_log WHERE action = 'USAGE_VOID_CORRECT' "
+                             + "AND record_id = ?")) {
+            ps.setLong(1, created.id());
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1), "審計應有 USAGE_VOID_CORRECT 一筆");
+            }
+        }
+
+        // 更正後依新用量提列：250×100,000÷10,000＝2,500，並補連結新列
+        Voucher dep = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-U09");
+        assertEquals(2_500L, entryOf(dep, DEP_EXP_ACCOUNT).debitMinor());
+        post(dep);
+        assertEquals(dep.id(), fixedAssetService.listUsageHistory("FA-U09").get(0).voucherId());
+    }
+
+    @Test
+    @DisplayName("U10: 已過帳月份用量更正拒絕，訊息含紅字沖銷提示")
+    void testU10_CorrectUsagePostedMonthRejected() {
+        acquireUsage("FA-U10", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        Voucher dep = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-U10",
+                new BigDecimal("100"), null);
+        post(dep);
+        BusinessException ex = assertThrows(BusinessException.class, () ->
+                fixedAssetService.correctUsage("FA-U10", "2026-02",
+                        new BigDecimal("250"), "產量誤植", "Bob"));
+        assertTrue(ex.getMessage().contains("紅字沖銷"), ex.getMessage());
+        assertEquals(1, fixedAssetService.listUsageHistory("FA-U10").size());
+        assertEquals(0, new BigDecimal("100").compareTo(
+                fixedAssetService.listUsageHistory("FA-U10").get(0).usage()),
+                "拒絕後原用量仍有效");
+    }
+
+    @Test
+    @DisplayName("U11: 用量更正僅 CHECKER，MAKER／AUDITOR／ADMIN 拒絕；理由必填、新用量須大於零")
+    void testU11_CorrectUsageCheckerOnly() {
+        acquireUsage("FA-U11", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U11", "2026-02", new BigDecimal("100"), "Amy");
+        for (String operator : new String[]{"Amy", "Charlie", "Admin"}) {
+            assertThrows(BusinessException.class, () ->
+                    fixedAssetService.correctUsage("FA-U11", "2026-02",
+                            new BigDecimal("250"), "產量誤植", operator),
+                    operator + " 不可作廢更正用量");
+        }
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.correctUsage("FA-U11", "2026-02",
+                        new BigDecimal("250"), " ", "Bob"), "更正理由必填");
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.correctUsage("FA-U11", "2026-02",
+                        BigDecimal.ZERO, "產量誤植", "Bob"), "新用量須大於零");
+    }
+
+    @Test
+    @DisplayName("U12: 無用量列更正拒絕並提示直接登錄；非用量型資產更正拒絕")
+    void testU12_CorrectUsageWithoutRowRejected() {
+        acquireUsage("FA-U12", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        BusinessException ex = assertThrows(BusinessException.class, () ->
+                fixedAssetService.correctUsage("FA-U12", "2026-02",
+                        new BigDecimal("100"), "產量誤植", "Bob"));
+        assertTrue(ex.getMessage().contains("直接登錄"), ex.getMessage());
+
+        Voucher straight = fixedAssetService.acquireAsset("FA-U12B", "直線資產",
+                ASSET_ACCOUNT, 120_000L, 60, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(straight);
+        assertThrows(BusinessException.class, () ->
+                fixedAssetService.correctUsage("FA-U12B", "2026-02",
+                        new BigDecimal("100"), "產量誤植", "Bob"));
+    }
+
+    @Test
+    @DisplayName("U13: 作廢後同月 recordUsage 重登成功（partial unique）；重複登錄訊息提示作廢更正")
+    void testU13_RecordUsageAfterVoid() throws SQLException {
+        acquireUsage("FA-U13", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U13", "2026-02", new BigDecimal("100"), "Amy");
+        BusinessException dup = assertThrows(BusinessException.class, () ->
+                fixedAssetService.recordUsage("FA-U13", "2026-02", new BigDecimal("100"), "Amy"));
+        assertTrue(dup.getMessage().contains("作廢更正"), dup.getMessage());
+
+        // 直接以 SQL 作廢原列（觸發器允許作廢標記）後，同月重登應成功
+        try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
+            st.executeUpdate("UPDATE depreciation_usage_history SET status = 'VOID', "
+                    + "void_reason = '誤植', voided_by = 'Bob', "
+                    + "voided_at = '2026-03-01 10:00:00' WHERE asset_code = 'FA-U13'");
+        }
+        fixedAssetService.recordUsage("FA-U13", "2026-02", new BigDecimal("120"), "Amy");
+        List<AdjustmentService.DepreciationUsage> active =
+                fixedAssetService.listUsageHistory("FA-U13");
+        assertEquals(1, active.size());
+        assertEquals(0, new BigDecimal("120").compareTo(active.get(0).usage()));
+        assertEquals(2, fixedAssetService.listUsageHistoryIncludingVoid("FA-U13").size());
+    }
+
+    @Test
+    @DisplayName("U14: 直接 UPDATE 竄改 usage_amount 仍被觸發器拒絕（作廢標記以外一律拒絕）")
+    void testU14_DirectUsageTamperStillRejected() throws SQLException {
+        acquireUsage("FA-U14", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U14", "2026-02", new BigDecimal("100"), "Amy");
+        fixedAssetService.correctUsage("FA-U14", "2026-02", new BigDecimal("120"),
+                "產量誤植", "Bob");
+        try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
+            assertThrows(SQLException.class, () -> st.executeUpdate(
+                    "UPDATE depreciation_usage_history SET usage_amount = '999' "
+                            + "WHERE asset_code = 'FA-U14' AND status = 'ACTIVE'"));
+            assertThrows(SQLException.class, () -> st.executeUpdate(
+                    "UPDATE depreciation_usage_history SET usage_amount = '999' "
+                            + "WHERE asset_code = 'FA-U14' AND status = 'VOID'"));
+            // 作廢標記同時竄改數值亦拒絕
+            assertThrows(SQLException.class, () -> st.executeUpdate(
+                    "UPDATE depreciation_usage_history SET status = 'VOID', "
+                            + "void_reason = 'x', voided_by = 'Bob', "
+                            + "voided_at = '2026-03-01 10:00:00', usage_amount = '999' "
+                            + "WHERE asset_code = 'FA-U14' AND status = 'ACTIVE'"));
+            assertThrows(SQLException.class, () -> st.executeUpdate(
+                    "DELETE FROM depreciation_usage_history WHERE asset_code = 'FA-U14'"));
+        }
+        assertEquals(0, new BigDecimal("120").compareTo(
+                fixedAssetService.listUsageHistory("FA-U14").get(0).usage()));
+    }
+
+    // =========================================================================
+    // U15：按量法批次折舊（H4）——已登錄當月用量者納入，金額與個別提列一致
+    // =========================================================================
+
+    @Test
+    @DisplayName("U15: 按量法已登錄當月用量——批次建立折舊草稿，金額與個別提列一致，用量列補連結")
+    void testU15_BatchDepreciationUsageRecorded() {
+        // 兩筆條件相同的按量法資產：A 個別提列、B 批次提列，金額應一致
+        acquireUsage("FA-U15A", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        acquireUsage("FA-U15B", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U15A", "2026-02", new BigDecimal("100"), "Amy");
+        fixedAssetService.recordUsage("FA-U15B", "2026-02", new BigDecimal("100"), "Amy");
+
+        Voucher individual = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-U15A");
+        assertEquals(1_000L, entryOf(individual, DEP_EXP_ACCOUNT).debitMinor(),
+                "100×100,000÷10,000＝1,000");
+        post(individual);
+
+        FixedAssetService.BatchDepreciationResult result =
+                fixedAssetService.depreciateAllActiveAssetsWithReport("2026-02-01", "Amy");
+        assertEquals(1, result.created().size(), "僅 FA-U15B 應由批次建立");
+        Voucher batch = createdOf(result, "FA-U15B");
+        assertEquals(entryOf(individual, DEP_EXP_ACCOUNT).debitMinor(),
+                entryOf(batch, DEP_EXP_ACCOUNT).debitMinor(),
+                "批次金額應與個別提列一致");
+        assertEquals(1_000L, entryOf(batch, ACC_DEP_ACCOUNT).creditMinor());
+        assertEquals(batch.id(),
+                fixedAssetService.listUsageHistory("FA-U15B").get(0).voucherId(),
+                "用量列應補連結批次折舊草稿");
+        // A 該月已過帳，列入跳過清單明示（不重複建立）
+        assertEquals(FixedAssetService.BatchSkipReason.ALREADY_POSTED_THIS_MONTH,
+                skippedOf(result, "FA-U15A").reason());
+        post(batch);
+        assertEquals(1_000L,
+                adjustmentService.accumulatedDepreciationPosted("FA-U15B", ACC_DEP_ACCOUNT));
+    }
+
+    @Test
+    @DisplayName("U16: 按量法未登錄用量——批次不建立、跳過清單明示未登錄用量，其他資產照常建立")
+    void testU16_BatchDepreciationUsageNotRecorded() {
+        acquireUsage("FA-U16A", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        Voucher straight = fixedAssetService.acquireAsset("FA-U16B", "直線資產",
+                ASSET_ACCOUNT, 120_000L, 60, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(straight);
+
+        FixedAssetService.BatchDepreciationResult result =
+                fixedAssetService.depreciateAllActiveAssetsWithReport("2026-02-01", "Amy");
+        assertEquals(1, result.created().size(), "直線資產應照常建立");
+        assertEquals(2_000L,
+                entryOf(createdOf(result, "FA-U16B"), DEP_EXP_ACCOUNT).debitMinor(),
+                "120,000÷60＝2,000");
+        assertEquals(1, result.skipped().size());
+        FixedAssetService.SkippedAsset skipped = skippedOf(result, "FA-U16A");
+        assertEquals(FixedAssetService.BatchSkipReason.USAGE_NOT_RECORDED, skipped.reason());
+        assertTrue(skipped.reason().chineseLabel().contains("未登錄用量"),
+                skipped.reason().chineseLabel());
+        assertTrue(skipped.detail().contains("未登錄用量"), skipped.detail());
+        assertTrue(fixedAssetService.listUsageHistory("FA-U16A").isEmpty(),
+                "批次不代填用量，不得寫入用量歷史");
+    }
+
+    @Test
+    @DisplayName("U17: 按量法該月已過帳折舊——批次跳過明示、不重複建立、整批不失敗")
+    void testU17_BatchDepreciationUsageAlreadyPosted() {
+        acquireUsage("FA-U17A", 100_000L, "WORKING_HOURS", 1_000L);
+        fixedAssetService.recordUsage("FA-U17A", "2026-02", new BigDecimal("10"), "Amy");
+        Voucher individual = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-U17A");
+        assertEquals(1_000L, entryOf(individual, DEP_EXP_ACCOUNT).debitMinor(),
+                "10×100,000÷1,000＝1,000");
+        post(individual);
+        Voucher straight = fixedAssetService.acquireAsset("FA-U17B", "直線資產",
+                ASSET_ACCOUNT, 120_000L, 60, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(straight);
+
+        FixedAssetService.BatchDepreciationResult result =
+                fixedAssetService.depreciateAllActiveAssetsWithReport("2026-02-01", "Amy");
+        assertEquals(1, result.created().size(), "僅直線資產應建立，整批不因重複提列失敗");
+        createdOf(result, "FA-U17B");
+        FixedAssetService.SkippedAsset skipped = skippedOf(result, "FA-U17A");
+        assertEquals(FixedAssetService.BatchSkipReason.ALREADY_POSTED_THIS_MONTH,
+                skipped.reason());
+        assertTrue(skipped.detail().contains("已有已過帳"), skipped.detail());
+        assertEquals(1_000L,
+                adjustmentService.accumulatedDepreciationPosted("FA-U17A", ACC_DEP_ACCOUNT),
+                "不得重複提列");
+        assertEquals(individual.id(),
+                fixedAssetService.listUsageHistory("FA-U17A").get(0).voucherId(),
+                "用量列連結仍為原個別提列草稿");
+    }
+
+    @Test
+    @DisplayName("U18: 用量作廢未重登視同未登錄跳過；作廢更正重登後批次依新用量建立")
+    void testU18_BatchDepreciationVoidedUsage() throws SQLException {
+        acquireUsage("FA-U18A", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        acquireUsage("FA-U18B", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U18A", "2026-02", new BigDecimal("100"), "Amy");
+        fixedAssetService.recordUsage("FA-U18B", "2026-02", new BigDecimal("100"), "Amy");
+
+        // A：用量列作廢且未重登（觸發器允許作廢標記，比照 U13）
+        try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
+            st.executeUpdate("UPDATE depreciation_usage_history SET status = 'VOID', "
+                    + "void_reason = '誤植', voided_by = 'Bob', "
+                    + "voided_at = '2026-03-01 10:00:00' WHERE asset_code = 'FA-U18A'");
+        }
+        // B：CHECKER 作廢更正重登正確用量 250（H3）
+        fixedAssetService.correctUsage("FA-U18B", "2026-02",
+                new BigDecimal("250"), "產量誤植", "Bob");
+
+        FixedAssetService.BatchDepreciationResult result =
+                fixedAssetService.depreciateAllActiveAssetsWithReport("2026-02-01", "Amy");
+        assertEquals(1, result.created().size(), "僅重登用量的 FA-U18B 應建立");
+        Voucher batch = createdOf(result, "FA-U18B");
+        assertEquals(2_500L, entryOf(batch, DEP_EXP_ACCOUNT).debitMinor(),
+                "依新用量 250×100,000÷10,000＝2,500");
+        assertEquals(batch.id(),
+                fixedAssetService.listUsageHistory("FA-U18B").get(0).voucherId(),
+                "新用量列應補連結批次草稿");
+        FixedAssetService.SkippedAsset skipped = skippedOf(result, "FA-U18A");
+        assertEquals(FixedAssetService.BatchSkipReason.USAGE_NOT_RECORDED, skipped.reason(),
+                "作廢未重登視同未登錄用量");
+        assertTrue(fixedAssetService.listUsageHistory("FA-U18A").isEmpty());
+        assertEquals(1, fixedAssetService.listUsageHistoryIncludingVoid("FA-U18A").size());
+    }
+
+    @Test
+    @DisplayName("U19: 舊方法 depreciateAllActiveAssets 行為不變——回傳建立清單，已登錄用量者納入")
+    void testU19_LegacyBatchMethodUnchanged() {
+        acquireUsage("FA-U19A", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        acquireUsage("FA-U19B", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        Voucher straight = fixedAssetService.acquireAsset("FA-U19C", "直線資產",
+                ASSET_ACCOUNT, 120_000L, 60, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(straight);
+        fixedAssetService.recordUsage("FA-U19A", "2026-02", new BigDecimal("100"), "Amy");
+        // FA-U19B 未登錄用量，應跳過
+
+        List<Voucher> drafts = fixedAssetService.depreciateAllActiveAssets("2026-02-01", "Amy");
+        assertEquals(2, drafts.size(), "已登錄用量的按量法與直線資產各一張");
+        assertTrue(drafts.get(0).summary().contains("（資產編號：FA-U19A）"),
+                drafts.get(0).summary());
+        assertEquals(1_000L, entryOf(drafts.get(0), DEP_EXP_ACCOUNT).debitMinor());
+        assertTrue(drafts.get(1).summary().contains("（資產編號：FA-U19C）"),
+                drafts.get(1).summary());
+        assertEquals(2_000L, entryOf(drafts.get(1), DEP_EXP_ACCOUNT).debitMinor());
+    }
+
+    @Test
+    @DisplayName("U20: 跳過清單含非按量法原因——已提足與月折舊額為零明示，其他資產照常建立")
+    void testU20_BatchSkipReasonsNonUsage() {
+        Voucher fully = fixedAssetService.acquireAsset("FA-U20A", "一年攤提完畢",
+                ASSET_ACCOUNT, 10_000L, 1, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(fully);
+        post(fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-U20A")); // 提足 10,000
+        Voucher tiny = fixedAssetService.acquireAsset("FA-U20B", "極小成本",
+                ASSET_ACCOUNT, 10L, 100, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy"); // 月折舊 HALF_UP(0.1)＝0
+        post(tiny);
+        Voucher straight = fixedAssetService.acquireAsset("FA-U20C", "直線資產",
+                ASSET_ACCOUNT, 120_000L, 60, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(straight);
+
+        FixedAssetService.BatchDepreciationResult result =
+                fixedAssetService.depreciateAllActiveAssetsWithReport("2026-03-01", "Amy");
+        assertEquals(1, result.created().size());
+        assertEquals(2_000L,
+                entryOf(createdOf(result, "FA-U20C"), DEP_EXP_ACCOUNT).debitMinor());
+        assertEquals(2, result.skipped().size());
+        assertEquals(FixedAssetService.BatchSkipReason.FULLY_DEPRECIATED,
+                skippedOf(result, "FA-U20A").reason());
+        assertTrue(skippedOf(result, "FA-U20A").detail().contains("已達可折舊總額"),
+                skippedOf(result, "FA-U20A").detail());
+        assertEquals(FixedAssetService.BatchSkipReason.ZERO_MONTHLY_AMOUNT,
+                skippedOf(result, "FA-U20B").reason());
+    }
+
+    @Test
+    @DisplayName("U21: 按量法未設定預估總量／用量過小月額為零——業務拒絕轉跳過清單，整批不失敗")
+    void testU21_BatchUsageRejectionsBecomeSkips() {
+        acquireUsage("FA-U21A", 100_000L, "UNITS_OF_PRODUCTION", null);
+        fixedAssetService.recordUsage("FA-U21A", "2026-02", new BigDecimal("100"), "Amy");
+        acquireUsage("FA-U21B", 1_000L, "UNITS_OF_PRODUCTION", 100_000L);
+        fixedAssetService.recordUsage("FA-U21B", "2026-02", new BigDecimal("1"), "Amy");
+        Voucher straight = fixedAssetService.acquireAsset("FA-U21C", "直線資產",
+                ASSET_ACCOUNT, 120_000L, 60, ACC_DEP_ACCOUNT, DEP_EXP_ACCOUNT,
+                "2026-01-01", "Amy");
+        post(straight);
+
+        FixedAssetService.BatchDepreciationResult result =
+                fixedAssetService.depreciateAllActiveAssetsWithReport("2026-02-01", "Amy");
+        assertEquals(1, result.created().size(), "直線資產應照常建立");
+        createdOf(result, "FA-U21C");
+        assertEquals(2, result.skipped().size());
+        FixedAssetService.SkippedAsset noTotal = skippedOf(result, "FA-U21A");
+        assertEquals(FixedAssetService.BatchSkipReason.ESTIMATED_TOTAL_NOT_SET,
+                noTotal.reason());
+        assertTrue(noTotal.detail().contains("預計總"), noTotal.detail());
+        FixedAssetService.SkippedAsset zeroAmount = skippedOf(result, "FA-U21B");
+        assertEquals(FixedAssetService.BatchSkipReason.ZERO_MONTHLY_AMOUNT,
+                zeroAmount.reason(), "1×1,000÷100,000＝0 分應跳過");
+        assertTrue(zeroAmount.detail().contains("折舊額為 0 分"), zeroAmount.detail());
     }
 }

@@ -518,17 +518,17 @@ public class DepreciationMethodTest {
     }
 
     // =========================================================================
-    // M11：批次提列（定率法納入、按量法跳過）
+    // M11：批次提列（定率法納入、按量法未登錄用量跳過；H4 已登錄者納入，見 U15）
     // =========================================================================
 
     @Test
-    @DisplayName("M11: 批次提列——定率法資產依方法提列，按量法資產跳過（須個別提供用量）")
+    @DisplayName("M11: 批次提列——定率法資產依方法提列，按量法未登錄用量資產跳過")
     void testM11_DepreciateAllActiveAssets() {
         acquireWithMethod("FA-M11A", 120_000L, 20_000L, 60, "DECLINING_BALANCE");
         acquireWithMethod("FA-M11B", 100_000L, 0L, 60, "UNITS_OF_PRODUCTION");
 
         List<Voucher> drafts = fixedAssetService.depreciateAllActiveAssets("2026-02-01", "Amy");
-        assertEquals(1, drafts.size(), "僅定率法資產應建立草稿，按量法資產須跳過");
+        assertEquals(1, drafts.size(), "僅定率法資產應建立草稿，未登錄用量的按量法資產須跳過");
         assertTrue(drafts.get(0).summary().contains("FA-M11A"));
         assertEquals(3_012L, entryOf(drafts.get(0), DEP_EXP_ACCOUNT).debitMinor());
     }

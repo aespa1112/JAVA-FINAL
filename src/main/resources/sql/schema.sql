@@ -331,6 +331,9 @@ CREATE TABLE IF NOT EXISTS voucher_signatures (
 );
 
 -- 憑證保管紀錄與調閱紀錄
+-- v12：保管索引作廢更正（H1）——status ACTIVE／VOID、作廢理由／操作者／
+-- 時間、supersedes_id 指向被取代的原列；custody_no 僅 ACTIVE 列唯一
+-- （partial unique index），作廢後可沿用同一保管編號重登，VOID 列保留備查。
 CREATE TABLE IF NOT EXISTS custody_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     voucher_id INTEGER REFERENCES vouchers(id),
@@ -338,10 +341,17 @@ CREATE TABLE IF NOT EXISTS custody_records (
     custodian TEXT NOT NULL,
     storage_location TEXT NOT NULL,
     custody_date TEXT NOT NULL,
-    custody_no TEXT NOT NULL UNIQUE,
+    custody_no TEXT NOT NULL,
     notes TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')),
+    void_reason TEXT,
+    voided_by TEXT,
+    voided_at TEXT,
+    supersedes_id INTEGER REFERENCES custody_records(id)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active
+    ON custody_records(custody_no) WHERE status = 'ACTIVE';
 
 CREATE TABLE IF NOT EXISTS custody_access_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -427,12 +437,16 @@ CREATE TABLE IF NOT EXISTS regulation_versions (
     UNIQUE(regulation_name, version)
 );
 
--- ========== 7c. v10 用量型折舊（與 MIGRATION-v10-usage-depreciation.sql 相同定義） ==========
+-- ========== 7c. v10 用量型折舊（與 MIGRATION-v10-usage-depreciation.sql 相同定義；
+--   v12 用量作廢更正欄位與 partial unique 見下） ==========
 -- 每月用量歷史：生產數量法／工作時間法逐月實際用量。usage_amount 與
 -- estimated_total 以 TEXT 存 BigDecimal 十進位字串（不用 REAL，避免浮點誤差）；
 -- period_year_month 為折舊月份（YYYY-MM，與每月折舊草稿日期年月一致）；
--- 同一資產同一月份僅一筆（UNIQUE）。estimated_total 為登錄／提列當下之
--- 預估總量快照（主檔 estimated_total_units／hours 為現行估計）。
+-- 同一資產同一月份僅一筆有效列（v12 partial unique，僅 ACTIVE 列唯一，
+-- 作廢後可重登）。estimated_total 為登錄／提列當下之預估總量快照
+-- （主檔 estimated_total_units／hours 為現行估計）。
+-- v12：用量作廢更正（H3）——status ACTIVE／VOID、作廢理由／操作者／時間、
+-- supersedes_id 指向被取代的原列；理論重算僅計 ACTIVE 列。
 CREATE TABLE IF NOT EXISTS depreciation_usage_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     asset_code TEXT NOT NULL,
@@ -442,22 +456,51 @@ CREATE TABLE IF NOT EXISTS depreciation_usage_history (
     voucher_id INTEGER REFERENCES vouchers(id),
     operator TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    UNIQUE(asset_code, period_year_month)
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')),
+    void_reason TEXT,
+    voided_by TEXT,
+    voided_at TEXT,
+    supersedes_id INTEGER REFERENCES depreciation_usage_history(id)
 );
 CREATE INDEX IF NOT EXISTS idx_dep_usage_asset_period
     ON depreciation_usage_history(asset_code, period_year_month);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dep_usage_asset_period_active
+    ON depreciation_usage_history(asset_code, period_year_month) WHERE status = 'ACTIVE';
 
--- 用量歷史不可竄改：僅允許 voucher_id 由 NULL 補連結至折舊草稿，其餘欄位
--- 與刪除一律禁止（更正用量須以沖銷／新期間處理，不得改寫歷史）。
+-- 用量歷史不可竄改：僅允許 (a) voucher_id 由 NULL 補連結至折舊草稿
+-- （其餘欄位含 v12 作廢欄位不變），或 (b) v12 作廢標記：status
+-- ACTIVE → VOID 且 void_reason／voided_by／voided_at 由 NULL 填入
+-- （其餘欄位不變）；其他 UPDATE 與刪除一律禁止（更正用量以作廢重登
+-- 處理，不得改寫歷史數值）。
 CREATE TRIGGER IF NOT EXISTS trg_dep_usage_immutable_update
 BEFORE UPDATE ON depreciation_usage_history
-WHEN NOT (OLD.voucher_id IS NULL AND NEW.voucher_id IS NOT NULL
-  AND NEW.asset_code = OLD.asset_code
-  AND NEW.period_year_month = OLD.period_year_month
-  AND NEW.usage_amount = OLD.usage_amount
-  AND NEW.estimated_total IS OLD.estimated_total
-  AND NEW.operator = OLD.operator
-  AND NEW.created_at = OLD.created_at)
+WHEN NOT (
+  (OLD.voucher_id IS NULL AND NEW.voucher_id IS NOT NULL
+   AND NEW.asset_code = OLD.asset_code
+   AND NEW.period_year_month = OLD.period_year_month
+   AND NEW.usage_amount = OLD.usage_amount
+   AND NEW.estimated_total IS OLD.estimated_total
+   AND NEW.operator = OLD.operator
+   AND NEW.created_at = OLD.created_at
+   AND NEW.status = OLD.status
+   AND NEW.void_reason IS OLD.void_reason
+   AND NEW.voided_by IS OLD.voided_by
+   AND NEW.voided_at IS OLD.voided_at
+   AND NEW.supersedes_id IS OLD.supersedes_id)
+  OR
+  (OLD.status = 'ACTIVE' AND NEW.status = 'VOID'
+   AND OLD.void_reason IS NULL AND NEW.void_reason IS NOT NULL
+   AND OLD.voided_by IS NULL AND NEW.voided_by IS NOT NULL
+   AND OLD.voided_at IS NULL AND NEW.voided_at IS NOT NULL
+   AND NEW.asset_code = OLD.asset_code
+   AND NEW.period_year_month = OLD.period_year_month
+   AND NEW.usage_amount = OLD.usage_amount
+   AND NEW.estimated_total IS OLD.estimated_total
+   AND NEW.voucher_id IS OLD.voucher_id
+   AND NEW.operator = OLD.operator
+   AND NEW.created_at = OLD.created_at
+   AND NEW.supersedes_id IS OLD.supersedes_id)
+)
 BEGIN
     SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止修改');
 END;

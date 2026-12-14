@@ -4,7 +4,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -32,6 +31,12 @@ import java.util.logging.Logger;
  * 個人授權僅能由 ADMIN 核發／撤銷（職責分離：ADMIN 僅限人員／租戶管理，
  * 依既有 SoD 白名單；ADMIN 本人開啟租戶庫亦須持有個人授權，不另設例外）。
  * 授權資料與 tenant_acl 同存於 tenant_auth.db，租戶庫本身無法影響授權決策。
+ * <p>
+ * 連線經 {@link DbManager#openAuxiliaryLease} 輔助租賃記帳（H2，kind=
+ * TENANT_AUTH）：納入租賃上限／逾時回收，但不執行帳套遷移、不經租戶
+ * 授權閘門（本服務即閘門本身，經閘門會遞迴）。租賃上限已滿時查詢
+ * 以 SQLException 失敗，經既有 catch 轉為 fail-closed 拒絕；initDb
+ * 失敗語意不變（healthy=false、全面拒絕）。
  */
 public final class TenantSecurityService {
 
@@ -62,7 +67,7 @@ public final class TenantSecurityService {
             if (parent != null && !Files.exists(parent)) {
                 Files.createDirectories(parent);
             }
-            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+            try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
                  Statement st = conn.createStatement()) {
                 st.execute("PRAGMA journal_mode = WAL;");
                 st.execute("PRAGMA foreign_keys = ON;");
@@ -125,7 +130,7 @@ public final class TenantSecurityService {
         if (memoryAllowList.contains(canonical)) {
             return;
         }
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT enabled FROM tenant_acl WHERE tenant_id = ?")) {
             ps.setString(1, canonical);
@@ -165,7 +170,7 @@ public final class TenantSecurityService {
             throw new SecurityException(
                     "Tenant authorization system is not healthy; cannot verify tenant registration, access denied");
         }
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT 1 FROM tenant_acl WHERE tenant_id = ?")) {
             ps.setString(1, canonical);
@@ -208,7 +213,7 @@ public final class TenantSecurityService {
         String canonicalTenant = TenantPathResolver.normalizeTenantId(tenantId);
         String normUser = normalizeGrantedUsername(username);
         requireAuthorized(canonicalTenant);
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "INSERT INTO user_tenants(username, tenant_id, enabled, granted_by) VALUES (?,?,1,?) " +
                      "ON CONFLICT(username, tenant_id) DO UPDATE SET enabled = 1, " +
@@ -234,7 +239,7 @@ public final class TenantSecurityService {
         SessionContext.requireOperatorRole(normBy, OperatorRole.ADMIN);
         String canonicalTenant = TenantPathResolver.normalizeTenantId(tenantId);
         String normUser = normalizeGrantedUsername(username);
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "UPDATE user_tenants SET enabled = 0 WHERE username = ? AND tenant_id = ?")) {
             ps.setString(1, normUser);
@@ -258,7 +263,7 @@ public final class TenantSecurityService {
         } catch (Exception e) {
             return false;
         }
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT enabled FROM user_tenants WHERE username = ? AND tenant_id = ?")) {
             ps.setString(1, normUser);
@@ -293,7 +298,7 @@ public final class TenantSecurityService {
         } catch (Exception e) {
             return result;
         }
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT tenant_id FROM user_tenants WHERE username = ? AND enabled = 1 ORDER BY tenant_id")) {
             ps.setString(1, normUser);
@@ -363,7 +368,7 @@ public final class TenantSecurityService {
             throw new SecurityException("Cannot grant: auth system unhealthy");
         }
         String canonical = TenantPathResolver.normalizeTenantId(tenantId);
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "INSERT INTO tenant_acl(tenant_id, enabled, note) VALUES (?,?,?) " +
                      "ON CONFLICT(tenant_id) DO UPDATE SET enabled = 1, note = excluded.note")) {
@@ -386,7 +391,7 @@ public final class TenantSecurityService {
             throw new SecurityException("Cannot revoke: auth system unhealthy");
         }
         String canonical = TenantPathResolver.normalizeTenantId(tenantId);
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "UPDATE tenant_acl SET enabled = 0 WHERE tenant_id = ?")) {
             ps.setString(1, canonical);
@@ -438,7 +443,7 @@ public final class TenantSecurityService {
             throw new SecurityException("Cannot list tenants: auth system unhealthy");
         }
         List<TenantRegistration> result = new ArrayList<>();
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT tenant_id, enabled, note FROM tenant_acl ORDER BY tenant_id");
              ResultSet rs = ps.executeQuery()) {
@@ -458,7 +463,7 @@ public final class TenantSecurityService {
             throw new SecurityException("Cannot list user grants: auth system unhealthy");
         }
         List<UserGrant> result = new ArrayList<>();
-        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + AUTH_DB_PATH);
+        try (Connection conn = DbManager.openAuxiliaryLease(AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT username, tenant_id, granted_by, granted_at FROM user_tenants "
                              + "WHERE enabled = 1 ORDER BY username, tenant_id");
