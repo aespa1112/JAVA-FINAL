@@ -62,10 +62,13 @@ import javax.crypto.spec.SecretKeySpec;
  *       以最後一個「.」後的副檔名判定；無副檔名、或副檔名不在清單內皆拒絕，
  *       例如 .exe、.gif、.pdf.exe 皆拒絕）。</li>
  *   <li><b>保留連動</b>：附件不得早於其傳票的保存年限屆滿前銷毀。
- *       已過帳傳票附件一律不得以舊的二參數刪除直接刪除；須走
- *       {@link #deleteAttachment(long, String, String)} 核准銷毀路徑
- *       （CHECKER＋理由＋RetentionPolicyService 閘門：年限屆滿且未了結＝否）。
- *       草稿傳票附件不在第 38 條保留範圍（保存時鐘尚未起算），維持原有刪除規則。</li>
+ *       已過帳傳票附件一律不得以二參數刪除直接刪除；實際銷毀須走
+ *       DestructionExecutionService 雙人批次流程（J 批，schema v13：
+ *       申請≠核准、執行前備份、檔案覆寫後刪除、紀錄列標記 DESTROYED
+ *       保留追溯）。三參數 {@link #deleteAttachment(long, String, String)}
+ *       自 J 批起封堵單人實際刪除，僅做保存閘門檢查後導向批次流程。
+ *       草稿傳票附件不在第 38 條保留範圍（保存時鐘尚未起算），二參數
+ *       草稿修正刪除維持原有規則。</li>
  * </ul>
  *
  * <p>HMAC 簽章（schema v7，port 自 r10–r13 鏈）：上傳時另以 HMAC-SHA256 對
@@ -120,8 +123,29 @@ public class AttachmentService {
             String voidReason,
             String voidedBy,
             String voidedAt,
-            String keyVersion
+            String keyVersion,
+            String destroyedAt,
+            String destroyedBy,
+            String destructionBatchId
     ) {
+        /** 相容 v12 建構（銷毀標記欄位為 null）。 */
+        public Attachment(long id, long voucherId, String fileName, String storedPath,
+                          String contentType, long fileSize, String uploadedBy,
+                          String uploadedAt, String remark, String sha256Hex,
+                          String docNo, String docDate, String digitalSignature,
+                          String status, String voidReason, String voidedBy,
+                          String voidedAt, String keyVersion) {
+            this(id, voucherId, fileName, storedPath, contentType, fileSize,
+                    uploadedBy, uploadedAt, remark, sha256Hex, docNo, docDate,
+                    digitalSignature, status, voidReason, voidedBy, voidedAt,
+                    keyVersion, null, null, null);
+        }
+
+        /** 是否已銷毀（J 批標記，紀錄列保留備查）。 */
+        public boolean isDestroyed() {
+            return "DESTROYED".equals(status);
+        }
+
         /** 相容舊版 9 欄位建構（雜湊為 null，視為未驗證舊檔）。 */
         public Attachment(long id, long voucherId, String fileName, String storedPath,
                           String contentType, long fileSize, String uploadedBy,
@@ -154,7 +178,7 @@ public class AttachmentService {
             String actualHash,
             String message
     ) {
-        /** 驗證狀態：VERIFIED／UNVERIFIED_LEGACY／MISMATCH／FILE_MISSING。 */
+        /** 驗證狀態：VERIFIED／UNVERIFIED_LEGACY／MISMATCH／FILE_MISSING／DESTROYED。 */
         public boolean verified() {
             return "VERIFIED".equals(status);
         }
@@ -193,7 +217,10 @@ public class AttachmentService {
                 "status TEXT NOT NULL DEFAULT 'ACTIVE', " +
                 "void_reason TEXT, " +
                 "voided_by TEXT, " +
-                "voided_at TEXT" +
+                "voided_at TEXT, " +
+                "destroyed_at TEXT, " +
+                "destroyed_by TEXT, " +
+                "destruction_batch_id TEXT" +
                 ")"
             );
             st.execute("CREATE INDEX IF NOT EXISTS idx_attach_voucher ON voucher_attachments(voucher_id)");
@@ -207,6 +234,9 @@ public class AttachmentService {
         ensureAttachmentColumn(conn, "void_reason", "TEXT");
         ensureAttachmentColumn(conn, "voided_by", "TEXT");
         ensureAttachmentColumn(conn, "voided_at", "TEXT");
+        ensureAttachmentColumn(conn, "destroyed_at", "TEXT");
+        ensureAttachmentColumn(conn, "destroyed_by", "TEXT");
+        ensureAttachmentColumn(conn, "destruction_batch_id", "TEXT");
         purgeLegacyDbHmacKey(conn);
     }
 
@@ -473,14 +503,31 @@ public class AttachmentService {
         }
     }
 
+    /**
+     * 查詢一張傳票的附件（預設不含已銷毀 DESTROYED 列；含 VOID 列，
+     * 與既有行為一致）。含銷毀歷史查詢用
+     * {@link #listByVoucherIncludingDestroyed(long)}。
+     */
     public List<Attachment> listByVoucher(long voucherId) {
+        return listByVoucher(voucherId, false);
+    }
+
+    /** 查詢一張傳票的附件含銷毀歷史（ACTIVE、VOID、DESTROYED 皆回傳）。 */
+    public List<Attachment> listByVoucherIncludingDestroyed(long voucherId) {
+        return listByVoucher(voucherId, true);
+    }
+
+    private List<Attachment> listByVoucher(long voucherId, boolean includingDestroyed) {
         List<Attachment> list = new ArrayList<>();
         try (Connection conn = DbManager.get()) {
             ensureTable(conn);
             String sql = "SELECT id, voucher_id, file_name, stored_path, content_type, file_size, " +
                     "uploaded_by, uploaded_at, remark, sha256_hex, doc_no, doc_date, digital_signature, " +
-                    "status, void_reason, voided_by, voided_at, COALESCE(key_version, 'v1') AS key_version " +
-                    "FROM voucher_attachments WHERE voucher_id = ? ORDER BY id";
+                    "status, void_reason, voided_by, voided_at, COALESCE(key_version, 'v1') AS key_version, " +
+                    "destroyed_at, destroyed_by, destruction_batch_id " +
+                    "FROM voucher_attachments WHERE voucher_id = ?"
+                    + (includingDestroyed ? "" : " AND status <> 'DESTROYED'")
+                    + " ORDER BY id";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setLong(1, voucherId);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -503,7 +550,10 @@ public class AttachmentService {
                                 rs.getString("void_reason"),
                                 rs.getString("voided_by"),
                                 rs.getString("voided_at"),
-                                rs.getString("key_version")
+                                rs.getString("key_version"),
+                                rs.getString("destroyed_at"),
+                                rs.getString("destroyed_by"),
+                                rs.getString("destruction_batch_id")
                         ));
                     }
                 }
@@ -521,7 +571,7 @@ public class AttachmentService {
      * <p>P0-02 補缺口：所屬傳票已過帳時，作廢僅限 CHECKER、理由必填，並寫
      * {@code ATTACH_VOID} 審計。作廢不是銷毀（檔案保留、狀態改 VOID），
      * 故不經保存年限屆滿閘門；保存年限閘門只約束真正刪除檔案的
-     * 三參數核准銷毀 {@link #deleteAttachment(long, String, String)}。
+     * 雙人批次銷毀流程（DestructionExecutionService）。
      * 草稿傳票附件維持原有規則（MAKER／CHECKER 可作廢、理由必填）。</p>
      */
     public void voidAttachment(long attachmentId, String reason, String operator) {
@@ -561,6 +611,9 @@ public class AttachmentService {
             }
             if ("VOID".equalsIgnoreCase(oldStatus)) {
                 throw new BusinessException("此原始憑證已為作廢狀態，不可重複作廢");
+            }
+            if ("DESTROYED".equalsIgnoreCase(oldStatus)) {
+                throw new BusinessException("此原始憑證已銷毀，不可作廢");
             }
             if ("POSTED".equalsIgnoreCase(voucherStatus)) {
                 // 已過帳傳票附件：作廢僅限 CHECKER、理由必填（＋ ATTACH_VOID 審計）。
@@ -1143,27 +1196,34 @@ public class AttachmentService {
     /**
      * 驗證附件雜湊（純檢查，不拋錯、不寫日誌）：
      * VERIFIED（雜湊相符）、UNVERIFIED_LEGACY（舊檔無雜湊，不宣稱已驗證）、
-     * MISMATCH（雜湊不符，疑似竄改）、FILE_MISSING（檔案遺失）。
+     * MISMATCH（雜湊不符，疑似竄改）、FILE_MISSING（檔案遺失）、
+     * DESTROYED（已依保存屆滿銷毀流程銷毀，紀錄列保留備查）。
      */
     public AttachmentVerification verifyAttachment(long attachmentId) {
         try (Connection conn = DbManager.get()) {
             ensureTable(conn);
             String storedHash = null;
             String path = null;
+            String attachStatus = null;
             boolean found;
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT stored_path, sha256_hex FROM voucher_attachments WHERE id = ?")) {
+                    "SELECT stored_path, sha256_hex, status FROM voucher_attachments WHERE id = ?")) {
                 ps.setLong(1, attachmentId);
                 try (ResultSet rs = ps.executeQuery()) {
                     found = rs.next();
                     if (found) {
                         path = rs.getString(1);
                         storedHash = rs.getString(2);
+                        attachStatus = rs.getString(3);
                     }
                 }
             }
             if (!found) {
                 throw new BusinessException("找不到附件 ID: " + attachmentId);
+            }
+            if ("DESTROYED".equalsIgnoreCase(attachStatus)) {
+                return new AttachmentVerification(attachmentId, "DESTROYED", storedHash, null,
+                        "附件已依保存屆滿銷毀流程銷毀（紀錄列保留備查）: " + path);
             }
             if (path == null || !Files.exists(Paths.get(path))) {
                 return new AttachmentVerification(attachmentId, "FILE_MISSING", storedHash, null,
@@ -1212,6 +1272,9 @@ public class AttachmentService {
         if ("FILE_MISSING".equals(v.status())) {
             throw new BusinessException("附件檔案遺失，無法讀取（附件 ID: " + attachmentId + "）");
         }
+        if ("DESTROYED".equals(v.status())) {
+            throw new BusinessException("附件已銷毀，無法讀取（附件 ID: " + attachmentId + "）");
+        }
         try (Connection conn = DbManager.get()) {
             auditDao.log(conn, "ATTACH_READ", "voucher_attachments", attachmentId, normOp,
                     null, "status=" + v.status());
@@ -1240,9 +1303,10 @@ public class AttachmentService {
     }
 
     /**
-     * 刪除附件（原有行為，僅限草稿傳票）。
-     * 已過帳傳票附件不可直接刪除：請改用核准銷毀
-     * {@link #deleteAttachment(long, String, String)}（CHECKER＋理由＋保存年限閘門）。
+     * 刪除附件（草稿修正路徑，僅限草稿傳票）。
+     * 已過帳傳票附件不可直接刪除：實際銷毀須走
+     * DestructionExecutionService 雙人批次流程（J 批）。
+     * 已銷毀（DESTROYED）附件紀錄列保留備查，不可再刪除。
      */
     public void deleteAttachment(long attachmentId, String operator) {
         String normOp = SessionContext.resolveOperator(operator);
@@ -1255,7 +1319,8 @@ public class AttachmentService {
             String path = null;
             String fileName = null;
             String status = null;
-            String sql = "SELECT a.voucher_id, a.stored_path, a.file_name, v.status " +
+            String attachStatus = null;
+            String sql = "SELECT a.voucher_id, a.stored_path, a.file_name, v.status, a.status " +
                     "FROM voucher_attachments a JOIN vouchers v ON v.id = a.voucher_id WHERE a.id = ?";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setLong(1, attachmentId);
@@ -1267,11 +1332,16 @@ public class AttachmentService {
                     path = rs.getString(2);
                     fileName = rs.getString(3);
                     status = rs.getString(4);
+                    attachStatus = rs.getString(5);
                 }
+            }
+            if ("DESTROYED".equalsIgnoreCase(attachStatus)) {
+                throw new BusinessException("附件已銷毀，紀錄列保留備查，不可再刪除（附件 ID: "
+                        + attachmentId + "）");
             }
             if ("POSTED".equalsIgnoreCase(status)) {
                 throw new BusinessException("已過帳傳票之原始憑證不可直接刪除（內控保全）。"
-                        + "如需銷毀，請由會計師（CHECKER）填寫理由並經保存年限核准後處理。");
+                        + "如需銷毀，請經保存屆滿雙人批次銷毀流程（申請與核准須為不同 CHECKER）處理。");
             }
             deleteAttachmentRow(conn, attachmentId, voucherId, fileName, path, normOp);
         } catch (BusinessException e) {
@@ -1282,21 +1352,23 @@ public class AttachmentService {
     }
 
     /**
-     * 核准銷毀附件（正式銷毀路徑，寫入 destruction_log）。
-     * 閘門：核准人須為 CHECKER、理由非空，且不分傳票狀態一律須通過
-     * RetentionPolicyService 保存閘門（依傳票所屬年度：未了結事項、
-     * 保存年限屆滿、已登記實際決算完成日——未登記者比照 P0-05 拒絕制），
-     * 否則拒絕。D 批（2026-12-13）前草稿附件走此路徑跳過保存閘門，
-     * 與已過帳路徑不一致，現已統一。
+     * 三參數核准銷毀（J 批起封堵單人實際刪除）。
      *
-     * <p>取捨：二參數 {@link #deleteAttachment(long, String)} 草稿直接刪除
-     * 維持不設閘門——草稿傳票本身可編輯／刪除、尚未成為會計憑證，
+     * <p>歷史：本路徑原為 CHECKER＋理由＋保存閘門通過後即寫入
+     * destruction_log 並物理刪除資料列與檔案（單人核准即執行）。
+     * J 批（schema v13）實際銷毀改為雙人批次流程
+     * （DestructionExecutionService：申請≠核准、執行前自動備份、
+     * 銷毀證明、紀錄列標記 DESTROYED 留痕），本路徑若保留將繞過
+     * 雙人核准，故封堵：仍執行完整保存閘門檢查（CHECKER、理由、
+     * 未了結、年限屆滿、已登記實際決算完成日——未登記者比照 P0-05
+     * 拒絕制；拒絕寫 DESTROY_DENIED，與既有行為一致），閘門通過後
+     * 亦拒絕單人執行並導向批次流程，不刪除檔案、不刪紀錄列、
+     * 不寫 destruction_log 核准紀錄。</p>
+     *
+     * <p>取捨：二參數 {@link #deleteAttachment(long, String)} 草稿直接
+     * 刪除維持不設閘門——草稿傳票本身可編輯／刪除、尚未成為會計憑證，
      * 保存時鐘未起算（見測試 C19）；若連草稿修正都擋，當年度貼錯附件
-     * 將五年內無法更正。本三參數路徑是「核准銷毀」的正式紀錄路徑，
-     * 故不分狀態一律套閘門並留 destruction_log。</p>
-     *
-     * 通過後寫入 destruction_log（經 RetentionPolicyService）與 ATTACH_DELETE 審計日誌，
-     * 再刪除資料列與檔案。
+     * 將五年內無法更正。草稿附件的正式銷毀紀錄同樣走批次流程。</p>
      */
     public void deleteAttachment(long attachmentId, String operator, String reason) {
         String normOp = SessionContext.resolveOperator(operator);
@@ -1307,15 +1379,14 @@ public class AttachmentService {
         if (reason == null || reason.isBlank()) {
             throw new BusinessException("銷毀附件必須填寫原因");
         }
+        long voucherId;
+        String status;
+        String voucherDate;
+        String attachStatus;
         try (Connection conn = DbManager.get()) {
             ensureTable(conn);
-            long voucherId;
-            String path;
-            String fileName;
-            String status;
-            String voucherDate;
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT a.voucher_id, a.stored_path, a.file_name, v.status, v.voucher_date "
+                    "SELECT a.voucher_id, v.status, v.voucher_date, a.status "
                     + "FROM voucher_attachments a JOIN vouchers v ON v.id = a.voucher_id WHERE a.id = ?")) {
                 ps.setLong(1, attachmentId);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -1323,32 +1394,40 @@ public class AttachmentService {
                         throw new BusinessException("找不到附件 ID: " + attachmentId);
                     }
                     voucherId = rs.getLong(1);
-                    path = rs.getString(2);
-                    fileName = rs.getString(3);
-                    status = rs.getString(4);
-                    voucherDate = rs.getString(5);
+                    status = rs.getString(2);
+                    voucherDate = rs.getString(3);
+                    attachStatus = rs.getString(4);
                 }
             }
-            // 保留連動：附件不得早於其傳票保存年限屆滿前經核准銷毀，
-            // 草稿與已過帳一律適用（D 批統一）。
-            // recordDestructionApproval 內含完整閘門（CHECKER＋理由＋年限＋未了結＋實際完成日登記），
-            // 未通過時拋錯並寫 DESTROY_DENIED，不另行預檢以免重複。
-            // 未了結旗標：已過帳傳票以 isUnsettled 判定（期間未結／沖銷草稿等）；
-            // 草稿／作廢傳票本身未入帳，其「未過帳」狀態不是外部未了結事項，
-            // 若以 isUnsettled 判定將永遠拒絕、年限與登記檢查形同虛設，
-            // 故草稿路徑未了結＝否，仍受年限屆滿＋實際完成日登記兩道檢查。
-            int fiscalYear = Integer.parseInt(voucherDate.substring(0, 4));
-            boolean unsettled = "POSTED".equalsIgnoreCase(status)
-                    && retentionService.isUnsettled("VOUCHER", String.valueOf(voucherId));
-            retentionService.recordDestructionApproval("VOUCHER",
-                    "voucher:" + voucherId + "/attachment:" + attachmentId,
-                    reason.trim(), normOp, fiscalYear, LocalDate.now(), unsettled);
-            deleteAttachmentRow(conn, attachmentId, voucherId, fileName, path, normOp);
         } catch (BusinessException e) {
             throw e;
         } catch (SQLException e) {
             throw new BusinessException("刪除附件失敗: " + e.getMessage(), e);
         }
+        String targetRef = "voucher:" + voucherId + "/attachment:" + attachmentId;
+        try {
+            if ("DESTROYED".equalsIgnoreCase(attachStatus)) {
+                throw new BusinessException("附件已銷毀，紀錄列保留備查，不可重複銷毀（附件 ID: "
+                        + attachmentId + "）");
+            }
+            // 保存閘門檢查（與封堵前一致）：未了結旗標已過帳傳票以
+            // isUnsettled 判定；草稿／作廢傳票本身未入帳，其「未過帳」
+            // 狀態不是外部未了結事項，故未了結＝否，仍受年限屆滿＋
+            // 實際完成日登記兩道檢查。
+            int fiscalYear = Integer.parseInt(voucherDate.substring(0, 4));
+            boolean unsettled = "POSTED".equalsIgnoreCase(status)
+                    && retentionService.isUnsettled("VOUCHER", String.valueOf(voucherId));
+            retentionService.requireEligibleForDestruction(
+                    "VOUCHER", fiscalYear, LocalDate.now(), unsettled);
+        } catch (BusinessException e) {
+            retentionService.logDestructionDenied("VOUCHER", targetRef, normOp, e.getMessage());
+            throw e;
+        }
+        String denied = "單人核准銷毀已停用：實際銷毀須經保存屆滿雙人批次流程"
+                + "（一位 CHECKER 申請、另一位 CHECKER 核准後執行，"
+                + "DestructionExecutionService），本路徑不執行刪除";
+        retentionService.logDestructionDenied("VOUCHER", targetRef, normOp, denied);
+        throw new BusinessException(denied);
     }
 
     private void deleteAttachmentRow(Connection conn, long attachmentId, long voucherId,
@@ -1360,8 +1439,42 @@ public class AttachmentService {
         auditDao.log(conn, "ATTACH_DELETE", "voucher_attachments", attachmentId, normOp,
                 "voucherId=" + voucherId + "; file=" + fileName, "DELETED");
         if (path != null) {
-            try { Files.deleteIfExists(Paths.get(path)); } catch (IOException ignored) {}
+            try { secureOverwriteDelete(Paths.get(path)); } catch (IOException ignored) {}
         }
+    }
+
+    /**
+     * 覆寫後刪除檔案（J 批銷毀與草稿修正刪除共用）：以零覆寫全檔並
+     * 強制寫回（fsync）後刪除，比照 BackupService 明文暫存檔做法。
+     * 符號連結與非一般檔案（目錄等）拒絕處理（不跟隨連結刪除目標）；
+     * 檔案不存在視為已刪除（冪等，供部分失敗重跑）。
+     *
+     * <p>注意：SSD 磨損均衡與檔案系統日誌使覆寫不保證物理抹除，
+     * 此為降低殘留可讀性的措施，非絕對保證（文件已披露）。</p>
+     */
+    public static void secureOverwriteDelete(Path path) throws IOException {
+        if (path == null || !Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        if (Files.isSymbolicLink(path)
+                || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("拒絕刪除非一般檔案或符號連結: " + path);
+        }
+        long size = Files.size(path);
+        if (size > 0) {
+            byte[] zeros = new byte[8192];
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                    path, java.nio.file.StandardOpenOption.WRITE)) {
+                long written = 0;
+                while (written < size) {
+                    int chunk = (int) Math.min(zeros.length, size - written);
+                    ch.write(java.nio.ByteBuffer.wrap(zeros, 0, chunk), written);
+                    written += chunk;
+                }
+                ch.force(true);
+            }
+        }
+        Files.deleteIfExists(path);
     }
 
     private static String guessContentType(String name) {

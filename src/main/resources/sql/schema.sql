@@ -278,7 +278,10 @@ CREATE TABLE IF NOT EXISTS voucher_attachments (
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     void_reason TEXT,
     voided_by TEXT,
-    voided_at TEXT
+    voided_at TEXT,
+    destroyed_at TEXT,
+    destroyed_by TEXT,
+    destruction_batch_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_attach_voucher ON voucher_attachments(voucher_id);
 
@@ -334,6 +337,9 @@ CREATE TABLE IF NOT EXISTS voucher_signatures (
 -- v12：保管索引作廢更正（H1）——status ACTIVE／VOID、作廢理由／操作者／
 -- 時間、supersedes_id 指向被取代的原列；custody_no 僅 ACTIVE 列唯一
 -- （partial unique index），作廢後可沿用同一保管編號重登，VOID 列保留備查。
+-- v13：保存屆滿實際銷毀（J 批）——status 擴充 DESTROYED，新增
+-- destroyed_at／destroyed_by／destruction_batch_id；保管列不物理刪除，
+-- 銷毀後標記 DESTROYED 保留歷史，預設查詢僅 ACTIVE。
 CREATE TABLE IF NOT EXISTS custody_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     voucher_id INTEGER REFERENCES vouchers(id),
@@ -344,11 +350,14 @@ CREATE TABLE IF NOT EXISTS custody_records (
     custody_no TEXT NOT NULL,
     notes TEXT,
     created_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')),
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID', 'DESTROYED')),
     void_reason TEXT,
     voided_by TEXT,
     voided_at TEXT,
-    supersedes_id INTEGER REFERENCES custody_records(id)
+    supersedes_id INTEGER REFERENCES custody_records(id),
+    destroyed_at TEXT,
+    destroyed_by TEXT,
+    destruction_batch_id TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active
     ON custody_records(custody_no) WHERE status = 'ACTIVE';
@@ -382,6 +391,99 @@ CREATE TABLE IF NOT EXISTS restore_drill_records (
     result TEXT NOT NULL,
     notes TEXT
 );
+
+-- ========== 7d. v13 保存屆滿實際銷毀（J 批，與 MIGRATION-v13 相同定義） ==========
+-- 銷毀範圍僅附件檔案與保管索引對應；傳票／分錄列保留。附件與保管紀錄列
+-- 不物理刪除，標記 DESTROYED 留痕；批次雙人核准（申請≠核准），執行前
+-- 自動加密備份，證明紀錄不可變並以雜湊鏈串接。
+CREATE TABLE IF NOT EXISTS destruction_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    data_type TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    fiscal_year INTEGER,
+    retention_years INTEGER,
+    batch_id TEXT NOT NULL DEFAULT 'LEGACY-BATCH',
+    record_date TEXT,
+    closing_completion_date TEXT,
+    status TEXT NOT NULL DEFAULT 'APPROVED_PENDING_EXECUTION'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_unique_target
+    ON destruction_log (data_type, target_ref);
+
+CREATE TABLE IF NOT EXISTS destruction_batches (
+    id TEXT PRIMARY KEY,
+    fiscal_year INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN
+        ('REQUESTED', 'APPROVED', 'EXECUTED', 'PARTIALLY_EXECUTED', 'CANCELLED')),
+    approved_by TEXT,
+    approved_at TEXT,
+    executed_by TEXT,
+    executed_at TEXT,
+    backup_path TEXT,
+    backup_sha256 TEXT
+);
+
+CREATE TABLE IF NOT EXISTS destruction_batch_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL REFERENCES destruction_batches(id),
+    item_key TEXT NOT NULL,
+    item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY')),
+    attachment_id INTEGER REFERENCES voucher_attachments(id),
+    custody_id INTEGER REFERENCES custody_records(id),
+    voucher_id INTEGER REFERENCES vouchers(id),
+    voucher_date TEXT,
+    custody_no TEXT,
+    file_name TEXT,
+    stored_path TEXT,
+    sha256_hex TEXT,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN
+        ('PENDING', 'DESTROYED', 'FAILED', 'CANCELLED')),
+    error_message TEXT,
+    destroyed_at TEXT,
+    UNIQUE (batch_id, item_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_attachment_open
+    ON destruction_batch_items(attachment_id)
+    WHERE item_type = 'ATTACHMENT' AND attachment_id IS NOT NULL
+    AND status IN ('PENDING', 'FAILED');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_custody_open
+    ON destruction_batch_items(custody_id)
+    WHERE item_type = 'CUSTODY' AND custody_id IS NOT NULL
+    AND status IN ('PENDING', 'FAILED');
+
+CREATE TABLE IF NOT EXISTS destruction_certificates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL REFERENCES destruction_batches(id),
+    fiscal_year INTEGER NOT NULL,
+    requested_by TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    executed_by TEXT NOT NULL,
+    executed_at TEXT NOT NULL,
+    backup_path TEXT,
+    backup_sha256 TEXT,
+    result_status TEXT NOT NULL CHECK (result_status IN ('EXECUTED', 'PARTIALLY_EXECUTED')),
+    destroyed_count INTEGER NOT NULL,
+    failed_count INTEGER NOT NULL,
+    details TEXT NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT 'GENESIS',
+    hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TRIGGER IF NOT EXISTS trg_destruction_cert_immutable_update
+BEFORE UPDATE ON destruction_certificates
+BEGIN
+    SELECT RAISE(ABORT, '銷毀證明為唯讀，禁止修改');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_destruction_cert_immutable_delete
+BEFORE DELETE ON destruction_certificates
+BEGIN
+    SELECT RAISE(ABORT, '銷毀證明為唯讀，禁止刪除');
+END;
 
 -- 遷移版本稽核表（DbManager 每次執行 schema 遷移時寫入一筆）
 CREATE TABLE IF NOT EXISTS schema_migrations (

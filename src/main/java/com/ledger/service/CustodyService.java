@@ -26,8 +26,10 @@ import java.util.List;
  * <p>v12（H1）作廢更正：登記錯誤不改寫歷史——原列標記 VOID（理由／
  * 操作者／時間）保留備查，新列 supersedes_id 指向原列，僅 CHECKER
  * 可執行（{@link #correctCustody}）；作廢後可沿用同一保管編號重登。
- * 預設查詢僅回 ACTIVE 列，歷史查詢用 *IncludingVoid 版本；
- * 已作廢列不可再登記調閱（請用更正後紀錄）。</p>
+ * 預設查詢僅回 ACTIVE 列，歷史查詢用 *IncludingVoid／
+ * *IncludingDestroyed 版本；已作廢列不可再登記調閱（請用更正後紀錄）。
+ * v13（J 批）保存屆滿銷毀後保管列標記 DESTROYED 保留備查（不物理
+ * 刪除），已銷毀列不可作廢更正、不可登記調閱。</p>
  */
 public class CustodyService {
 
@@ -136,7 +138,9 @@ public class CustodyService {
                         .orElseThrow(() -> new BusinessException("找不到保管紀錄 ID: " + custodyId));
                 if (!original.isActive()) {
                     throw new BusinessException("保管紀錄 ID " + custodyId + "（編號 "
-                            + original.custodyNo() + "）已作廢，不可重複作廢更正");
+                            + original.custodyNo() + "）"
+                            + (original.isDestroyed() ? "已銷毀，不可作廢更正"
+                                    : "已作廢，不可重複作廢更正"));
                 }
                 // 新編號與其他 ACTIVE 列衝突時拒絕（沿用原編號不在此列，
                 // 原列將於同交易作廢；partial unique 為最後防線）。
@@ -232,7 +236,9 @@ public class CustodyService {
                         .orElseThrow(() -> new BusinessException("找不到保管紀錄 ID: " + custodyId));
                 if (!target.isActive()) {
                     throw new BusinessException("保管紀錄 ID " + custodyId + "（編號 "
-                            + target.custodyNo() + "）已作廢，不可登記調閱，請用更正後紀錄");
+                            + target.custodyNo() + "）"
+                            + (target.isDestroyed() ? "已銷毀，不可登記調閱"
+                                    : "已作廢，不可登記調閱，請用更正後紀錄"));
                 }
                 CustodyAccess access = new CustodyAccess(0, custodyId, accessedBy.trim(),
                         LocalDateTime.now().format(TS_FMT), purpose.trim());
@@ -265,7 +271,7 @@ public class CustodyService {
         }
     }
 
-    /** 查詢一張傳票的保管紀錄含作廢歷史（ACTIVE 與 VOID 皆回傳）。 */
+    /** 查詢一張傳票的保管紀錄含作廢／銷毀歷史（ACTIVE、VOID、DESTROYED 皆回傳）。 */
     public List<CustodyRecord> listByVoucherIncludingVoid(long voucherId) {
         try (Connection conn = DbManager.get()) {
             return custodyDao.findByVoucherIdIncludingVoid(conn, voucherId);
@@ -283,10 +289,28 @@ public class CustodyService {
         }
     }
 
-    /** 查詢全部保管紀錄含作廢歷史（ACTIVE 與 VOID 皆回傳，依保管日期倒序）。 */
+    /** 查詢全部保管紀錄含作廢／銷毀歷史（ACTIVE、VOID、DESTROYED 皆回傳，依保管日期倒序）。 */
     public List<CustodyRecord> listAllIncludingVoid() {
         try (Connection conn = DbManager.get()) {
             return custodyDao.findAllIncludingVoid(conn);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢保管紀錄失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 查詢一張傳票的保管紀錄含銷毀歷史（同 listByVoucherIncludingVoid）。 */
+    public List<CustodyRecord> listByVoucherIncludingDestroyed(long voucherId) {
+        try (Connection conn = DbManager.get()) {
+            return custodyDao.findByVoucherIdIncludingDestroyed(conn, voucherId);
+        } catch (SQLException e) {
+            throw new BusinessException("查詢保管紀錄失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 查詢全部保管紀錄含銷毀歷史（同 listAllIncludingVoid）。 */
+    public List<CustodyRecord> listAllIncludingDestroyed() {
+        try (Connection conn = DbManager.get()) {
+            return custodyDao.findAllIncludingDestroyed(conn);
         } catch (SQLException e) {
             throw new BusinessException("查詢保管紀錄失敗: " + e.getMessage(), e);
         }

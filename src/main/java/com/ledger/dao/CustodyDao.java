@@ -13,27 +13,48 @@ import java.util.Optional;
 /**
  * 另行保管索引 DAO（v9：custody_records／custody_access_log；
  * v12 H1：作廢更正欄位 status／void_reason／voided_by／voided_at／
- * supersedes_id）。
+ * supersedes_id；v13 J 批：銷毀標記 status DESTROYED 與
+ * destroyed_at／destroyed_by／destruction_batch_id，列不物理刪除）。
  *
  * <p>保管編號 custody_no 僅 ACTIVE 列唯一（partial unique index
  * idx_custody_no_active），作廢後可沿用同一編號重登；VOID 列保留備查。
  * 預設查詢（findByCustodyNo／findByVoucherId／findAll）僅回 ACTIVE 列，
- * 含歷史查詢用 *IncludingVoid 版本；findById 回傳任何狀態（作廢流程與
+ * 含歷史查詢用 *IncludingVoid／*IncludingDestroyed 版本（回 ACTIVE／
+ * VOID／DESTROYED 全部）；findById 回傳任何狀態（作廢／銷毀流程與
  * 調閱需查原列狀態）。</p>
  */
 public class CustodyDao {
 
-    /** 保管紀錄一列（v12 含作廢更正欄位；status 為 ACTIVE／VOID）。 */
+    /** 保管紀錄一列（v12 作廢更正欄位＋v13 銷毀標記；status 為 ACTIVE／VOID／DESTROYED）。 */
     public record CustodyRecord(long id, Long voucherId, Long attachmentId,
                                 String custodian, String storageLocation,
                                 String custodyDate, String custodyNo,
                                 String notes, String createdAt,
                                 String status, String voidReason, String voidedBy,
-                                String voidedAt, Long supersedesId) {
+                                String voidedAt, Long supersedesId,
+                                String destroyedAt, String destroyedBy,
+                                String destructionBatchId) {
 
-        /** 是否為有效（未作廢）列。 */
+        /** 相容 v12 建構（銷毀標記欄位為 null）。 */
+        public CustodyRecord(long id, Long voucherId, Long attachmentId,
+                             String custodian, String storageLocation,
+                             String custodyDate, String custodyNo,
+                             String notes, String createdAt,
+                             String status, String voidReason, String voidedBy,
+                             String voidedAt, Long supersedesId) {
+            this(id, voucherId, attachmentId, custodian, storageLocation,
+                    custodyDate, custodyNo, notes, createdAt, status,
+                    voidReason, voidedBy, voidedAt, supersedesId, null, null, null);
+        }
+
+        /** 是否為有效（未作廢、未銷毀）列。 */
         public boolean isActive() {
             return "ACTIVE".equals(status);
+        }
+
+        /** 是否已銷毀（J 批標記，列保留備查）。 */
+        public boolean isDestroyed() {
+            return "DESTROYED".equals(status);
         }
     }
 
@@ -44,15 +65,16 @@ public class CustodyDao {
     private static final String RECORD_COLUMNS =
             "id, voucher_id, attachment_id, custodian, storage_location, custody_date, "
                     + "custody_no, notes, created_at, status, void_reason, voided_by, "
-                    + "voided_at, supersedes_id";
+                    + "voided_at, supersedes_id, destroyed_at, destroyed_by, "
+                    + "destruction_batch_id";
 
     /**
-     * 建表（若不存在）：與 schema.sql §7b v12 定義相同，冪等。
-     * 既有舊表（v11）不因 CREATE TABLE IF NOT EXISTS 而改變結構，
-     * 由 DbManager.migrateToV12 重建升級；本方法另以 safeAddColumn
-     * 補齊作廢欄位，使未經遷移的舊庫至少可讀寫新欄位（舊 custody_no
-     * 欄位級 UNIQUE 仍在，作廢沿用編號須待 v12 遷移重建後才可行，
-     * 正常開庫路徑 migrateSchema 會先完成遷移）。
+     * 建表（若不存在）：與 schema.sql §7b v13 定義相同，冪等。
+     * 既有舊表不因 CREATE TABLE IF NOT EXISTS 而改變結構，由
+     * DbManager.migrateToV12／migrateToV13 重建升級；本方法另以
+     * safeAddColumn 補齊作廢／銷毀欄位，使未經遷移的舊庫至少可讀寫
+     * 新欄位（舊 status CHECK 未含 DESTROYED 時標記銷毀仍須待 v13
+     * 遷移重建，正常開庫路徑 migrateSchema 會先完成遷移）。
      */
     public void ensureTables(Connection conn) throws SQLException {
         try (Statement st = conn.createStatement()) {
@@ -66,11 +88,14 @@ public class CustodyDao {
                     "custody_no TEXT NOT NULL, " +
                     "notes TEXT, " +
                     "created_at TEXT NOT NULL, " +
-                    "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID')), " +
+                    "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'VOID', 'DESTROYED')), " +
                     "void_reason TEXT, " +
                     "voided_by TEXT, " +
                     "voided_at TEXT, " +
-                    "supersedes_id INTEGER REFERENCES custody_records(id))");
+                    "supersedes_id INTEGER REFERENCES custody_records(id), " +
+                    "destroyed_at TEXT, " +
+                    "destroyed_by TEXT, " +
+                    "destruction_batch_id TEXT)");
             st.execute("CREATE TABLE IF NOT EXISTS custody_access_log (" +
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
                     "custody_id INTEGER NOT NULL REFERENCES custody_records(id), " +
@@ -85,6 +110,9 @@ public class CustodyDao {
         safeAddColumn(conn, "custody_records", "voided_at", "TEXT");
         safeAddColumn(conn, "custody_records", "supersedes_id",
                 "INTEGER REFERENCES custody_records(id)");
+        safeAddColumn(conn, "custody_records", "destroyed_at", "TEXT");
+        safeAddColumn(conn, "custody_records", "destroyed_by", "TEXT");
+        safeAddColumn(conn, "custody_records", "destruction_batch_id", "TEXT");
         try (Statement st = conn.createStatement()) {
             st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active " +
                     "ON custody_records(custody_no) WHERE status = 'ACTIVE'");
@@ -124,8 +152,9 @@ public class CustodyDao {
         ensureTables(conn);
         String sql = "INSERT INTO custody_records " +
                 "(voucher_id, attachment_id, custodian, storage_location, custody_date, custody_no, "
-                + "notes, created_at, status, void_reason, voided_by, voided_at, supersedes_id) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + "notes, created_at, status, void_reason, voided_by, voided_at, supersedes_id, "
+                + "destroyed_at, destroyed_by, destruction_batch_id) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             setNullableLong(ps, 1, rec.voucherId());
             setNullableLong(ps, 2, rec.attachmentId());
@@ -140,6 +169,9 @@ public class CustodyDao {
             ps.setString(11, rec.voidedBy());
             ps.setString(12, rec.voidedAt());
             setNullableLong(ps, 13, rec.supersedesId());
+            ps.setString(14, rec.destroyedAt());
+            ps.setString(15, rec.destroyedBy());
+            ps.setString(16, rec.destructionBatchId());
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
                 long id = keys.next() ? keys.getLong(1) : 0;
@@ -167,7 +199,27 @@ public class CustodyDao {
         }
     }
 
-    /** 依 id 查詢（任何狀態皆回傳，作廢流程與調閱需查原列狀態）。 */
+    /**
+     * 將一列 ACTIVE 保管紀錄標記銷毀（J 批：status ACTIVE → DESTROYED，
+     * 填銷毀時間／執行人／批次；列保留備查，呼叫端負責交易）。
+     * 回傳受影響列數：原列不存在或非 ACTIVE 時為 0。
+     */
+    public int markDestroyed(Connection conn, long id, String destroyedAt,
+                             String destroyedBy, String batchId) throws SQLException {
+        ensureTables(conn);
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE custody_records SET status = 'DESTROYED', destroyed_at = ?, "
+                        + "destroyed_by = ?, destruction_batch_id = ? "
+                        + "WHERE id = ? AND status = 'ACTIVE'")) {
+            ps.setString(1, destroyedAt);
+            ps.setString(2, destroyedBy);
+            ps.setString(3, batchId);
+            ps.setLong(4, id);
+            return ps.executeUpdate();
+        }
+    }
+
+    /** 依 id 查詢（任何狀態皆回傳，作廢／銷毀流程與調閱需查原列狀態）。 */
     public Optional<CustodyRecord> findById(Connection conn, long id) throws SQLException {
         ensureTables(conn);
         try (PreparedStatement ps = conn.prepareStatement(
@@ -197,8 +249,14 @@ public class CustodyDao {
         return findByVoucherId(conn, voucherId, false);
     }
 
-    /** 一張傳票的保管紀錄含作廢歷史（ACTIVE 與 VOID 皆回傳）。 */
+    /** 一張傳票的保管紀錄含作廢／銷毀歷史（ACTIVE、VOID、DESTROYED 皆回傳）。 */
     public List<CustodyRecord> findByVoucherIdIncludingVoid(Connection conn, long voucherId)
+            throws SQLException {
+        return findByVoucherId(conn, voucherId, true);
+    }
+
+    /** 同 {@link #findByVoucherIdIncludingVoid}（v13 命名，含銷毀歷史）。 */
+    public List<CustodyRecord> findByVoucherIdIncludingDestroyed(Connection conn, long voucherId)
             throws SQLException {
         return findByVoucherId(conn, voucherId, true);
     }
@@ -226,8 +284,13 @@ public class CustodyDao {
         return findAll(conn, false);
     }
 
-    /** 全部保管紀錄含作廢歷史（ACTIVE 與 VOID 皆回傳，依保管日期倒序）。 */
+    /** 全部保管紀錄含作廢／銷毀歷史（ACTIVE、VOID、DESTROYED 皆回傳，依保管日期倒序）。 */
     public List<CustodyRecord> findAllIncludingVoid(Connection conn) throws SQLException {
+        return findAll(conn, true);
+    }
+
+    /** 同 {@link #findAllIncludingVoid}（v13 命名，含銷毀歷史）。 */
+    public List<CustodyRecord> findAllIncludingDestroyed(Connection conn) throws SQLException {
         return findAll(conn, true);
     }
 
@@ -306,6 +369,7 @@ public class CustodyDao {
                 rs.getString("notes"), rs.getString("created_at"),
                 rs.getString("status"), rs.getString("void_reason"),
                 rs.getString("voided_by"), rs.getString("voided_at"),
-                supersedesId);
+                supersedesId, rs.getString("destroyed_at"),
+                rs.getString("destroyed_by"), rs.getString("destruction_batch_id"));
     }
 }

@@ -24,6 +24,15 @@
         <Button text="決算完成日更正歷程" onAction="#onListClosingCorrections" styleClass="button-secondary"/>
         <Label text="登記／更正僅會計師（CHECKER）；未登錄時保存起算預設為次年 6 月 30 日" style="-fx-text-fill: #6b7280;"/>
     </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="保存屆滿銷毀（雙人批次）:"/>
+        <Button text="申請銷毀" onAction="#onRequestDestruction" styleClass="button-warning"/>
+        <Button text="核准銷毀" onAction="#onApproveDestruction" styleClass="button-warning"/>
+        <Button text="執行銷毀" onAction="#onExecuteDestruction" styleClass="button-warning"/>
+        <Button text="取消銷毀批次" onAction="#onCancelDestruction" styleClass="button-secondary"/>
+        <Button text="銷毀批次／證明" onAction="#onListDestructionBatches" styleClass="button-secondary"/>
+        <Label text="僅銷毀附件檔案與保管索引；申請與核准須為不同 CHECKER，執行前自動加密備份" style="-fx-text-fill: #6b7280;"/>
+    </HBox>
     <TableView fx:id="periodTable" VBox.vgrow="ALWAYS">
         <columns>
             <TableColumn fx:id="colPeriodYear" text="年度" prefWidth="120"/>
