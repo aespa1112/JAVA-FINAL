@@ -67,7 +67,7 @@ import com.ledger.dao.AuditDao;
  *       備份租賃（kind=BACKUP）豁免逾時回收（計入上限），避免長備份／演練
  *       中途斷連。唯讀身分探測 {@link #readInternalClientIdReadOnly} 不納入
  *       記帳（理由見該方法說明）。</li>
- *   <li>遷移：schema v12；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v13；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -85,7 +85,7 @@ import com.ledger.dao.AuditDao;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 12;
+    public static final int CURRENT_SCHEMA_VERSION = 13;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -1122,17 +1122,18 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v12，含全部
-            // v9／v10／v11／v12 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v13，含全部
+            // v9／v10／v11／v12／v13 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10／v11／v12 物件，此五遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11／v12／v13 物件，此六遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
             migrateToV11(conn);
             migrateToV12(conn);
+            migrateToV13(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -1153,13 +1154,13 @@ public final class DbManager {
         if (version < CURRENT_SCHEMA_VERSION) {
             // 升級舊資料庫：包覆於交易中以保證結構遷移原子性（版本號寫入 system_meta 隨交易回滾）
             boolean originAutoCommit = conn.getAutoCommit();
-            // v12 含表重建（custody_records 被 custody_access_log 外鍵參照）：
+            // v12／v13 含表重建（custody_records 被 custody_access_log 外鍵參照）：
             // 依 SQLite 官方重建程序，foreign_keys 須於交易外關閉、提交前
             // foreign_key_check、提交後還原原設定。呼叫端已在交易內時無法
             // 切換（PRAGMA 在交易內為 no-op），改由 migrateToV12 以
             // legacy_alter_table＋defer_foreign_keys 完成重建。
             boolean originForeignKeys = foreignKeysEnabled(conn);
-            boolean toggleForeignKeys = originAutoCommit && version < 12;
+            boolean toggleForeignKeys = originAutoCommit && version < 13;
             if (toggleForeignKeys) {
                 setForeignKeys(conn, false);
             }
@@ -1199,6 +1200,9 @@ public final class DbManager {
                 }
                 if (version < 12) {
                     migrateToV12(conn);
+                }
+                if (version < 13) {
+                    migrateToV13(conn);
                 }
                 if (toggleForeignKeys) {
                     assertForeignKeyCheck(conn);
@@ -2358,6 +2362,376 @@ public final class DbManager {
             st.execute("CREATE TRIGGER trg_dep_usage_immutable_delete "
                     + "BEFORE DELETE ON depreciation_usage_history "
                     + "BEGIN SELECT RAISE(ABORT, '折舊用量歷史為唯讀，禁止刪除'); END");
+        }
+    }
+
+    /**
+     * 遷移至 v13（保存屆滿實際銷毀，J 批，
+     * MIGRATION-v13-destruction-execution.sql 的 Java 對等執行器，冪等）。
+     *
+     * <p>內容：voucher_attachments 新增 destroyed_at／destroyed_by／
+     * destruction_batch_id（紀錄列不物理刪除，銷毀後 status 標記
+     * DESTROYED）；custody_records 重建使 status CHECK 擴充 DESTROYED
+     * 並新增相同銷毀標記欄位（既有列與 VOID 歷史原值保留，調閱紀錄
+     * 不遺失）；新建 destruction_batches／destruction_batch_items
+     * （雙人核准狀態機與申請清單快照）、destruction_certificates
+     * （不可變銷毀證明，trigger 禁止 UPDATE／DELETE），並將既有
+     * destruction_log 收納進 schema 單一事實來源。傳票／分錄列不動。</p>
+     *
+     * <p>冪等守衛：附件欄位以 columnExists 判斷補欄；custody_records
+     * 以表定義是否含 DESTROYED 且銷毀欄位齊全判斷是否已是 v13 結構，
+     * 已是新結構時不重建、不改寫資料（重跑不重置 DESTROYED 標記）；
+     * 表缺失時以 v13 定義建表；部分欄位時動態重建並保留既有值。
+     * 新表／索引／觸發器以 IF NOT EXISTS 補建。</p>
+     *
+     * <p>外鍵處理比照 {@link #migrateToV12}：單獨呼叫時於交易外關閉
+     * foreign_keys、提交前 foreign_key_check、提交後還原；由
+     * {@link #migrateSchema} 升級交易內呼叫時已於交易外關閉（呼叫端
+     * 自有交易時以 legacy_alter_table＋defer_foreign_keys 延後檢查）。</p>
+     */
+    public static void migrateToV13(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        boolean originForeignKeys = foreignKeysEnabled(conn);
+        boolean originLegacyAlterTable = legacyAlterTableEnabled(conn);
+        if (manageTransaction) {
+            setForeignKeys(conn, false);
+            conn.setAutoCommit(false);
+        }
+        try {
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA legacy_alter_table = ON");
+                st.execute("PRAGMA defer_foreign_keys = ON");
+            }
+            ensureAttachmentTableV13(conn);
+            ensureCustodyTableV13(conn);
+            createDestructionTablesV13(conn);
+            if (manageTransaction) {
+                assertForeignKeyCheck(conn);
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v13 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA legacy_alter_table = "
+                        + (originLegacyAlterTable ? "ON" : "OFF"));
+            } catch (SQLException ignored) {
+                // 連線已損壞時還原失敗不掩蓋原例外；legacy_alter_table 為連線狀態。
+            }
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+                setForeignKeys(conn, originForeignKeys);
+            }
+        }
+    }
+
+    /** v13 附件表：缺失時以 v13 定義建表；存在時冪等補銷毀標記欄位。 */
+    private static void ensureAttachmentTableV13(Connection conn) throws SQLException {
+        if (!tableExists(conn, "voucher_attachments")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE voucher_attachments ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "voucher_id INTEGER NOT NULL REFERENCES vouchers(id) ON DELETE CASCADE, "
+                        + "file_name TEXT NOT NULL, "
+                        + "stored_path TEXT NOT NULL, "
+                        + "content_type TEXT, "
+                        + "file_size INTEGER NOT NULL DEFAULT 0, "
+                        + "uploaded_by TEXT, "
+                        + "uploaded_at TEXT NOT NULL DEFAULT (datetime('now','localtime')), "
+                        + "remark TEXT, "
+                        + "sha256_hex TEXT, "
+                        + "doc_no TEXT, "
+                        + "doc_date TEXT, "
+                        + "digital_signature TEXT, "
+                        + "key_version TEXT NOT NULL DEFAULT 'v1', "
+                        + "status TEXT NOT NULL DEFAULT 'ACTIVE', "
+                        + "void_reason TEXT, "
+                        + "voided_by TEXT, "
+                        + "voided_at TEXT, "
+                        + "destroyed_at TEXT, "
+                        + "destroyed_by TEXT, "
+                        + "destruction_batch_id TEXT)");
+                st.execute("CREATE INDEX IF NOT EXISTS idx_attach_voucher "
+                        + "ON voucher_attachments(voucher_id)");
+            }
+            return;
+        }
+        try (Statement st = conn.createStatement()) {
+            if (!columnExists(conn, "voucher_attachments", "destroyed_at")) {
+                st.execute("ALTER TABLE voucher_attachments ADD COLUMN destroyed_at TEXT");
+            }
+            if (!columnExists(conn, "voucher_attachments", "destroyed_by")) {
+                st.execute("ALTER TABLE voucher_attachments ADD COLUMN destroyed_by TEXT");
+            }
+            if (!columnExists(conn, "voucher_attachments", "destruction_batch_id")) {
+                st.execute("ALTER TABLE voucher_attachments ADD COLUMN destruction_batch_id TEXT");
+            }
+        }
+    }
+
+    /**
+     * v13 保管表：缺失時以 v13 定義建表；已是 v13 結構（表定義含
+     * DESTROYED 且銷毀欄位齊全）時僅補索引；其餘（v12 或部分欄位）
+     * 動態重建並保留既有列與作廢／銷毀欄位值。
+     */
+    private static void ensureCustodyTableV13(Connection conn) throws SQLException {
+        if (!tableExists(conn, "custody_records")) {
+            createCustodyTablesV13(conn);
+            return;
+        }
+        String tableSql = null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='custody_records'");
+             ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                tableSql = rs.getString(1);
+            }
+        }
+        boolean current = tableSql != null
+                && tableSql.toUpperCase().contains("DESTROYED")
+                && columnExists(conn, "custody_records", "destroyed_at")
+                && columnExists(conn, "custody_records", "destroyed_by")
+                && columnExists(conn, "custody_records", "destruction_batch_id");
+        if (current) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active "
+                        + "ON custody_records(custody_no) WHERE status = 'ACTIVE'");
+                st.execute("CREATE TABLE IF NOT EXISTS custody_access_log ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "custody_id INTEGER NOT NULL REFERENCES custody_records(id), "
+                        + "accessed_by TEXT NOT NULL, "
+                        + "accessed_at TEXT NOT NULL, "
+                        + "purpose TEXT)");
+            }
+            return;
+        }
+        String statusExpr = columnExists(conn, "custody_records", "status")
+                ? "COALESCE(status, 'ACTIVE')" : "'ACTIVE'";
+        String voidReasonExpr = columnExists(conn, "custody_records", "void_reason")
+                ? "void_reason" : "NULL";
+        String voidedByExpr = columnExists(conn, "custody_records", "voided_by")
+                ? "voided_by" : "NULL";
+        String voidedAtExpr = columnExists(conn, "custody_records", "voided_at")
+                ? "voided_at" : "NULL";
+        String supersedesExpr = columnExists(conn, "custody_records", "supersedes_id")
+                ? "supersedes_id" : "NULL";
+        String destroyedAtExpr = columnExists(conn, "custody_records", "destroyed_at")
+                ? "destroyed_at" : "NULL";
+        String destroyedByExpr = columnExists(conn, "custody_records", "destroyed_by")
+                ? "destroyed_by" : "NULL";
+        String batchExpr = columnExists(conn, "custody_records", "destruction_batch_id")
+                ? "destruction_batch_id" : "NULL";
+        try (Statement st = conn.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS custody_records_new_v13");
+            st.execute("CREATE TABLE custody_records_new_v13 ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
+                    + "custodian TEXT NOT NULL, "
+                    + "storage_location TEXT NOT NULL, "
+                    + "custody_date TEXT NOT NULL, "
+                    + "custody_no TEXT NOT NULL, "
+                    + "notes TEXT, "
+                    + "created_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL DEFAULT 'ACTIVE' "
+                    + "CHECK (status IN ('ACTIVE', 'VOID', 'DESTROYED')), "
+                    + "void_reason TEXT, "
+                    + "voided_by TEXT, "
+                    + "voided_at TEXT, "
+                    + "supersedes_id INTEGER REFERENCES custody_records(id), "
+                    + "destroyed_at TEXT, "
+                    + "destroyed_by TEXT, "
+                    + "destruction_batch_id TEXT)");
+            st.execute("INSERT INTO custody_records_new_v13 "
+                    + "(id, voucher_id, attachment_id, custodian, storage_location, "
+                    + "custody_date, custody_no, notes, created_at, status, void_reason, "
+                    + "voided_by, voided_at, supersedes_id, destroyed_at, destroyed_by, "
+                    + "destruction_batch_id) SELECT id, voucher_id, attachment_id, custodian, "
+                    + "storage_location, custody_date, custody_no, notes, created_at, "
+                    + statusExpr + ", " + voidReasonExpr + ", " + voidedByExpr + ", "
+                    + voidedAtExpr + ", " + supersedesExpr + ", " + destroyedAtExpr + ", "
+                    + destroyedByExpr + ", " + batchExpr + " FROM custody_records");
+            st.execute("DROP TABLE custody_records");
+            st.execute("ALTER TABLE custody_records_new_v13 RENAME TO custody_records");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active "
+                    + "ON custody_records(custody_no) WHERE status = 'ACTIVE'");
+            st.execute("CREATE TABLE IF NOT EXISTS custody_access_log ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "custody_id INTEGER NOT NULL REFERENCES custody_records(id), "
+                    + "accessed_by TEXT NOT NULL, "
+                    + "accessed_at TEXT NOT NULL, "
+                    + "purpose TEXT)");
+        }
+    }
+
+    /** 以 v13 定義建立 custody_records＋partial unique index＋調閱紀錄表（表缺失時）。 */
+    private static void createCustodyTablesV13(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS custody_records ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
+                    + "custodian TEXT NOT NULL, "
+                    + "storage_location TEXT NOT NULL, "
+                    + "custody_date TEXT NOT NULL, "
+                    + "custody_no TEXT NOT NULL, "
+                    + "notes TEXT, "
+                    + "created_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL DEFAULT 'ACTIVE' "
+                    + "CHECK (status IN ('ACTIVE', 'VOID', 'DESTROYED')), "
+                    + "void_reason TEXT, "
+                    + "voided_by TEXT, "
+                    + "voided_at TEXT, "
+                    + "supersedes_id INTEGER REFERENCES custody_records(id), "
+                    + "destroyed_at TEXT, "
+                    + "destroyed_by TEXT, "
+                    + "destruction_batch_id TEXT)");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_custody_no_active "
+                    + "ON custody_records(custody_no) WHERE status = 'ACTIVE'");
+            st.execute("CREATE TABLE IF NOT EXISTS custody_access_log ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "custody_id INTEGER NOT NULL REFERENCES custody_records(id), "
+                    + "accessed_by TEXT NOT NULL, "
+                    + "accessed_at TEXT NOT NULL, "
+                    + "purpose TEXT)");
+        }
+    }
+
+    /** 索引已存在但定義缺指定片段時移除（供冪等修復早期草案索引）。 */
+    private static void dropIndexIfDefinitionLacks(Connection conn, String indexName,
+                                                   String requiredFragment) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")) {
+            ps.setString(1, indexName);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String sql = rs.getString(1);
+                    if (sql == null || !sql.contains(requiredFragment)) {
+                        try (Statement st = conn.createStatement()) {
+                            st.execute("DROP INDEX IF EXISTS " + indexName);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** v13 銷毀批次／項目／證明表與 destruction_log 收納（冪等補建）。 */
+    private static void createDestructionTablesV13(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS destruction_log ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "data_type TEXT NOT NULL, "
+                    + "target_ref TEXT NOT NULL, "
+                    + "reason TEXT NOT NULL, "
+                    + "approved_by TEXT NOT NULL, "
+                    + "created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')), "
+                    + "fiscal_year INTEGER, "
+                    + "retention_years INTEGER, "
+                    + "batch_id TEXT NOT NULL DEFAULT 'LEGACY-BATCH', "
+                    + "record_date TEXT, "
+                    + "closing_completion_date TEXT, "
+                    + "status TEXT NOT NULL DEFAULT 'APPROVED_PENDING_EXECUTION')");
+            // 既有 destruction_log（服務層延遲建表）冪等補欄，比照
+            // RetentionPolicyService.ensureDestructionColumns。
+            if (!columnExists(conn, "destruction_log", "fiscal_year")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN fiscal_year INTEGER");
+            }
+            if (!columnExists(conn, "destruction_log", "retention_years")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN retention_years INTEGER");
+            }
+            if (!columnExists(conn, "destruction_log", "batch_id")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN batch_id "
+                        + "TEXT NOT NULL DEFAULT 'LEGACY-BATCH'");
+            }
+            if (!columnExists(conn, "destruction_log", "record_date")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN record_date TEXT");
+            }
+            if (!columnExists(conn, "destruction_log", "closing_completion_date")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN closing_completion_date TEXT");
+            }
+            if (!columnExists(conn, "destruction_log", "status")) {
+                st.execute("ALTER TABLE destruction_log ADD COLUMN status "
+                        + "TEXT NOT NULL DEFAULT 'APPROVED_PENDING_EXECUTION'");
+            }
+            try {
+                st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_unique_target "
+                        + "ON destruction_log (data_type, target_ref)");
+            } catch (SQLException ignored) {
+                // 既有重複資料：索引無法建立，程式層 pre-check 仍可防護
+            }
+            st.execute("CREATE TABLE IF NOT EXISTS destruction_batches ("
+                    + "id TEXT PRIMARY KEY, "
+                    + "fiscal_year INTEGER NOT NULL, "
+                    + "reason TEXT NOT NULL, "
+                    + "requested_by TEXT NOT NULL, "
+                    + "requested_at TEXT NOT NULL, "
+                    + "status TEXT NOT NULL CHECK (status IN "
+                    + "('REQUESTED', 'APPROVED', 'EXECUTED', 'PARTIALLY_EXECUTED', 'CANCELLED')), "
+                    + "approved_by TEXT, "
+                    + "approved_at TEXT, "
+                    + "executed_by TEXT, "
+                    + "executed_at TEXT, "
+                    + "backup_path TEXT, "
+                    + "backup_sha256 TEXT)");
+            st.execute("CREATE TABLE IF NOT EXISTS destruction_batch_items ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "batch_id TEXT NOT NULL REFERENCES destruction_batches(id), "
+                    + "item_key TEXT NOT NULL, "
+                    + "item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY')), "
+                    + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
+                    + "custody_id INTEGER REFERENCES custody_records(id), "
+                    + "voucher_id INTEGER REFERENCES vouchers(id), "
+                    + "voucher_date TEXT, "
+                    + "custody_no TEXT, "
+                    + "file_name TEXT, "
+                    + "stored_path TEXT, "
+                    + "sha256_hex TEXT, "
+                    + "status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN "
+                    + "('PENDING', 'DESTROYED', 'FAILED', 'CANCELLED')), "
+                    + "error_message TEXT, "
+                    + "destroyed_at TEXT, "
+                    + "UNIQUE (batch_id, item_key))");
+            // 未結項目唯一索引須限定 item_type：保管項目亦帶 attachment_id
+            // 對應關係，不得與附件項目互斥。早期 v13 草案索引缺 item_type
+            // 條件者先移除再重建（冪等修復）。
+            dropIndexIfDefinitionLacks(conn, "idx_destruction_item_attachment_open", "item_type");
+            dropIndexIfDefinitionLacks(conn, "idx_destruction_item_custody_open", "item_type");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_attachment_open "
+                    + "ON destruction_batch_items(attachment_id) "
+                    + "WHERE item_type = 'ATTACHMENT' AND attachment_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_custody_open "
+                    + "ON destruction_batch_items(custody_id) "
+                    + "WHERE item_type = 'CUSTODY' AND custody_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE TABLE IF NOT EXISTS destruction_certificates ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "batch_id TEXT NOT NULL REFERENCES destruction_batches(id), "
+                    + "fiscal_year INTEGER NOT NULL, "
+                    + "requested_by TEXT NOT NULL, "
+                    + "approved_by TEXT NOT NULL, "
+                    + "executed_by TEXT NOT NULL, "
+                    + "executed_at TEXT NOT NULL, "
+                    + "backup_path TEXT, "
+                    + "backup_sha256 TEXT, "
+                    + "result_status TEXT NOT NULL CHECK (result_status IN "
+                    + "('EXECUTED', 'PARTIALLY_EXECUTED')), "
+                    + "destroyed_count INTEGER NOT NULL, "
+                    + "failed_count INTEGER NOT NULL, "
+                    + "details TEXT NOT NULL, "
+                    + "prev_hash TEXT NOT NULL DEFAULT 'GENESIS', "
+                    + "hash TEXT NOT NULL DEFAULT '')");
+            st.execute("CREATE TRIGGER IF NOT EXISTS trg_destruction_cert_immutable_update "
+                    + "BEFORE UPDATE ON destruction_certificates "
+                    + "BEGIN SELECT RAISE(ABORT, '銷毀證明為唯讀，禁止修改'); END");
+            st.execute("CREATE TRIGGER IF NOT EXISTS trg_destruction_cert_immutable_delete "
+                    + "BEFORE DELETE ON destruction_certificates "
+                    + "BEGIN SELECT RAISE(ABORT, '銷毀證明為唯讀，禁止刪除'); END");
         }
     }
 

@@ -8,6 +8,7 @@ import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.model.FiscalPeriod;
 import com.ledger.model.OperatorRole;
 import com.ledger.service.ClosingService;
+import com.ledger.service.DestructionExecutionService;
 import com.ledger.service.OpeningBalanceService;
 import com.ledger.service.RetentionPolicyService;
 import com.ledger.service.YearEndClosingService;
@@ -20,8 +21,10 @@ import javafx.scene.control.DatePicker;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextArea;
 import javafx.scene.control.TextInputDialog;
 
+import java.nio.file.Paths;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.List;
@@ -43,6 +46,7 @@ private ClosingService closingService;
 private YearEndClosingService yearEndClosingService;
 private OpeningBalanceService openingBalanceService;
 private RetentionPolicyService retentionService;
+private DestructionExecutionService destructionService;
 
 public void setHost(TabHost host) {
 this.host = host;
@@ -56,6 +60,7 @@ closingService = new ClosingService(periodDao, auditDao);
 yearEndClosingService = new YearEndClosingService();
 openingBalanceService = new OpeningBalanceService();
 retentionService = new RetentionPolicyService();
+destructionService = new DestructionExecutionService();
 initPeriodColumns();
 }
 
@@ -428,5 +433,260 @@ host.showError("期初失敗", ex.getMessage());
                 host.showError("查詢失敗", e.getMessage());
             }
         });
+    }
+
+    // ------------------------------------------------------------------
+    // 保存期限屆滿實際銷毀（J 批，DestructionExecutionService 雙人批次）。
+    //
+    // 權限：UI 不另設角色檢查，僅傳目前登入操作人，由服務層強制
+    // CHECKER 且申請≠核准；非 CHECKER／同一人核准時服務層拋
+    // BusinessException，UI 以錯誤對話框呈現。銷毀範圍僅附件檔案與
+    // 保管索引對應關係，傳票列與分錄列保留；執行前自動加密備份，
+    // 執行後寫入不可變銷毀證明。系統僅一位 CHECKER 時無法完成核准，
+    // 須另建第二位 CHECKER 帳號，不開後門。
+    // ------------------------------------------------------------------
+
+    /** 以可捲動文字區呈現清單並要求確認（銷毀前清單與不可逆警告）。 */
+    private boolean confirmWithText(String title, String header, String body) {
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
+        alert.setTitle(title);
+        alert.setHeaderText(header);
+        TextArea area = new TextArea(body);
+        area.setEditable(false);
+        area.setWrapText(true);
+        area.setPrefRowCount(16);
+        area.setPrefColumnCount(90);
+        alert.getDialogPane().setContent(area);
+        Optional<ButtonType> res = alert.showAndWait();
+        return res.isPresent() && res.get() == ButtonType.OK;
+    }
+
+    private String formatDestructionItems(
+            java.util.List<DestructionExecutionService.DestructionItem> items) {
+        StringBuilder sb = new StringBuilder();
+        for (var item : items) {
+            if ("ATTACHMENT".equals(item.itemType())) {
+                sb.append(String.format("[附件] #%d 傳票 %s（%s）檔案 %s%n    SHA-256: %s 狀態: %s%n",
+                        item.attachmentId(), item.voucherId(), item.voucherDate(),
+                        item.fileName(), item.sha256Hex(), item.status()));
+            } else {
+                sb.append(String.format("[保管] #%d 編號 %s 傳票 %s 附件 %s 狀態: %s%n",
+                        item.custodyId(), item.custodyNo(), item.voucherId(),
+                        item.attachmentId(), item.status()));
+            }
+            if (item.errorMessage() != null) {
+                sb.append("    備註: ").append(item.errorMessage()).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 詢問銷毀批次編號（預填第一筆符合狀態者；無符合批次時提示並回傳 empty）。 */
+    private Optional<String> askDestructionBatchId(String title, String... statuses) {
+        var batches = destructionService.listBatches().stream()
+                .filter(b -> java.util.Arrays.asList(statuses).contains(b.status()))
+                .toList();
+        if (batches.isEmpty()) {
+            host.showInfo(title, "目前無符合狀態（" + String.join("／", statuses) + "）的銷毀批次。");
+            return Optional.empty();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (var b : batches) {
+            sb.append(String.format("%s 年度 %d 狀態 %s 申請人 %s%n",
+                    b.id(), b.fiscalYear(), b.status(), b.requestedBy()));
+        }
+        TextInputDialog dlg = new TextInputDialog(batches.get(0).id());
+        dlg.setTitle(title);
+        dlg.setHeaderText(sb.toString());
+        dlg.setContentText("批次編號：");
+        Optional<String> input = dlg.showAndWait();
+        if (input.isEmpty() || input.get().trim().isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(input.get().trim());
+    }
+
+    /** 申請銷毀：預覽清單＋不可逆警告確認後，填理由建立 REQUESTED 批次。 */
+    @FXML
+    public void onRequestDestruction() {
+        askFiscalYear("申請銷毀", "保存期限屆滿銷毀申請（僅會計師 CHECKER；核准須為另一位 CHECKER）")
+                .ifPresent(year -> {
+                    try {
+                        var preview = destructionService.previewDestructionScope(
+                                year, currentOperator());
+                        String body = "將銷毀以下 " + preview.size() + " 項（附件檔案覆寫後刪除、"
+                                + "保管索引標記已銷毀；傳票列與分錄列保留不動）：\n\n"
+                                + formatDestructionItems(preview)
+                                + "\n注意：銷毀不可逆。申請後須由另一位 CHECKER 核准，"
+                                + "執行前系統將自動加密備份並寫入銷毀證明。\n"
+                                + "外部未了結事項（訴訟、稅務查核等）請先人工確認不存在。";
+                        if (!confirmWithText("申請銷毀", year + " 年度銷毀清單確認", body)) {
+                            host.showWarn("已取消", "未提出銷毀申請");
+                            return;
+                        }
+                        TextInputDialog reasonDlg = new TextInputDialog();
+                        reasonDlg.setTitle("申請銷毀");
+                        reasonDlg.setHeaderText("銷毀原因（必填，將寫入審計與銷毀證明）");
+                        reasonDlg.setContentText("原因：");
+                        reasonDlg.showAndWait().ifPresent(reason -> {
+                            if (reason.trim().isEmpty()) {
+                                host.showWarn("已取消", "銷毀申請必須填寫原因");
+                                return;
+                            }
+                            try {
+                                var batch = destructionService.requestDestruction(
+                                        year, reason.trim(), currentOperator());
+                                host.showInfo("申請已建立",
+                                        String.format("銷毀批次 %s 已建立（狀態 %s，申請人 %s）。%n"
+                                                        + "請由另一位 CHECKER 核准後再執行。",
+                                                batch.id(), batch.status(), batch.requestedBy()));
+                                host.refreshAudits();
+                            } catch (Exception e) {
+                                host.showError("申請失敗", e.getMessage());
+                            }
+                        });
+                    } catch (Exception e) {
+                        host.showError("申請失敗", e.getMessage());
+                    }
+                });
+    }
+
+    /** 核准銷毀：呈現批次清單確認後核准（申請≠核准，服務層強制）。 */
+    @FXML
+    public void onApproveDestruction() {
+        try {
+            askDestructionBatchId("核准銷毀", DestructionExecutionService.STATUS_REQUESTED)
+                    .ifPresent(batchId -> {
+                        try {
+                            var batch = destructionService.getBatch(batchId);
+                            String body = String.format(
+                                    "批次 %s 年度 %d 申請人 %s 申請時間 %s%n原因：%s%n%n",
+                                    batch.id(), batch.fiscalYear(), batch.requestedBy(),
+                                    batch.requestedAt(), batch.reason())
+                                    + formatDestructionItems(destructionService.listItems(batchId))
+                                    + "\n核准後即可執行銷毀（不可逆）。申請人不得核准自己的申請。";
+                            if (!confirmWithText("核准銷毀", "確認核准此銷毀批次", body)) {
+                                host.showWarn("已取消", "未核准銷毀批次");
+                                return;
+                            }
+                            var approved = destructionService.approveDestruction(
+                                    batchId, currentOperator());
+                            host.showInfo("核准完成",
+                                    String.format("銷毀批次 %s 已核准（核准人 %s），可執行銷毀。",
+                                            approved.id(), approved.approvedBy()));
+                            host.refreshAudits();
+                        } catch (Exception e) {
+                            host.showError("核准失敗", e.getMessage());
+                        }
+                    });
+        } catch (Exception e) {
+            host.showError("核准失敗", e.getMessage());
+        }
+    }
+
+    /** 執行銷毀：清單＋不可逆警告確認後執行（執行前自動加密備份）。 */
+    @FXML
+    public void onExecuteDestruction() {
+        try {
+            askDestructionBatchId("執行銷毀",
+                    DestructionExecutionService.STATUS_APPROVED,
+                    DestructionExecutionService.STATUS_PARTIALLY_EXECUTED)
+                    .ifPresent(batchId -> {
+                        try {
+                            var batch = destructionService.getBatch(batchId);
+                            String body = String.format(
+                                    "批次 %s 年度 %d 申請人 %s 核准人 %s 狀態 %s%n%n",
+                                    batch.id(), batch.fiscalYear(), batch.requestedBy(),
+                                    batch.approvedBy(), batch.status())
+                                    + formatDestructionItems(destructionService.listItems(batchId))
+                                    + "\n警告：執行後附件檔案將覆寫刪除、保管索引標記已銷毀，"
+                                    + "不可逆。執行前系統將自動加密備份，備份失敗即中止銷毀。"
+                                    + "部分失敗時將如實呈現，可修復後重跑未銷毀項。";
+                            if (!confirmWithText("執行銷毀", "確認執行銷毀（不可逆）", body)) {
+                                host.showWarn("已取消", "未執行銷毀");
+                                return;
+                            }
+                            var result = destructionService.executeDestruction(batchId,
+                                    currentOperator(),
+                                    Paths.get(DbManager.getCurrentDbPath()),
+                                    Paths.get("backup"));
+                            StringBuilder sb = new StringBuilder(String.format(
+                                    "批次 %s 結果：%s%n本次銷毀 %d 項，失敗 %d 項，累計已銷毀 %d 項%n"
+                                            + "執行前備份：%s%n銷毀證明編號：%s%n%n",
+                                    result.batchId(), result.status(), result.destroyedThisRun(),
+                                    result.failedCount(), result.totalDestroyed(),
+                                    result.backupPath(), result.certificateId()));
+                            sb.append(formatDestructionItems(result.items()));
+                            host.showInfo("銷毀執行結果", sb.toString());
+                            host.refreshAudits();
+                        } catch (Exception e) {
+                            host.showError("執行失敗", e.getMessage());
+                        }
+                    });
+        } catch (Exception e) {
+            host.showError("執行失敗", e.getMessage());
+        }
+    }
+
+    /** 取消未完成銷毀批次（申請人或核准人，理由必填）。 */
+    @FXML
+    public void onCancelDestruction() {
+        try {
+            askDestructionBatchId("取消銷毀批次",
+                    DestructionExecutionService.STATUS_REQUESTED,
+                    DestructionExecutionService.STATUS_APPROVED,
+                    DestructionExecutionService.STATUS_PARTIALLY_EXECUTED)
+                    .ifPresent(batchId -> {
+                        TextInputDialog reasonDlg = new TextInputDialog();
+                        reasonDlg.setTitle("取消銷毀批次");
+                        reasonDlg.setHeaderText("取消原因（必填）");
+                        reasonDlg.setContentText("原因：");
+                        reasonDlg.showAndWait().ifPresent(reason -> {
+                            if (reason.trim().isEmpty()) {
+                                host.showWarn("已取消", "取消銷毀批次必須填寫原因");
+                                return;
+                            }
+                            try {
+                                var cancelled = destructionService.cancelDestruction(
+                                        batchId, reason.trim(), currentOperator());
+                                host.showInfo("已取消",
+                                        "銷毀批次 " + cancelled.id() + " 已取消，未銷毀項目已釋放。");
+                                host.refreshAudits();
+                            } catch (Exception e) {
+                                host.showError("取消失敗", e.getMessage());
+                            }
+                        });
+                    });
+        } catch (Exception e) {
+            host.showError("取消失敗", e.getMessage());
+        }
+    }
+
+    /** 查看銷毀批次與銷毀證明清單。 */
+    @FXML
+    public void onListDestructionBatches() {
+        try {
+            var batches = destructionService.listBatches();
+            if (batches.isEmpty()) {
+                host.showInfo("銷毀批次／證明", "尚無銷毀批次。");
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (var b : batches) {
+                sb.append(String.format("%s 年度 %d 狀態 %s 申請 %s／核准 %s／執行 %s%n"
+                                + "    備份：%s%n",
+                        b.id(), b.fiscalYear(), b.status(), b.requestedBy(),
+                        b.approvedBy(), b.executedBy(), b.backupPath()));
+                for (var cert : destructionService.listCertificates(b.id())) {
+                    sb.append(String.format("    證明 #%d %s 執行 %s（%s）銷毀 %d 項／失敗 %d 項 備份 SHA-256 %s%n",
+                            cert.id(), cert.resultStatus(), cert.executedBy(),
+                            cert.executedAt(), cert.destroyedCount(), cert.failedCount(),
+                            cert.backupSha256()));
+                }
+            }
+            host.showInfo("銷毀批次／證明", sb.toString());
+        } catch (Exception e) {
+            host.showError("查詢失敗", e.getMessage());
+        }
     }
 }

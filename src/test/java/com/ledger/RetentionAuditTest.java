@@ -541,9 +541,10 @@ public class RetentionAuditTest {
     // ---------- 6. 附件保留連動 ----------
 
     @Test
-    @DisplayName("C18: 已過帳附件二參數刪除被拒；屆滿後 CHECKER 核准銷毀成功（須先登記實際完成日），未屆滿拒絕")
+    @DisplayName("C18: 已過帳附件二參數刪除被拒；屆滿後單人三參數銷毀被封堵並導向雙人批次（J 批），未屆滿拒絕")
     void testC18_AttachmentRetentionGate() throws Exception {
-        // 2020 年度：已過帳、期間全結、已屆滿、已登記實際完成日 → 核准銷毀成功。
+        // 2020 年度：已過帳、期間全結、已屆滿、已登記實際完成日；
+        // J 批起單人三參數路徑封堵實際刪除，實際銷毀改走雙人批次流程。
         Voucher old = postedVoucher("2020-06-01", "舊附件保留測試");
         closeYear(2020);
         // P0-05 拒絕制：未登錄實際決算完成日的年度一律拒絕核准，故先登記 2020 年度實際完成日。
@@ -557,10 +558,15 @@ public class RetentionAuditTest {
         }
         assertThrows(BusinessException.class, () ->
                 attachmentService.deleteAttachment(attOld.id(), "Bob"));
-        attachmentService.deleteAttachment(attOld.id(), "Bob", "保存年限屆滿銷毀");
-        assertTrue(attachmentService.listByVoucher(old.id()).isEmpty());
-        assertFalse(Files.exists(Paths.get(attOld.storedPath())));
-        assertEquals(1, countDestructionLogSafe());
+        BusinessException blocked = assertThrows(BusinessException.class, () ->
+                attachmentService.deleteAttachment(attOld.id(), "Bob", "保存年限屆滿銷毀"));
+        assertTrue(blocked.getMessage().contains("單人核准銷毀已停用"), blocked.getMessage());
+        assertTrue(blocked.getMessage().contains("雙人批次流程"), blocked.getMessage());
+        assertEquals(1, attachmentService.listByVoucher(old.id()).size(),
+                "單人路徑不得刪除附件紀錄列");
+        assertTrue(Files.exists(Paths.get(attOld.storedPath())), "單人路徑不得刪除附件檔案");
+        assertEquals(0, countDestructionLogSafe(), "單人路徑不得建立銷毀核准紀錄");
+        assertTrue(countAuditAction("DESTROY_DENIED") >= 1, "封堵須寫 DESTROY_DENIED 審計");
 
         // 2025 年度：已過帳、期間全結、但未屆滿（須至 2031）→ 核准銷毀亦拒絕。
         Voucher recent = postedVoucher("2025-06-01", "新附件保留測試");
@@ -593,7 +599,7 @@ public class RetentionAuditTest {
     }
 
     @Test
-    @DisplayName("C21: 草稿附件三參數核准銷毀亦受保存閘門（D 批統一）——未屆滿拒絕、未登記決算日拒絕、屆滿且已登記可銷毀")
+    @DisplayName("C21: 草稿附件三參數銷毀亦受保存閘門（D 批統一）——未屆滿拒絕、未登記決算日拒絕、屆滿且已登記仍封堵單人刪除並導向雙人批次（J 批）")
     void testC21_DraftAttachmentDestructionGate() throws Exception {
         // 未屆滿：2025 年度草稿（保存須至 2031）→ 核准銷毀拒絕，附件保留。
         Voucher recentDraft = draftVoucher("2025-06-01", "草稿附件核准銷毀測試-未屆滿");
@@ -625,7 +631,8 @@ public class RetentionAuditTest {
 
         // 已屆滿且已登記：先登記 2018 年度實際決算完成日（2019-05-01，
         // 保存 5 年至 2024-05-01 已屆滿；登記時該年度不得有未過帳草稿，
-        // 故先登記再建草稿），草稿附件核准銷毀成功並留 destruction_log。
+        // 故先登記再建草稿）。J 批起單人三參數路徑封堵實際刪除，
+        // 附件與檔案保留、不建立 destruction_log。
         retentionService.recordAnnualClosingCompletion(2018, LocalDate.of(2019, 5, 1), "Bob");
         Voucher expiredDraft = draftVoucher("2018-06-01", "草稿附件核准銷毀測試-已屆滿");
         Path srcExpired = tempFile(".pdf", "屆滿草稿附件".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -635,17 +642,20 @@ public class RetentionAuditTest {
         } finally {
             Files.deleteIfExists(srcExpired);
         }
-        attachmentService.deleteAttachment(attExpired.id(), "Bob", "保存年限屆滿銷毀草稿附件");
-        assertTrue(attachmentService.listByVoucher(expiredDraft.id()).isEmpty());
-        assertFalse(Files.exists(Paths.get(attExpired.storedPath())));
-        assertEquals(1, countDestructionLogSafe());
+        BusinessException blocked = assertThrows(BusinessException.class, () ->
+                attachmentService.deleteAttachment(attExpired.id(), "Bob", "保存年限屆滿銷毀草稿附件"));
+        assertTrue(blocked.getMessage().contains("單人核准銷毀已停用"), blocked.getMessage());
+        assertEquals(1, attachmentService.listByVoucher(expiredDraft.id()).size());
+        assertTrue(Files.exists(Paths.get(attExpired.storedPath())));
+        assertEquals(0, countDestructionLogSafe());
+        assertTrue(countAuditAction("DESTROY_DENIED") >= 1);
     }
 
     @Test
-    @DisplayName("C20: 遷移後 schema_version 為 12（v12），且新欄位存在")
+    @DisplayName("C20: 遷移後 schema_version 為 13（v13），且新欄位存在")
     void testC20_SchemaVersion4() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(12, DbManager.getSchemaVersion(conn));
+            assertEquals(13, DbManager.getSchemaVersion(conn));
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("PRAGMA table_info(audit_log)")) {
                 boolean hasPrev = false, hasHash = false;

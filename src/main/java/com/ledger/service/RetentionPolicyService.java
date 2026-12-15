@@ -46,10 +46,12 @@ import java.util.regex.Pattern;
  *   <li><b>銷毀核准四要件</b>：年限屆滿、未了結＝否、該年度已登記實際決算完成日、核准人為 CHECKER（會計師／審核人）
  *       且理由非空。任一要件不符即拒絕，不寫入 destruction_log；
  *       拒絕時另寫一筆 {@code DESTROY_DENIED} 審計日誌（盡力而為，失敗不掩蓋原錯誤）。</li>
- *   <li><b>銷毀本身</b>：本服務只做「核准紀錄」，不實際刪除任何業務資料。
- *       實際刪除的程式路徑（見 {@link #isEligibleForDestruction} 說明）必須先呼叫
- *       {@link #requireEligibleForDestruction} 通過後才可執行；已過帳憑證另受
- *       資料庫 trigger（禁止刪除／修改）保護，只能以紅字沖銷更正。</li>
+ *   <li><b>銷毀本身</b>：本服務做「核准紀錄」與閘門判定，不實際刪除業務資料。
+ *       實際銷毀（J 批，schema v13）由 DestructionExecutionService 執行：
+ *       雙人核准（申請≠核准）、執行前自動加密備份、僅刪附件檔案與保管
+ *       索引對應（標記 DESTROYED 留痕，傳票／分錄列保留），申請／核准／
+ *       執行三時點皆以 {@link #requireDestructionGateForYear} 重新驗證閘門；
+ *       已過帳憑證另受資料庫 trigger（禁止刪除／修改）保護，只能以紅字沖銷更正。</li>
  * </ul>
  *
  * <p>程式內刪除／銷毀路徑盤點（2026-12-10）：</p>
@@ -58,7 +60,8 @@ import java.util.regex.Pattern;
  *       非第 38 條所稱已成立之憑證），且由 VoucherService.deleteDraft 限定 MAKER
  *       與 DRAFT 狀態，已過帳憑證另有 trigger 攔截。非保留紀錄之銷毀。</li>
  *   <li>{@code AttachmentService.deleteAttachment} — DRAFT 傳票附件可直接刪；
- *       已過帳傳票附件須走核准銷毀 overload（CHECKER＋理由＋本服務閘門）。</li>
+ *       三參數核准銷毀 overload（J 批起封堵單人實際刪除，僅做閘門檢查後
+ *       導向 DestructionExecutionService 雙人批次流程）。</li>
  *   <li>其餘 DELETE 皆為同一筆草稿更新時重建分錄（VoucherDao.updateDraft 內的
  *       voucher_entries 重建），非紀錄銷毀。</li>
  * </ul>
@@ -786,6 +789,74 @@ public class RetentionPolicyService {
     /** 便利 overload：以今日為 asOf、由 DB 判定未了結。 */
     public void requireEligibleForDestruction(String dataType, String targetRef, int fiscalYear) {
         requireEligibleForDestruction(dataType, fiscalYear, LocalDate.now(), isUnsettled(dataType, targetRef));
+    }
+
+    /**
+     * 年度實際銷毀閘門（J 批，共用 Connection 版本）：申請、核准、執行
+     * 三個時點皆須重新驗證，任一不符即拋 BusinessException（呼叫端負責
+     * 寫 DESTROY_DENIED 審計，見 {@link #logDestructionDenied}）。
+     *
+     * <p>檢查順序與既有閘門一致：未了結 → 年限屆滿 → 實際完成日登記。
+     * 未了結含：該年度未完成年結狀態、未過帳草稿傳票、任一月份期間
+     * 未結帳（或該年度無期間紀錄）、指向該年度傳票的 DRAFT 紅字沖銷。
+     * 年限以憑證 5 年計（附件／保管索引屬原始憑證，商業會計法第 38 條），
+     * 自已登記實際決算完成日起算、翌日起合格；未登記者以預設次年
+     * 6 月 30 日判斷是否屆滿，未屆滿先以年限拒絕，已屆滿則以未登記
+     * 實際完成日拒絕（P0-05 拒絕制，不以預設值起算核准）。</p>
+     *
+     * <p>外部未了結事項（訴訟、稅務查核等）無系統內狀態可查，仍須由
+     * 申請／核准 CHECKER 人工確認，本方法不宣稱能自動偵測。</p>
+     */
+    public void requireDestructionGateForYear(Connection conn, int fiscalYear, LocalDate asOf)
+            throws SQLException {
+        if (asOf == null) {
+            throw new BusinessException("asOf 不可為空");
+        }
+        ensureTables(conn);
+        boolean unsettled = hasUnsettledMattersForYear(conn, fiscalYear)
+                || isYearUnsettled(conn, fiscalYear)
+                || hasDraftReversalForYear(conn, fiscalYear);
+        if (unsettled) {
+            throw new BusinessException("未了結事項不得銷毀（商業會計法第 38 條但書）："
+                    + "會計年度 " + fiscalYear + " 尚有未了結事項"
+                    + "（未結帳期間、未過帳草稿、未完成年結或沖銷未完成）");
+        }
+        LocalDate registered = getAnnualClosingCompletionDate(conn, fiscalYear);
+        LocalDate closingForExpiry = registered != null
+                ? registered
+                : RetentionPolicy.closingCompletionDateDefault(fiscalYear);
+        if (!RetentionPolicy.DEFAULT.isEligible("VOUCHER", fiscalYear, closingForExpiry, asOf)) {
+            LocalDate expiry = RetentionPolicy.DEFAULT.expiryDate("VOUCHER", fiscalYear, closingForExpiry);
+            throw new BusinessException("未達法定保存年限，不得銷毀（商業會計法第 38 條）："
+                    + "VOUCHER／會計年度 " + fiscalYear + " 之保存期限至 "
+                    + expiry + "，須於 " + expiry.plusDays(1) + "（含）之後方可銷毀");
+        }
+        if (registered == null) {
+            throw new BusinessException("拒絕銷毀：會計年度 " + fiscalYear
+                    + " 尚未登記實際決算完成日，須先登記實際決算完成日後再申請銷毀"
+                    + "（商業會計法第 38 條：保存年限自年度決算程序辦理終了之日起算）");
+        }
+    }
+
+    /** 指向該年度傳票的 DRAFT 紅字沖銷是否存在（沖銷未完成＝未了結）。 */
+    private static boolean hasDraftReversalForYear(Connection conn, int fiscalYear) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 1 FROM vouchers r JOIN vouchers o ON o.id = r.reversed_id "
+                + "WHERE r.status = 'DRAFT' AND substr(o.voucher_date, 1, 4) = ? LIMIT 1")) {
+            ps.setString(1, String.valueOf(fiscalYear));
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /**
+     * 銷毀拒絕審計（J 批公開入口）：盡力寫一筆 DESTROY_DENIED，
+     * 寫入失敗不掩蓋原本的拒絕原因（與核心／批次 overload 一致）。
+     */
+    public void logDestructionDenied(String dataType, String targetRef,
+                                     String operator, String errorMsg) {
+        logDenied(dataType, targetRef, operator, errorMsg);
     }
 
     /**
