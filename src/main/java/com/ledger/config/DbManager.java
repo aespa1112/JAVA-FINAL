@@ -67,7 +67,7 @@ import com.ledger.dao.AuditDao;
  *       備份租賃（kind=BACKUP）豁免逾時回收（計入上限），避免長備份／演練
  *       中途斷連。唯讀身分探測 {@link #readInternalClientIdReadOnly} 不納入
  *       記帳（理由見該方法說明）。</li>
- *   <li>遷移：schema v13；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v14；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -85,7 +85,7 @@ import com.ledger.dao.AuditDao;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 13;
+    public static final int CURRENT_SCHEMA_VERSION = 14;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -1122,18 +1122,19 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v13，含全部
-            // v9／v10／v11／v12／v13 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v14，含全部
+            // v9／v10／v11／v12／v13／v14 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10／v11／v12／v13 物件，此六遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11／v12／v13／v14 物件，此七遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
             migrateToV11(conn);
             migrateToV12(conn);
             migrateToV13(conn);
+            migrateToV14(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -1203,6 +1204,9 @@ public final class DbManager {
                 }
                 if (version < 13) {
                     migrateToV13(conn);
+                }
+                if (version < 14) {
+                    migrateToV14(conn);
                 }
                 if (toggleForeignKeys) {
                     assertForeignKeyCheck(conn);
@@ -2425,6 +2429,55 @@ public final class DbManager {
             if (manageTransaction) {
                 conn.setAutoCommit(originAutoCommit);
                 setForeignKeys(conn, originForeignKeys);
+            }
+        }
+    }
+
+    /**
+     * 遷移至 v14（簽名圖檔 K 批，MIGRATION-v14-signature-images.sql
+     * 的 Java 對等執行器，冪等）。
+     *
+     * <p>內容：新建 user_signatures（每位使用者簽名圖檔版本，更換保留
+     * 舊版、版本號遞增，列不可 UPDATE／DELETE）與 vouchers 制單／審核
+     * 簽名快照欄位（簽名版本識別＋圖檔 SHA-256；制單於建立草稿時、
+     * 審核於過帳時由 VoucherService 在同一交易內快照）。舊傳票快照
+     * 維持 NULL（未設定），不臆測簽名；第三簽維持文字歷程。只含加法，
+     * 不移除、不弱化任何既有觸發器（已過帳快照受 trg_voucher_no_update
+     * 全面保護）。簽名圖檔為內部簽核圖檔，不是政府 CA 電子簽章。</p>
+     *
+     * <p>執行方式與 {@link #migrateToV11} 相同：讀取 classpath 資源
+     * {@code /sql/MIGRATION-v14-signature-images.sql} 逐句執行，ALTER
+     * 句先以 PRAGMA table_info 檢查、欄位已存在時跳過，新表／索引／
+     * 觸發器以 IF NOT EXISTS 補建。由 {@link #migrateSchema} 在 v14
+     * 升級交易內呼叫；亦可單獨呼叫（自行管理交易）。</p>
+     */
+    public static void migrateToV14(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            List<String> statements = loadMigrationStatements("/sql/MIGRATION-v14-signature-images.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (isRedundantAddColumn(conn, sql)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v14 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
             }
         }
     }

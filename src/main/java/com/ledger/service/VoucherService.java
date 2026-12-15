@@ -282,7 +282,7 @@ public class VoucherService implements VoucherCommandService {
                 voucherDate.trim(), date.plusMonths(2)));
     }
 
-    // ---- 簽核紀錄（voucher_signatures；不做影像簽名） ----
+    // ---- 簽核紀錄（voucher_signatures 文字歷程；簽名圖檔見 SignatureImageService） ----
 
     private void ensureSignatureTable(Connection conn) throws SQLException {
         try (java.sql.Statement st = conn.createStatement()) {
@@ -557,6 +557,13 @@ public class VoucherService implements VoucherCommandService {
             companyNameSnapshot = "";
         }
         companyNameSnapshot = companyNameSnapshot.trim();
+        // K 批：制單者簽名圖檔快照——建立草稿當下（同一交易內）快照
+        // 制單者目前簽名版本識別＋SHA-256；未設定簽名時留空、不阻斷
+        // 建立。所有建立路徑（一般／調整／年結／期初／沖銷草稿）皆經
+        // 本方法，快照行為一致；沖銷草稿制單人為原傳票制單人，快照其
+        // 目前簽名（比照一般傳票）。審核者快照於過帳時寫入（見 post）。
+        SignatureImageService.SignatureSnapshot preparerSignature =
+                SignatureImageService.currentSnapshot(conn, preparer.trim());
         Voucher draft = new Voucher(
                 null,
                 period.id(),
@@ -568,6 +575,12 @@ public class VoucherService implements VoucherCommandService {
                 "NORMAL",
                 "DRAFT",
                 preparer.trim(),
+                null,
+                preparerSignature.signatureId(),
+                preparerSignature.version(),
+                preparerSignature.sha256Hex(),
+                null,
+                null,
                 null,
                 reversedId,
                 null,
@@ -751,7 +764,16 @@ public class VoucherService implements VoucherCommandService {
             }
 
             voucherDao.lockAndCheckDraft(conn, voucherId);
-            voucherDao.markPosted(conn, voucherId, normReviewer);
+            // K 批：審核者簽名圖檔快照——過帳當下（同一交易內）快照
+            // 審核者目前簽名版本識別＋SHA-256，與狀態轉 POSTED 同一
+            // UPDATE 寫入，不事後改已過帳傳票；未設定簽名時留空、
+            // 不阻斷過帳。所有過帳路徑（一般／調整／年結／反結／期初／
+            // 沖銷）皆經本方法，快照行為一致。第三簽維持文字歷程。
+            SignatureImageService.SignatureSnapshot reviewerSignature =
+                    SignatureImageService.currentSnapshot(conn, normReviewer);
+            voucherDao.markPosted(conn, voucherId, normReviewer,
+                    reviewerSignature.signatureId(), reviewerSignature.version(),
+                    reviewerSignature.sha256Hex());
             auditDao.log(conn, "POST", "vouchers", voucherId, normReviewer, "DRAFT", "POSTED");
 
             // P0-01 簽核紀錄：過帳時自動記錄制單人（PREPARER）與審核人（REVIEWER）。
@@ -896,6 +918,8 @@ public class VoucherService implements VoucherCommandService {
                     updatedVoucherNo = voucherDao.generateNextVoucherNo(conn, targetPeriod.id(), year, month);
                 }
 
+                // 草稿修改保留建立時公司名稱快照與制單者簽名快照
+                // （快照時點為建立草稿當下，修改不重新快照）。
                 Voucher updated = new Voucher(
                         voucherId,
                         targetPeriod.id(),
@@ -907,6 +931,12 @@ public class VoucherService implements VoucherCommandService {
                         origin.voucherType(),
                         "DRAFT",
                         origin.preparer(),
+                        null,
+                        origin.preparerSignatureId(),
+                        origin.preparerSignatureVersion(),
+                        origin.preparerSignatureSha256(),
+                        null,
+                        null,
                         null,
                         origin.reversedId(),
                         origin.createdAt(),

@@ -11,8 +11,11 @@ import java.util.Optional;
 public class VoucherDao {
 
     public Voucher create(Connection conn, Voucher v, List<VoucherEntry> entries) throws SQLException {
-        String sql = "INSERT INTO vouchers (period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, reversed_id) " +
-                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        // v14：制單者簽名圖檔快照於建立草稿時一併寫入（未設定為 NULL）；
+        // 審核者快照於過帳時由 markPosted 寫入，建立時不帶入。
+        String sql = "INSERT INTO vouchers (period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, " +
+                     "preparer_signature_id, preparer_signature_version, preparer_signature_sha256, reversed_id) " +
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         long voucherId;
         try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setLong(1, v.periodId());
@@ -25,10 +28,13 @@ public class VoucherDao {
             ps.setString(8, v.status() == null ? "DRAFT" : v.status());
             ps.setString(9, v.preparer());
             ps.setString(10, v.reviewer());
+            setNullableLong(ps, 11, v.preparerSignatureId());
+            setNullableInt(ps, 12, v.preparerSignatureVersion());
+            ps.setString(13, v.preparerSignatureSha256());
             if (v.reversedId() != null) {
-                ps.setLong(11, v.reversedId());
+                ps.setLong(14, v.reversedId());
             } else {
-                ps.setNull(11, Types.INTEGER);
+                ps.setNull(14, Types.INTEGER);
             }
             ps.executeUpdate();
             try (ResultSet keys = ps.getGeneratedKeys()) {
@@ -74,7 +80,7 @@ public class VoucherDao {
     }
 
     public Optional<Voucher> findById(Connection conn, long id) throws SQLException {
-        String sql = "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, reversed_id, created_at, posted_at " +
+        String sql = "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, preparer_signature_id, preparer_signature_version, preparer_signature_sha256, reviewer_signature_id, reviewer_signature_version, reviewer_signature_sha256, reversed_id, created_at, posted_at " +
                      "FROM vouchers WHERE id = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, id);
@@ -199,16 +205,49 @@ public class VoucherDao {
         }
     }
 
+    /** 過帳（無審核者簽名快照版，相容舊呼叫端；正式路徑用含快照版）。 */
     public void markPosted(Connection conn, long voucherId, String reviewer) throws SQLException {
-        String sql = "UPDATE vouchers SET status = 'POSTED', reviewer = ?, posted_at = datetime('now','localtime') " +
+        markPosted(conn, voucherId, reviewer, null, null, null);
+    }
+
+    /**
+     * 過帳並寫入審核者簽名圖檔快照（v14）：快照欄位與狀態轉 POSTED
+     * 在同一 UPDATE、同一交易內完成，不事後改已過帳傳票（已過帳後受
+     * trg_voucher_no_update 全面保護）。審核者未設定簽名圖檔時三欄
+     * 皆為 NULL，不阻斷過帳。
+     */
+    public void markPosted(Connection conn, long voucherId, String reviewer,
+                           Long reviewerSignatureId, Integer reviewerSignatureVersion,
+                           String reviewerSignatureSha256) throws SQLException {
+        String sql = "UPDATE vouchers SET status = 'POSTED', reviewer = ?, posted_at = datetime('now','localtime'), " +
+                     "reviewer_signature_id = ?, reviewer_signature_version = ?, reviewer_signature_sha256 = ? " +
                      "WHERE id = ? AND status = 'DRAFT'";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, reviewer);
-            ps.setLong(2, voucherId);
+            setNullableLong(ps, 2, reviewerSignatureId);
+            setNullableInt(ps, 3, reviewerSignatureVersion);
+            ps.setString(4, reviewerSignatureSha256);
+            ps.setLong(5, voucherId);
             int rows = ps.executeUpdate();
             if (rows == 0) {
                 throw new SQLException("過帳失敗：傳票不存在或非草稿狀態");
             }
+        }
+    }
+
+    private static void setNullableLong(PreparedStatement ps, int index, Long value) throws SQLException {
+        if (value != null) {
+            ps.setLong(index, value);
+        } else {
+            ps.setNull(index, Types.INTEGER);
+        }
+    }
+
+    private static void setNullableInt(PreparedStatement ps, int index, Integer value) throws SQLException {
+        if (value != null) {
+            ps.setInt(index, value);
+        } else {
+            ps.setNull(index, Types.INTEGER);
         }
     }
 
@@ -306,7 +345,7 @@ public class VoucherDao {
     public List<Voucher> findAll(Connection conn, String statusFilter, String startDate, String endDate,
                                  String keyword, String voucherTypeFilter) throws SQLException {
         StringBuilder sql = new StringBuilder(
-                "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, reversed_id, created_at, posted_at " +
+                "SELECT id, period_id, voucher_no, voucher_date, summary, voucher_name, company_name, voucher_type, status, preparer, reviewer, preparer_signature_id, preparer_signature_version, preparer_signature_sha256, reviewer_signature_id, reviewer_signature_version, reviewer_signature_sha256, reversed_id, created_at, posted_at " +
                 "FROM vouchers WHERE 1=1 ");
         List<Object> params = new ArrayList<>();
 
@@ -366,10 +405,26 @@ public class VoucherDao {
                 rs.getString("status"),
                 rs.getString("preparer"),
                 rs.getString("reviewer"),
+                nullableLong(rs, "preparer_signature_id"),
+                nullableInt(rs, "preparer_signature_version"),
+                rs.getString("preparer_signature_sha256"),
+                nullableLong(rs, "reviewer_signature_id"),
+                nullableInt(rs, "reviewer_signature_version"),
+                rs.getString("reviewer_signature_sha256"),
                 reversedId,
                 rs.getString("created_at"),
                 rs.getString("posted_at"),
                 entries
         );
+    }
+
+    private static Long nullableLong(ResultSet rs, String column) throws SQLException {
+        long value = rs.getLong(column);
+        return rs.wasNull() ? null : value;
+    }
+
+    private static Integer nullableInt(ResultSet rs, String column) throws SQLException {
+        int value = rs.getInt(column);
+        return rs.wasNull() ? null : value;
     }
 }

@@ -35,7 +35,8 @@ public class FtsDao {
 
         if (sanitized.length() >= 3) {
             String sql = "SELECT v.id, v.period_id, v.voucher_no, v.voucher_date, v.summary, v.voucher_name, v.company_name, v.voucher_type, v.status, " +
-                         "       v.preparer, v.reviewer, v.reversed_id, v.created_at, v.posted_at " +
+                         "       v.preparer, v.reviewer, v.preparer_signature_id, v.preparer_signature_version, v.preparer_signature_sha256, " +
+                         "       v.reviewer_signature_id, v.reviewer_signature_version, v.reviewer_signature_sha256, v.reversed_id, v.created_at, v.posted_at " +
                          "FROM vouchers_fts f " +
                          "JOIN vouchers v ON v.id = f.rowid " +
                          "WHERE vouchers_fts MATCH ? " +
@@ -61,6 +62,12 @@ public class FtsDao {
                                 rs.getString("status"),
                                 rs.getString("preparer"),
                                 rs.getString("reviewer"),
+                                nullableLong(rs, "preparer_signature_id"),
+                                nullableInt(rs, "preparer_signature_version"),
+                                rs.getString("preparer_signature_sha256"),
+                                nullableLong(rs, "reviewer_signature_id"),
+                                nullableInt(rs, "reviewer_signature_version"),
+                                rs.getString("reviewer_signature_sha256"),
                                 reversedId,
                                 rs.getString("created_at"),
                                 rs.getString("posted_at"),
@@ -77,7 +84,8 @@ public class FtsDao {
         if (list.isEmpty()) {
             String escapedLike = sanitized.replace("/", "//").replace("%", "/%").replace("_", "/_");
             String likeSql = "SELECT v.id, v.period_id, v.voucher_no, v.voucher_date, v.summary, v.voucher_name, v.company_name, v.voucher_type, v.status, " +
-                             "       v.preparer, v.reviewer, v.reversed_id, v.created_at, v.posted_at " +
+                             "       v.preparer, v.reviewer, v.preparer_signature_id, v.preparer_signature_version, v.preparer_signature_sha256, " +
+                         "       v.reviewer_signature_id, v.reviewer_signature_version, v.reviewer_signature_sha256, v.reversed_id, v.created_at, v.posted_at " +
                              "FROM vouchers v " +
                              "WHERE (v.summary LIKE ? ESCAPE '/' OR v.voucher_no LIKE ? ESCAPE '/') " +
                              "ORDER BY v.voucher_date DESC, v.voucher_no DESC";
@@ -103,6 +111,12 @@ public class FtsDao {
                                 rs.getString("status"),
                                 rs.getString("preparer"),
                                 rs.getString("reviewer"),
+                                nullableLong(rs, "preparer_signature_id"),
+                                nullableInt(rs, "preparer_signature_version"),
+                                rs.getString("preparer_signature_sha256"),
+                                nullableLong(rs, "reviewer_signature_id"),
+                                nullableInt(rs, "reviewer_signature_version"),
+                                rs.getString("reviewer_signature_sha256"),
                                 reversedId,
                                 rs.getString("created_at"),
                                 rs.getString("posted_at"),
@@ -113,5 +127,15 @@ public class FtsDao {
             }
         }
         return list;
+    }
+
+    private static Long nullableLong(ResultSet rs, String column) throws SQLException {
+        long value = rs.getLong(column);
+        return rs.wasNull() ? null : value;
+    }
+
+    private static Integer nullableInt(ResultSet rs, String column) throws SQLException {
+        int value = rs.getInt(column);
+        return rs.wasNull() ? null : value;
     }
 }

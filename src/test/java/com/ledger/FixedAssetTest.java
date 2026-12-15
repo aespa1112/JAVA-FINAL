@@ -138,10 +138,10 @@ public class FixedAssetTest {
     // =========================================================================
 
     @Test
-    @DisplayName("F00: 遷移後 schema_version 為 13（v13），fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
+    @DisplayName("F00: 遷移後 schema_version 為 14（v14），fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
     void testF00_SchemaV5() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(13, DbManager.getSchemaVersion(conn));
+            assertEquals(14, DbManager.getSchemaVersion(conn));
             boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
             boolean hasSalvage = false;
             try (Statement st = conn.createStatement();
