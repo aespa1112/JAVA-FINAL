@@ -439,7 +439,7 @@ host.showError("期初失敗", ex.getMessage());
     // 保存期限屆滿實際銷毀（J 批，DestructionExecutionService 雙人批次）。
     //
     // 權限：UI 不另設角色檢查，僅傳目前登入操作人，由服務層強制
-    // CHECKER 且申請≠核准；非 CHECKER／同一人核准時服務層拋
+    // CHECKER、申請≠核准且執行人≠申請人（L6）；不符時服務層拋
     // BusinessException，UI 以錯誤對話框呈現。銷毀範圍僅附件檔案與
     // 保管索引對應關係，傳票列與分錄列保留；執行前自動加密備份，
     // 執行後寫入不可變銷毀證明。系統僅一位 CHECKER 時無法完成核准，
@@ -461,6 +461,11 @@ host.showError("期初失敗", ex.getMessage());
         return res.isPresent() && res.get() == ButtonType.OK;
     }
 
+    /** 批次年度標籤：SIGNATURE 批次無會計年度（fiscal_year=0）。 */
+    private String batchYearLabel(DestructionExecutionService.DestructionBatch batch) {
+        return batch.isSignatureBatch() ? "簽名批次（無會計年度）" : batch.fiscalYear() + " 年度";
+    }
+
     private String formatDestructionItems(
             java.util.List<DestructionExecutionService.DestructionItem> items) {
         StringBuilder sb = new StringBuilder();
@@ -469,6 +474,11 @@ host.showError("期初失敗", ex.getMessage());
                 sb.append(String.format("[附件] #%d 傳票 %s（%s）檔案 %s%n    SHA-256: %s 狀態: %s%n",
                         item.attachmentId(), item.voucherId(), item.voucherDate(),
                         item.fileName(), item.sha256Hex(), item.status()));
+            } else if ("SIGNATURE".equals(item.itemType())) {
+                sb.append(String.format("[簽名] #%d %s v%d 檔案 %s%n    SHA-256: %s 狀態: %s%n",
+                        item.signatureId(), item.signatureUsername(),
+                        item.signatureVersion(), item.fileName(),
+                        item.sha256Hex(), item.status()));
             } else {
                 sb.append(String.format("[保管] #%d 編號 %s 傳票 %s 附件 %s 狀態: %s%n",
                         item.custodyId(), item.custodyNo(), item.voucherId(),
@@ -492,8 +502,8 @@ host.showError("期初失敗", ex.getMessage());
         }
         StringBuilder sb = new StringBuilder();
         for (var b : batches) {
-            sb.append(String.format("%s 年度 %d 狀態 %s 申請人 %s%n",
-                    b.id(), b.fiscalYear(), b.status(), b.requestedBy()));
+            sb.append(String.format("%s %s 狀態 %s 申請人 %s%n",
+                    b.id(), batchYearLabel(b), b.status(), b.requestedBy()));
         }
         TextInputDialog dlg = new TextInputDialog(batches.get(0).id());
         dlg.setTitle(title);
@@ -551,6 +561,94 @@ host.showError("期初失敗", ex.getMessage());
                 });
     }
 
+    /**
+     * 申請簽名銷毀（L5）：預覽全部未銷毀簽名版本與引用狀況，輸入欲
+     * 銷毀版本編號（逗號分隔）後確認建立 SIGNATURE 批次。被傳票引用
+     * 者不可銷毀；現行版本銷毀後該使用者視為未設定簽名，確認畫面
+     * 明示警告。核准／執行／取消與年度批次共用按鈕（執行人不得為
+     * 申請人）。
+     */
+    @FXML
+    public void onRequestSignatureDestruction() {
+        try {
+            var candidates = destructionService.previewSignatureDestructionScope(
+                    currentOperator());
+            if (candidates.isEmpty()) {
+                host.showInfo("申請簽名銷毀", "目前無未銷毀的簽名版本。");
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("簽名保存／銷毀政策：被任一傳票快照引用（制單／審核，含草稿）")
+                    .append("的版本不得銷毀，傳票列本不銷毀、被引用版本實務上長期保留；")
+                    .append("未被引用者可經雙人批次銷毀（不受憑證保存年限閘門約束，")
+                    .append("雙人核准／執行前備份／銷毀證明不減）。使用者離職／停用")
+                    .append("不自動刪除簽名。\n\n");
+            for (var c : candidates) {
+                sb.append(String.format("#%d %s v%d%s 上傳 %s 引用傳票：已過帳／作廢 %d 張、草稿 %d 張%s%s%n",
+                        c.signatureId(), c.username(), c.version(),
+                        c.currentVersion() ? "（現行版本）" : "", c.uploadedAt(),
+                        c.postedReferenceCount(), c.draftReferenceCount(),
+                        c.inOpenBatch() ? "（已在未結批次）" : "",
+                        c.eligible() ? "（可申請銷毀）" : "（不可銷毀）"));
+            }
+            TextInputDialog idsDlg = new TextInputDialog();
+            idsDlg.setTitle("申請簽名銷毀");
+            idsDlg.setHeaderText(sb.toString());
+            idsDlg.setContentText("欲銷毀簽名版本編號（逗號分隔，如 3,5）：");
+            var idsInput = idsDlg.showAndWait();
+            if (idsInput.isEmpty() || idsInput.get().trim().isEmpty()) {
+                host.showWarn("已取消", "未提出簽名銷毀申請");
+                return;
+            }
+            java.util.List<Long> ids = new java.util.ArrayList<>();
+            for (String part : idsInput.get().split("[,，\s]+")) {
+                if (!part.isBlank()) {
+                    ids.add(Long.parseLong(part.trim()));
+                }
+            }
+            boolean includesCurrent = candidates.stream()
+                    .anyMatch(c -> ids.contains(c.signatureId()) && c.currentVersion());
+            String body = "將申請銷毀簽名版本 " + ids + "（圖檔覆寫刪除、版本列標記已銷毀，"
+                    + "不可逆）。\n"
+                    + (includesCurrent
+                            ? "警告：清單含現行版本，銷毀後該使用者視為未設定簽名"
+                                    + "（不回退舊版），之後制單／過帳快照將明示未設定，"
+                                    + "須重新上傳才有簽名。\n"
+                            : "")
+                    + "申請後須由另一位 CHECKER 核准，執行人不得為申請人；"
+                    + "執行前系統將自動加密備份並寫入銷毀證明。";
+            if (!confirmWithText("申請簽名銷毀", "確認申請銷毀所選簽名版本", body)) {
+                host.showWarn("已取消", "未提出簽名銷毀申請");
+                return;
+            }
+            TextInputDialog reasonDlg = new TextInputDialog();
+            reasonDlg.setTitle("申請簽名銷毀");
+            reasonDlg.setHeaderText("銷毀原因（必填，將寫入審計與銷毀證明）");
+            reasonDlg.setContentText("原因：");
+            reasonDlg.showAndWait().ifPresent(reason -> {
+                if (reason.trim().isEmpty()) {
+                    host.showWarn("已取消", "簽名銷毀申請必須填寫原因");
+                    return;
+                }
+                try {
+                    var batch = destructionService.requestSignatureDestruction(
+                            ids, reason.trim(), currentOperator());
+                    host.showInfo("申請已建立",
+                            String.format("簽名銷毀批次 %s 已建立（狀態 %s，申請人 %s）。%n"
+                                            + "請由另一位 CHECKER 核准後，由核准人或其他 CHECKER 執行。",
+                                    batch.id(), batch.status(), batch.requestedBy()));
+                    host.refreshAudits();
+                } catch (Exception e) {
+                    host.showError("申請失敗", e.getMessage());
+                }
+            });
+        } catch (NumberFormatException e) {
+            host.showError("輸入錯誤", "簽名版本編號須為數字，以逗號分隔");
+        } catch (Exception e) {
+            host.showError("申請失敗", e.getMessage());
+        }
+    }
+
     /** 核准銷毀：呈現批次清單確認後核准（申請≠核准，服務層強制）。 */
     @FXML
     public void onApproveDestruction() {
@@ -560,11 +658,16 @@ host.showError("期初失敗", ex.getMessage());
                         try {
                             var batch = destructionService.getBatch(batchId);
                             String body = String.format(
-                                    "批次 %s 年度 %d 申請人 %s 申請時間 %s%n原因：%s%n%n",
-                                    batch.id(), batch.fiscalYear(), batch.requestedBy(),
+                                    "批次 %s %s 申請人 %s 申請時間 %s%n原因：%s%n%n",
+                                    batch.id(), batchYearLabel(batch), batch.requestedBy(),
                                     batch.requestedAt(), batch.reason())
                                     + formatDestructionItems(destructionService.listItems(batchId))
-                                    + "\n核准後即可執行銷毀（不可逆）。申請人不得核准自己的申請。";
+                                    + "\n核准後即可由核准人或其他 CHECKER 執行銷毀（不可逆；"
+                                    + "執行人不得為申請人）。申請人不得核准自己的申請。"
+                                    + (batch.isSignatureBatch()
+                                            ? "\n簽名批次：被傳票引用之版本不得銷毀（核准時重驗）；"
+                                                    + "含現行版本時，銷毀後該使用者視為未設定簽名。"
+                                            : "");
                             if (!confirmWithText("核准銷毀", "確認核准此銷毀批次", body)) {
                                 host.showWarn("已取消", "未核准銷毀批次");
                                 return;
@@ -595,12 +698,19 @@ host.showError("期初失敗", ex.getMessage());
                         try {
                             var batch = destructionService.getBatch(batchId);
                             String body = String.format(
-                                    "批次 %s 年度 %d 申請人 %s 核准人 %s 狀態 %s%n%n",
-                                    batch.id(), batch.fiscalYear(), batch.requestedBy(),
+                                    "批次 %s %s 申請人 %s 核准人 %s 狀態 %s%n%n",
+                                    batch.id(), batchYearLabel(batch), batch.requestedBy(),
                                     batch.approvedBy(), batch.status())
                                     + formatDestructionItems(destructionService.listItems(batchId))
-                                    + "\n警告：執行後附件檔案將覆寫刪除、保管索引標記已銷毀，"
-                                    + "不可逆。執行前系統將自動加密備份，備份失敗即中止銷毀。"
+                                    + (batch.isSignatureBatch()
+                                            ? "\n警告：執行後簽名圖檔將覆寫刪除、版本列標記已銷毀，"
+                                                    + "不可逆。含現行版本時，銷毀後該使用者視為未設定"
+                                                    + "簽名（不回退舊版）。被傳票引用之版本執行時重驗、"
+                                                    + "引用出現即拒絕。"
+                                            : "\n警告：執行後附件檔案將覆寫刪除、保管索引標記已銷毀，"
+                                                    + "不可逆。")
+                                    + "執行人不得為申請人（須由核准人或其他 CHECKER 執行，"
+                                    + "服務層強制）。執行前系統將自動加密備份，備份失敗即中止銷毀。"
                                     + "部分失敗時將如實呈現，可修復後重跑未銷毀項。";
                             if (!confirmWithText("執行銷毀", "確認執行銷毀（不可逆）", body)) {
                                 host.showWarn("已取消", "未執行銷毀");
@@ -673,9 +783,9 @@ host.showError("期初失敗", ex.getMessage());
             }
             StringBuilder sb = new StringBuilder();
             for (var b : batches) {
-                sb.append(String.format("%s 年度 %d 狀態 %s 申請 %s／核准 %s／執行 %s%n"
+                sb.append(String.format("%s %s 狀態 %s 申請 %s／核准 %s／執行 %s%n"
                                 + "    備份：%s%n",
-                        b.id(), b.fiscalYear(), b.status(), b.requestedBy(),
+                        b.id(), batchYearLabel(b), b.status(), b.requestedBy(),
                         b.approvedBy(), b.executedBy(), b.backupPath()));
                 for (var cert : destructionService.listCertificates(b.id())) {
                     sb.append(String.format("    證明 #%d %s 執行 %s（%s）銷毀 %d 項／失敗 %d 項 備份 SHA-256 %s%n",

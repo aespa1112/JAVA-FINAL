@@ -32,7 +32,7 @@
   `main.fxml`（`<fx:include fx:id="systemTab" source="system-tab.fxml"/>`），
   可直接在系統分頁設定；亦可由程式呼叫上述方法設定。
 
-## 3. 簽名／蓋章（簽核歷程＋簽名圖檔，K 批 schema v14）
+## 3. 簽名／蓋章（簽核歷程＋簽名圖檔，K 批 schema v14；銷毀政策 L5 v15 區段 3）
 
 - 簽核紀錄存於 `voucher_signatures`（`voucher_id`、`signer_name`、`role`、`signed_at`，
   `UNIQUE(voucher_id, role)`；role 為 `PREPARER`／`REVIEWER`／`APPROVER`）。
@@ -74,9 +74,19 @@
   `verifyVoucherSignatures(voucherId)` 查傳票快照與圖檔現況
   （存在性、SHA-256、HMAC），結構化回報 `NOT_SET`／`VERIFIED`／
   `RECORD_MISSING`／`FILE_MISSING`／`HASH_MISMATCH`／
-  `HMAC_MISMATCH`／`KEY_MISSING`，竄改或遺失明示、不靜默；
+  `HMAC_MISMATCH`／`KEY_MISSING`／`DESTROYED`（L5 已銷毀），
+  竄改或遺失明示、不靜默；
   檢視（`voucherSignatureViews`）驗證通過才給圖檔 bytes。
-- **UI**：系統分頁「簽名圖檔（本人）」上傳／更換與預覽；傳票分頁
+- **保存／銷毀政策（L5）**：被任一傳票快照引用（含草稿）的版本
+  不得銷毀（三時點重驗、明示引用數）；傳票列本不銷毀，被引用
+  版本實務上長期保留。未被引用者可經雙人 `SIGNATURE` 批次銷毀
+  （不受保存年限閘門約束，流程／備份／證明不減，執行人不得為
+  申請人）；現行版本可銷毀，銷毀後視為未設定、不回退舊版；
+  離職／停用不自動刪除。詳見 `docs/retention-gate-note.md`
+  「簽名圖檔保存／銷毀政策」。
+- **UI**：系統分頁「簽名圖檔（本人）」上傳／更換與預覽（明示
+  保存／銷毀政策）；期間分頁「申請簽名銷毀」預覽引用狀況並申請
+  雙人批次；傳票分頁
   選取傳票顯示制單／審核簽名圖或未設定提示與驗證狀態。UI 只傳
   目前操作者、不自做角色檢查。JavaFX 視覺啟動與圖檔預覽渲染
   尚未在桌面環境驗證（靜態接線檢查見 `FxmlWiringTest`）。

@@ -240,4 +240,62 @@ public class TaxExportAssemblyTest {
         assertEquals(MoneyUtil.toMinor("30000"), data.deductibleInputVatMinor());
         assertEquals(MoneyUtil.toMinor("20000"), data.taxPayableMinor());
     }
+
+    @Test
+    @DisplayName("L3: 扣繳多筆逐行組裝（空行／說明行略過、類別轉大寫、合計核對、匯出含 INTERNAL_ESTIMATE_ONLY）")
+    void assembleWithholdingMultiLine() {
+        String input = "# 2026 年 3 月扣繳\n"
+                + "王小明|A123456789|rent|2026-03-01|30000|3000\n"
+                + "\n"
+                + "陳大華|B223456789|PROFESSIONAL|2026-03-15|50000|5000\n"
+                + "林小美|C323456789|SALARY|2026-03-31|40000|2000\n";
+        var rows = assembly.assembleWithholding("12345678", "測試商行", input);
+        assertEquals(3, rows.size());
+        assertEquals("RENT", rows.get(0).incomeCategory());
+        assertEquals(MoneyUtil.toMinor("30000"), rows.get(0).grossMinor());
+        assertEquals(MoneyUtil.toMinor("27000"), rows.get(0).netMinor());
+        var totals = exportService.summarizeWithholding(rows);
+        assertEquals(3, totals.rowCount());
+        assertEquals(MoneyUtil.toMinor("120000"), totals.grossMinor());
+        assertEquals(MoneyUtil.toMinor("10000"), totals.withheldMinor());
+        String csv = exportService.exportWithholdingCsv(rows);
+        assertTrue(csv.contains("合計（3 筆）"));
+        assertTrue(csv.contains("INTERNAL_ESTIMATE_ONLY"));
+        // 單行輸入即單筆（相容既有單筆人工輸入）
+        assertEquals(1, assembly.assembleWithholding("12345678", "測試商行",
+                "王小明|A123456789|RENT|2026-03-01|30000|3000").size());
+    }
+
+    @Test
+    @DisplayName("L3: 扣繳多筆組裝整批拒絕（解析錯誤指出第幾行、驗證錯誤指出第幾筆、表頭與空輸入）")
+    void assembleWithholdingRejectsWholeBatch() {
+        String okLine = "王小明|A123456789|RENT|2026-03-01|30000|3000";
+        // 第 2 行日期格式錯誤
+        BusinessException ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行",
+                        okLine + "\n陳大華|B223456789|RENT|2026/03/15|50000|5000"));
+        assertTrue(ex.getMessage().contains("第 2 行"), ex.getMessage());
+        // 第 2 行欄位數不符
+        ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行", okLine + "\n陳大華|B223456789|RENT"));
+        assertTrue(ex.getMessage().contains("第 2 行"), ex.getMessage());
+        // 金額空白不視為 0
+        ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行",
+                        "王小明|A123456789|RENT|2026-03-01||3000"));
+        assertTrue(ex.getMessage().contains("第 1 行"), ex.getMessage());
+        // 第 3 筆扣繳稅額大於給付總額（逐筆驗證）
+        ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行",
+                        okLine + "\n陳大華|B223456789|RENT|2026-03-15|50000|5000"
+                                + "\n林小美|C323456789|RENT|2026-03-31|3000|3001"));
+        assertTrue(ex.getMessage().contains("第 3 筆"), ex.getMessage());
+        // 表頭統編格式錯誤、空輸入、僅說明行
+        assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("123", "測試商行", okLine));
+        assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行", "  "));
+        assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行", "# 僅說明\n"));
+    }
 }

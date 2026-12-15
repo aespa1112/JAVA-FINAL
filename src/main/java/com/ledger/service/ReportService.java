@@ -145,7 +145,8 @@ public class ReportService {
     /**
      * 在 CSV 匯出檔尾附加附註區段（P1-03）。當年度無附註且不需分類標準時
      * 不附加任何內容，既有匯出輸出完全不變。
-     * 附註內容的換行在 CSV 內以空白取代（維持每筆附註一行，利於逐行讀取）。
+     * 附註內容的換行在 CSV 內以空白取代（維持每筆附註一行，利於逐行讀取）；
+     * 「內容」為說明欄位值，結構化欄位值另列「欄位明細」欄（標籤=值）。
      */
     private void appendNotesSection(BufferedWriter writer, int fiscalYear,
                                     boolean includeClassificationDisclosure) throws IOException {
@@ -156,20 +157,22 @@ public class ReportService {
             return;
         }
         writer.write("\n財務報表附註\n");
-        writer.write("附註類型,標題,版本,內容\n");
+        writer.write("附註類型,標題,版本,內容,欄位明細\n");
         for (ReportNote note : notes) {
-            writer.write(String.format("%s,%s,%s,%s\n",
+            writer.write(String.format("%s,%s,%s,%s,%s\n",
                     escapeCsv(note.typeLabel()),
                     escapeCsv(note.title()),
                     escapeCsv("v" + note.version()),
-                    escapeCsv(note.content().replaceAll("\\R", " "))));
+                    escapeCsv(note.content().replaceAll("\\R", " ")),
+                    escapeCsv(note.fieldDetailText())));
         }
         if (includeClassificationDisclosure && !hasClassification) {
-            writer.write(String.format("%s,%s,%s,%s\n",
+            writer.write(String.format("%s,%s,%s,%s,%s\n",
                     escapeCsv(ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.label()),
                     escapeCsv("流動與非流動分類標準（預設）"),
                     escapeCsv("—"),
-                    escapeCsv(noteService.getClassificationDisclosure(fiscalYear).replaceAll("\\R", " "))));
+                    escapeCsv(noteService.getClassificationDisclosure(fiscalYear).replaceAll("\\R", " ")),
+                    escapeCsv("")));
         }
     }
 
@@ -178,16 +181,17 @@ public class ReportService {
         List<ReportNote> notes = noteService.listLatest(fiscalYear);
         try (BufferedWriter writer = Files.newBufferedWriter(targetFile, StandardCharsets.UTF_8)) {
             writer.write('\ufeff');
-            writer.write("年度,附註類型,標題,版本,建立者,更新時間,內容\n");
+            writer.write("年度,附註類型,標題,版本,建立者,更新時間,內容,欄位明細\n");
             for (ReportNote note : notes) {
-                writer.write(String.format("%d,%s,%s,%s,%s,%s,%s\n",
+                writer.write(String.format("%d,%s,%s,%s,%s,%s,%s,%s\n",
                         note.fiscalYear(),
                         escapeCsv(note.typeLabel()),
                         escapeCsv(note.title()),
                         escapeCsv("v" + note.version()),
                         escapeCsv(note.createdBy()),
                         escapeCsv(note.updatedAt()),
-                        escapeCsv(note.content().replaceAll("\\R", " "))));
+                        escapeCsv(note.content().replaceAll("\\R", " ")),
+                        escapeCsv(note.fieldDetailText())));
             }
         }
     }
@@ -199,10 +203,10 @@ public class ReportService {
         for (ReportNote note : notes) {
             rows.add(new Object[]{
                     note.fiscalYear(), note.typeLabel(), note.title(), note.version(),
-                    note.createdBy(), note.updatedAt(), note.content()});
+                    note.createdBy(), note.updatedAt(), note.content(), note.fieldDetailText()});
         }
         writeXlsx(targetFile, "附註",
-                new String[]{"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容"},
+                new String[]{"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容", "欄位明細"},
                 rows);
     }
 
@@ -787,7 +791,7 @@ public class ReportService {
     private void addNotesSheet(SXSSFWorkbook wb, CellStyle headerStyle, int fiscalYear) {
         SXSSFSheet sheet = wb.createSheet("附註");
         sheet.trackAllColumnsForAutoSizing();
-        String[] headers = {"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容"};
+        String[] headers = {"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容", "欄位明細"};
         Row headerRow = sheet.createRow(0);
         for (int i = 0; i < headers.length; i++) {
             Cell cell = headerRow.createCell(i, CellType.STRING);
@@ -805,6 +809,7 @@ public class ReportService {
             setTextCell(row, 4, note.createdBy());
             setTextCell(row, 5, note.updatedAt());
             setTextCell(row, 6, note.content());
+            setTextCell(row, 7, note.fieldDetailText());
         }
         if (notes.isEmpty()) {
             Row row = sheet.createRow(rowIdx++);
@@ -818,8 +823,9 @@ public class ReportService {
         setTextCell(stdRow, 4, "");
         setTextCell(stdRow, 5, "");
         setTextCell(stdRow, 6, noteService.getClassificationDisclosure(fiscalYear));
+        setTextCell(stdRow, 7, "");
         for (int i = 0; i < headers.length; i++) {
-            if (i == 6) {
+            if (i == 6 || i == 7) {
                 sheet.setColumnWidth(i, 120 * 256);
             } else {
                 sheet.autoSizeColumn(i);

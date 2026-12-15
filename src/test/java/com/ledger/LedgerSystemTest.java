@@ -520,7 +520,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(14, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 14");
+                assertEquals(15, rs.getInt(1), "舊資料庫應自動升級至目前架構版本 user_version = 15");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='trg_entry_no_update_on_posted'")) {
                 assertTrue(rs.next());
@@ -554,7 +554,7 @@ public class LedgerSystemTest {
              Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("PRAGMA user_version;")) {
                 assertTrue(rs.next());
-                assertEquals(14, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 14");
+                assertEquals(15, rs.getInt(1), "版本 2 資料庫應自動升級至 user_version = 15");
             }
             try (ResultSet rs = st.executeQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='system_meta'")) {
                 assertTrue(rs.next());

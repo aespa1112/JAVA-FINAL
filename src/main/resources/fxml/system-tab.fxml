@@ -156,7 +156,7 @@
     <Separator/>
     <Label text="簽名圖檔（本人）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <Label wrapText="true"
-           text="上傳／更換自己的簽名圖（PNG／JPEG，上限 512KB；更換保留舊版本）。制單者簽名於建立草稿時、審核者簽名於過帳時快照至傳票，之後更換不影響已快照傳票；未上傳不阻斷制單／過帳，傳票檢視明示未設定簽名圖檔。僅 MAKER／CHECKER 可上傳本人簽名（ADMIN 不得代他人上傳、AUDITOR 唯讀），由服務層強制。內部簽核圖檔，不是政府 CA 電子簽章、不具電子簽章法效力。"/>
+           text="上傳／更換自己的簽名圖（PNG／JPEG，上限 512KB；更換保留舊版本）。制單者簽名於建立草稿時、審核者簽名於過帳時快照至傳票，之後更換不影響已快照傳票；未上傳不阻斷制單／過帳，傳票檢視明示未設定簽名圖檔。僅 MAKER／CHECKER 可上傳本人簽名（ADMIN 不得代他人上傳、AUDITOR 唯讀），由服務層強制。保存／銷毀政策：被傳票快照引用的版本不得銷毀（傳票列本不銷毀，實務上長期保留）；未被引用的版本可由 CHECKER 經期間分頁雙人批次銷毀（現行版本銷毀後視為未設定簽名、不回退舊版）；離職／停用不自動刪除簽名。內部簽核圖檔，不是政府 CA 電子簽章、不具電子簽章法效力。"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="目前簽名:"/>
         <ImageView fx:id="signatureImagePreview" fitWidth="180" fitHeight="60" preserveRatio="true"/>

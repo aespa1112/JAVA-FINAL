@@ -4,12 +4,17 @@ import com.ledger.config.DbManager;
 import com.ledger.exception.BusinessException;
 import com.ledger.service.TaxExportService.CitExportData;
 import com.ledger.service.TaxExportService.Vat401Data;
+import com.ledger.service.TaxExportService.WithholdingRow;
+import com.ledger.util.MoneyUtil;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Pattern;
 
 /**
@@ -44,6 +49,13 @@ import java.util.regex.Pattern;
  * 仍大於 0）時，結轉已反映於期間淨額、組裝數字將偏低，故拒絕組裝並
  * 明確提示（應於結轉前匯出或先沖銷結轉），不靜默給偏低數字。
  * 期間淨額為負（沖銷大於原額等）時亦拒絕組裝並提示核對，不靜默截斷為 0。</p>
+ *
+ * <p>扣繳多筆（L3）：所得人資料帳上無來源，維持人工輸入，改為多筆
+ * 清單組裝（{@link #assembleWithholding(String, String, String)}：
+ * 文字區逐行、{@code |} 分隔六欄），逐行解析、逐筆驗證，任一行／
+ * 一筆不合法整批拒絕並指出第幾行／第幾筆；匯出與總額核對見
+ * {@link TaxExportService}。格式自訂、{@code INTERNAL_ESTIMATE_ONLY}，
+ * 不發明財政部格式。</p>
  *
  * <p>營所稅結算欄位對應：帳面淨利＝課稅年度內 REVENUE 貸方淨額 −
  * EXPENSE 借方淨額（排除年結結轉）；不可扣抵費用／免稅所得／虧損扣抵
@@ -162,6 +174,79 @@ public class TaxExportAssemblyService {
                     lossCarryforwardAppliedMinor, taxable, rate, cit.taxPayableMinor());
         } catch (SQLException e) {
             throw new BusinessException("組裝營所稅結算資料失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 組裝扣繳多筆清單（L3，人工輸入逐行解析；單行即單筆，相容既有
+     * 單筆輸入方式）。
+     *
+     * <p>每行一筆，{@code |} 分隔六欄（欄位前後空白忽略）：
+     * {@code 所得人姓名|身分證字號／統編|所得類別|給付日期(yyyy-MM-dd)|給付總額(元)|扣繳稅額(元)}，
+     * 例 {@code 王小明|A123456789|RENT|2026-03-01|30000|3000}。空行與
+     * {@code #} 開頭說明行略過。金額經 {@link MoneyUtil#toMinor(String)}
+     * 轉 minor units（分）；所得類別轉大寫（如 rent → RENT），其餘
+     * 欄位原樣保留。扣繳單位統編／名稱為整批共用（表頭欄位）。</p>
+     *
+     * <p>逐行解析錯誤（欄數不符、日期／金額格式錯誤、金額空白）指出
+     * 第幾行；組裝後經 {@link TaxExportService#validateWithholdingRows}
+     * 逐筆驗證（必填、金額不可為負、扣繳稅額不得大於給付總額等），
+     * 指出第幾筆。任一錯誤整批拒絕，不產生部分清單。</p>
+     *
+     * @param payerGui   扣繳單位統一編號（8 碼數字，人工輸入）
+     * @param payerName  扣繳單位名稱
+     * @param multiLineInput 多行文字（每行一筆，格式如上）
+     */
+    public List<WithholdingRow> assembleWithholding(String payerGui, String payerName,
+                                                    String multiLineInput) {
+        requireGuiAndName(payerGui, payerName, "扣繳單位");
+        if (multiLineInput == null || multiLineInput.isBlank()) {
+            throw new BusinessException("扣繳多筆輸入不可為空（每行一筆："
+                    + "所得人姓名|身分證字號／統編|所得類別|給付日期(yyyy-MM-dd)|給付總額(元)|扣繳稅額(元)）");
+        }
+        List<WithholdingRow> rows = new ArrayList<>();
+        String[] lines = multiLineInput.split("\\R", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty() || line.startsWith("#")) {
+                continue;
+            }
+            String prefix = "第 " + (i + 1) + " 行：";
+            String[] f = line.split("\\|", -1);
+            if (f.length != 6) {
+                throw new BusinessException(prefix + "欄位數須為 6（所得人姓名|身分證字號／統編|所得類別|"
+                        + "給付日期|給付總額|扣繳稅額），實際 " + f.length + " 欄");
+            }
+            for (int j = 0; j < f.length; j++) {
+                f[j] = f[j].trim();
+            }
+            LocalDate paymentDate;
+            try {
+                paymentDate = LocalDate.parse(f[3]);
+            } catch (DateTimeParseException e) {
+                throw new BusinessException(prefix + "給付日期格式錯誤（須為 yyyy-MM-dd）: " + f[3], e);
+            }
+            long grossMinor = parseWithholdingMoney(f[4], prefix, "給付總額");
+            long withheldMinor = parseWithholdingMoney(f[5], prefix, "扣繳稅額");
+            rows.add(new WithholdingRow(payerGui.trim(), payerName.trim(),
+                    f[0], f[1], f[2].toUpperCase(), paymentDate, grossMinor, withheldMinor));
+        }
+        if (rows.isEmpty()) {
+            throw new BusinessException("扣繳多筆輸入無有效資料列（每行一筆，空行與 # 說明行不計）");
+        }
+        new TaxExportService().validateWithholdingRows(rows);
+        return List.copyOf(rows);
+    }
+
+    /** 扣繳金額欄位解析（元 → minor units）；空白不視為 0，格式錯誤指出行號。 */
+    private static long parseWithholdingMoney(String text, String prefix, String label) {
+        if (text == null || text.isBlank()) {
+            throw new BusinessException(prefix + label + "不可為空（元）");
+        }
+        try {
+            return MoneyUtil.toMinor(text);
+        } catch (RuntimeException e) {
+            throw new BusinessException(prefix + label + "金額格式錯誤（元）: " + text, e);
         }
     }
 

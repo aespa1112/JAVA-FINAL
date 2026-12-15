@@ -2,6 +2,8 @@ package com.ledger.controller.report;
 
 import com.ledger.config.SessionContext;
 import com.ledger.controller.TabHost;
+import com.ledger.dao.ReportNoteDao;
+import com.ledger.dao.ReportNoteDao.NoteFieldDef;
 import com.ledger.dao.ReportNoteDao.NoteType;
 import com.ledger.dao.ReportNoteDao.ReportNote;
 import com.ledger.model.Account;
@@ -26,12 +28,16 @@ import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 
 import java.io.File;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /** 帳簿與財務報表分頁（含試算表／資產負債表／損益表／權益變動表／現金流量表／總分類帳子分頁）。 */
 public class ReportTabController {
@@ -89,11 +95,12 @@ public class ReportTabController {
 @FXML private TextField noteYearField;
 @FXML private ComboBox<NoteType> noteTypeCombo;
 @FXML private TextField noteTitleField;
+@FXML private VBox noteFieldsBox;
 @FXML private TextArea noteContentArea;
 @FXML private Label noteVersionLabel;
 @FXML private ListView<String> noteHistoryList;
 
-/** 稅務匯出（C1）：401／營所稅自動組裝＋扣繳單筆人工輸入，見稅務匯出子分頁。 */
+/** 稅務匯出（C1）：401／營所稅自動組裝＋扣繳多筆人工輸入（L3），見稅務匯出子分頁。 */
 @FXML private TextField taxGuiField;
 @FXML private TextField taxCompanyField;
 @FXML private TextField vatRocYearField;
@@ -102,12 +109,7 @@ public class ReportTabController {
 @FXML private TextField citNonDeductibleField;
 @FXML private TextField citExemptField;
 @FXML private TextField citLossField;
-@FXML private TextField whPayeeNameField;
-@FXML private TextField whPayeeIdField;
-@FXML private TextField whCategoryField;
-@FXML private DatePicker whPaymentDatePicker;
-@FXML private TextField whGrossField;
-@FXML private TextField whWithheldField;
+@FXML private TextArea whRowsArea;
 @FXML private Label taxExportResultLabel;
 
 private TabHost host;
@@ -119,6 +121,8 @@ private TaxExportService taxExportService;
 private TaxExportAssemblyService taxAssemblyService;
 /** 版本歷史列對應的附註版本（與 noteHistoryList 逐列對齊）。 */
 private final List<ReportNote> noteHistoryNotes = new ArrayList<>();
+/** 結構化欄位編輯器（欄位 key→輸入框；說明欄位用 noteContentArea，不在此表）。 */
+private final Map<String, TextField> noteFieldEditors = new LinkedHashMap<>();
 
 public void setHost(TabHost host) {
 this.host = host;
@@ -173,6 +177,7 @@ if (i >= 0 && i < noteHistoryNotes.size()) {
 ReportNote selected = noteHistoryNotes.get(i);
 noteTitleField.setText(selected.title());
 noteContentArea.setText(selected.content());
+populateNoteFields(selected);
 noteVersionLabel.setText("檢視 v" + selected.version() + "（舊版，儲存將產生 v"
 + (noteHistoryNotes.stream().mapToInt(ReportNote::version).max().orElse(0) + 1) + "）");
 }
@@ -204,15 +209,18 @@ if (host != null) host.showWarn("提示", "請輸入正確的年度（例如 202
 return;
 }
 try {
+rebuildNoteFieldEditors(type);
 var latest = noteService.getLatest(year, type.code());
 if (latest.isPresent()) {
 noteTitleField.setText(latest.get().title());
 noteContentArea.setText(latest.get().content());
+populateNoteFields(latest.get());
 noteVersionLabel.setText("目前最新版：v" + latest.get().version()
 + "（" + latest.get().updatedAt() + "，建立者：" + latest.get().createdBy() + "）");
 } else {
 noteTitleField.setText(type.label());
 noteContentArea.setText("");
+populateNoteFields(null);
 noteVersionLabel.setText("尚未儲存（儲存後為 v1）");
 }
 List<ReportNote> history = noteService.getHistory(year, type.code());
@@ -230,6 +238,37 @@ if (host != null) host.showError("載入附註失敗", e.getMessage());
 }
 
 /**
+ * 依附註類型重建結構化欄位編輯器（L 批）：每類欄位定義逐一呈現
+ * 標籤＋輸入框（提示含格式），說明欄位維持下方多行文字區。
+ * 欄位定義為系統欄位設計，非法規要求。JavaFX 視覺未驗證，
+ * 接線靠 FxmlWiringTest 靜態檢查。
+ */
+private void rebuildNoteFieldEditors(NoteType type) {
+noteFieldEditors.clear();
+noteFieldsBox.getChildren().clear();
+for (NoteFieldDef def : type.fields()) {
+if (ReportNoteDao.DESCRIPTION_KEY.equals(def.key())) {
+continue;
+}
+Label label = new Label(def.label() + (def.required() ? "*:" : ":"));
+label.setPrefWidth(200);
+TextField editor = new TextField();
+editor.setPromptText(def.hint());
+editor.setPrefWidth(320);
+noteFieldEditors.put(def.key(), editor);
+noteFieldsBox.getChildren().add(new HBox(10, label, editor));
+}
+}
+
+/** 將附註的結構化欄位值填入編輯器；note 為 null 時清空。 */
+private void populateNoteFields(ReportNote note) {
+noteFieldEditors.forEach((key, editor) -> {
+String value = note == null ? null : note.fieldValue(key);
+editor.setText(value == null ? "" : value);
+});
+}
+
+/**
  * 儲存附註為新版本（舊版保留可查）。寫入限 MAKER／CHECKER，
  * 操作人身分以目前登入 Session 為準（正式環境未登入時拒絕）。
  */
@@ -242,8 +281,11 @@ if (host != null) host.showWarn("提示", "請輸入正確的年度（例如 202
 return;
 }
 try {
-ReportNote saved = noteService.saveNote(year, type.code(),
-noteTitleField.getText(), noteContentArea.getText(), SessionContext.getUser());
+Map<String, String> fields = new LinkedHashMap<>();
+fields.put(ReportNoteDao.DESCRIPTION_KEY, noteContentArea.getText());
+noteFieldEditors.forEach((key, editor) -> fields.put(key, editor.getText()));
+ReportNote saved = noteService.saveNoteFields(year, type.code(),
+noteTitleField.getText(), fields, SessionContext.getUser());
 noteVersionLabel.setText("已儲存為 v" + saved.version()
 + "（" + saved.updatedAt() + "，建立者：" + saved.createdBy() + "）");
 onLoadNote();
@@ -674,8 +716,9 @@ host.showError("匯出失敗", e.getMessage());
 
     // ------------------------------------------------------------------
     // 稅務匯出（C1）：401／營所稅結算由已過帳傳票自動組裝
-    // （TaxExportAssemblyService），扣繳所得人資料帳上無來源、單筆人工
-    // 輸入。格式自訂、未對照財政部現行格式，僅供內部試算
+    // （TaxExportAssemblyService），扣繳所得人資料帳上無來源、多筆人工
+    // 輸入（L3：文字區逐行，單行即單筆）。格式自訂、未對照財政部現行
+    // 格式，僅供內部試算
     // （INTERNAL_ESTIMATE_ONLY），非申報本身。匯出權限沿用本分頁既有
     // 匯出按鈕慣例：無角色限制（不自創權限模型）。
     // ------------------------------------------------------------------
@@ -688,7 +731,6 @@ host.showError("匯出失敗", e.getMessage());
                 "第4期（7-8月）", "第5期（9-10月）", "第6期（11-12月）"));
         vatPeriodCombo.setValue(vatPeriodCombo.getItems().get((today.getMonthValue() - 1) / 2));
         citYearField.setText(String.valueOf(today.getYear()));
-        whPaymentDatePicker.setValue(today);
         // 公司名稱預填 system_meta company_name（可能為空，使用者可修改）；
         // 統一編號帳上無設定，維持人工輸入。讀取失敗不阻擋分頁開啟。
         try {
@@ -786,17 +828,23 @@ host.showError("匯出失敗", e.getMessage());
         }
     }
 
+    /**
+     * 扣繳多筆輸入（L3）：文字區逐行組裝（每行一筆、| 分隔六欄，
+     * 單行即單筆），逐行解析、逐筆驗證，任一錯誤整批拒絕並指出
+     * 第幾行／第幾筆（TaxExportAssemblyService.assembleWithholding）。
+     */
     private List<TaxExportService.WithholdingRow> withholdingInput() {
-        if (whPaymentDatePicker.getValue() == null) {
-            throw new IllegalArgumentException("請選取扣繳給付日期");
-        }
-        return List.of(new TaxExportService.WithholdingRow(
-                taxGuiField.getText() == null ? "" : taxGuiField.getText().trim(),
-                taxCompanyField.getText() == null ? "" : taxCompanyField.getText().trim(),
-                whPayeeNameField.getText(), whPayeeIdField.getText(), whCategoryField.getText(),
-                whPaymentDatePicker.getValue(),
-                parseMoneyField(whGrossField, "給付總額"),
-                parseMoneyField(whWithheldField, "扣繳稅額")));
+        return taxAssemblyService.assembleWithholding(
+                taxGuiField.getText(), taxCompanyField.getText(), whRowsArea.getText());
+    }
+
+    /** 扣繳多筆總額核對摘要（筆數與合計，元），匯出前後皆顯示供核對。 */
+    private String withholdingSummary(String label, List<TaxExportService.WithholdingRow> rows) {
+        var totals = taxExportService.summarizeWithholding(rows);
+        return label + "（多筆人工輸入，共 " + totals.rowCount() + " 筆：給付總額合計 "
+                + MoneyUtil.format(totals.grossMinor()) + "、扣繳稅額合計 "
+                + MoneyUtil.format(totals.withheldMinor()) + "、給付淨額合計 "
+                + MoneyUtil.format(totals.netMinor()) + " 元）";
     }
 
     @FXML
@@ -804,7 +852,7 @@ host.showError("匯出失敗", e.getMessage());
         try {
             var rows = withholdingInput();
             exportTaxFile("匯出扣繳憑單資料檔 CSV", "withholding-" + LocalDate.now() + ".csv",
-                    "CSV 檔案 (*.csv)", "*.csv", "扣繳憑單資料檔（單筆人工輸入）",
+                    "CSV 檔案 (*.csv)", "*.csv", withholdingSummary("扣繳憑單資料檔", rows),
                     target -> taxExportService.exportWithholdingCsvToFile(rows, target));
         } catch (Exception e) {
             taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
@@ -817,7 +865,7 @@ host.showError("匯出失敗", e.getMessage());
         try {
             var rows = withholdingInput();
             exportTaxFile("匯出扣繳憑單固定格式文字檔", "withholding-" + LocalDate.now() + ".txt",
-                    "文字檔 (*.txt)", "*.txt", "扣繳憑單固定格式文字檔（單筆人工輸入）",
+                    "文字檔 (*.txt)", "*.txt", withholdingSummary("扣繳憑單固定格式文字檔", rows),
                     target -> taxExportService.exportWithholdingFixedWidthToFile(rows, target));
         } catch (Exception e) {
             taxExportResultLabel.setText("匯出失敗：" + e.getMessage());

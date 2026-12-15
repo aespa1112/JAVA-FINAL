@@ -52,7 +52,9 @@ import java.util.TreeSet;
  *       清單未變動（申請後新增附件／保管更正使清單不一致即拒絕，
  *       須取消批次後重新申請），狀態 APPROVED。系統僅一位 CHECKER
  *       時無法完成核准，須另建第二位 CHECKER 帳號，不開後門。</li>
- *   <li><b>執行</b>（CHECKER，可為申請人或核准人）：再次驗證閘門與
+ *   <li><b>執行</b>（CHECKER，<b>不得為申請人</b>——L6 雙人控制延伸至
+ *       執行時點，核准人或其他 CHECKER 可執行；申請人執行一律拒絕並
+ *       寫 DESTROY_DENIED）：再次驗證閘門與
  *       清單，先走既有加密備份路徑自動備份（備份失敗中止、不銷毀
  *       任何項目），備份後再驗證一次閘門，才逐項執行：附件檔案
  *       覆寫（fsync）後刪除、紀錄列標記 DESTROYED 保留追溯（不物理
@@ -65,6 +67,20 @@ import java.util.TreeSet;
  *       銷毀前雜湊／保管編號／結果明細、雜湊鏈），trigger 禁止
  *       UPDATE／DELETE；審計日誌同步記錄申請／核准／執行／拒絕。</li>
  * </ol>
+ *
+ * <p><b>簽名圖檔銷毀（L5，schema v15 區段 3）</b>：獨立 SIGNATURE
+ * 批次（batch_type=SIGNATURE，不與年度項目混合，fiscal_year 固定 0
+ * 表示無會計年度），共用本服務雙人狀態機、執行前備份、銷毀證明與
+ * 審計，執行人不得為申請人（L6）一併適用。被任一傳票快照引用
+ * （制單／審核 snapshot id，含 DRAFT／POSTED／VOID——草稿日後過帳
+ * 即成已過帳引用，故一併阻擋）的簽名版本不得銷毀，申請／核准／
+ * 執行三時點皆檢查並明示引用傳票數；傳票列本不銷毀，故被引用
+ * 版本實務上長期保留，保留至引用傳票本身依保存規則處理（本系統
+ * 不銷毀傳票列）。未被引用者不受憑證保存年限屆滿閘門約束（簽名
+ * 無傳票年度、非原始憑證），但雙人流程與證明不減。現行版本可
+ * 銷毀（離職使用者清理），銷毀後該使用者視為未設定簽名、不回退
+ * 舊版，UI 明示警告。使用者離職／停用不自動刪除簽名，無自動
+ * 刪除路徑。簽名為內部簽核圖檔，不是政府 CA 電子簽章。</p>
  *
  * <p>檔案覆寫刪除降低殘留可讀性，但 SSD 磨損均衡與檔案系統日誌使
  * 覆寫不保證物理抹除（文件已披露）。外部未了結事項（訴訟、稅務
@@ -79,24 +95,37 @@ public class DestructionExecutionService {
     public static final String STATUS_PARTIALLY_EXECUTED = "PARTIALLY_EXECUTED";
     public static final String STATUS_CANCELLED = "CANCELLED";
 
+    /** 批次類型：年度保存屆滿銷毀（附件／保管，fiscal_year 為會計年度）。 */
+    public static final String BATCH_TYPE_RETENTION = "RETENTION";
+    /** 批次類型：未被傳票引用之簽名版本銷毀（L5，fiscal_year 固定 0）。 */
+    public static final String BATCH_TYPE_SIGNATURE = "SIGNATURE";
+
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final Object DESTRUCTION_LOCK = new Object();
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    /** 銷毀批次一列。 */
-    public record DestructionBatch(String id, int fiscalYear, String reason,
+    /** 銷毀批次一列（batchType RETENTION／SIGNATURE；SIGNATURE 批次 fiscalYear=0）。 */
+    public record DestructionBatch(String id, String batchType, int fiscalYear, String reason,
                                    String requestedBy, String requestedAt, String status,
                                    String approvedBy, String approvedAt,
                                    String executedBy, String executedAt,
-                                   String backupPath, String backupSha256) {}
+                                   String backupPath, String backupSha256) {
+        public boolean isSignatureBatch() {
+            return BATCH_TYPE_SIGNATURE.equals(batchType);
+        }
+    }
 
-    /** 銷毀批次項目一列（申請當下快照；status PENDING／DESTROYED／FAILED／CANCELLED）。 */
+    /** 銷毀批次項目一列（申請當下快照；status PENDING／DESTROYED／FAILED／CANCELLED）。
+     *  SIGNATURE 項目另含 signatureId／signatureUsername／signatureVersion 快照，
+     *  銷毀前 SHA-256 存 sha256Hex。 */
     public record DestructionItem(long id, String batchId, String itemKey, String itemType,
                                   Long attachmentId, Long custodyId, Long voucherId,
                                   String voucherDate, String custodyNo, String fileName,
                                   String storedPath, String sha256Hex, String status,
-                                  String errorMessage, String destroyedAt) {}
+                                  String errorMessage, String destroyedAt,
+                                  Long signatureId, String signatureUsername,
+                                  Integer signatureVersion) {}
 
     /** 銷毀證明一列（每次執行一筆，不可變）。 */
     public record DestructionCertificate(long id, String batchId, int fiscalYear,
@@ -132,6 +161,13 @@ public class DestructionExecutionService {
     private void ensureTables(Connection conn) throws SQLException {
         DbManager.migrateToV13(conn);
         retentionService.ensureTables(conn);
+        // L5：已升 v15 未跑區段 3 的帳套於服務入口冪等補齊結構。
+        DbManager.ensureSignatureDestructionSchema(conn);
+    }
+
+    /** DESTROY_DENIED 審計的 dataType（簽名批次為 SIGNATURE，其餘 VOUCHER）。 */
+    private static String deniedDataType(DestructionBatch batch) {
+        return batch.isSignatureBatch() ? "SIGNATURE" : "VOUCHER";
     }
 
     private static String requireChecker(String operator, String action) {
@@ -197,7 +233,7 @@ public class DestructionExecutionService {
                     items.add(new DestructionItem(0, null, "A:" + attachmentId, "ATTACHMENT",
                             attachmentId, null, rs.getLong("voucher_id"),
                             rs.getString("voucher_date"), null, rs.getString("file_name"),
-                            storedPath, sha, "PENDING", null, null));
+                            storedPath, sha, "PENDING", null, null, null, null, null));
                 }
             }
         }
@@ -234,7 +270,7 @@ public class DestructionExecutionService {
                             attachmentId, custodyId, voucherId,
                             voucherDate != null ? voucherDate : attachVoucherDate,
                             rs.getString("custody_no"), null, null, null,
-                            "PENDING", null, null));
+                            "PENDING", null, null, null, null, null));
                 }
             }
         }
@@ -281,24 +317,26 @@ public class DestructionExecutionService {
                                 + " 無可銷毀之附件或保管索引（清單為空），不建立銷毀批次");
                     }
                     assertNoOpenOverlap(conn, scope);
-                    String batchId = newBatchId(conn, fiscalYear);
+                    String batchId = newBatchId(conn, "DST-" + fiscalYear + "-");
                     String requestedAt = now();
                     try (PreparedStatement ps = conn.prepareStatement(
-                            "INSERT INTO destruction_batches (id, fiscal_year, reason, "
-                            + "requested_by, requested_at, status) VALUES (?,?,?,?,?,?)")) {
+                            "INSERT INTO destruction_batches (id, batch_type, fiscal_year, reason, "
+                            + "requested_by, requested_at, status) VALUES (?,?,?,?,?,?,?)")) {
                         ps.setString(1, batchId);
-                        ps.setInt(2, fiscalYear);
-                        ps.setString(3, reason.trim());
-                        ps.setString(4, norm);
-                        ps.setString(5, requestedAt);
-                        ps.setString(6, STATUS_REQUESTED);
+                        ps.setString(2, BATCH_TYPE_RETENTION);
+                        ps.setInt(3, fiscalYear);
+                        ps.setString(4, reason.trim());
+                        ps.setString(5, norm);
+                        ps.setString(6, requestedAt);
+                        ps.setString(7, STATUS_REQUESTED);
                         ps.executeUpdate();
                     }
                     for (DestructionItem item : scope) {
                         insertItem(conn, batchId, item);
                     }
                     auditDao.log(conn, "DESTROY_REQUEST", "destruction_batches", null, norm,
-                            null, "batchId=" + batchId + "; fiscalYear=" + fiscalYear
+                            null, "batchId=" + batchId + "; batchType=" + BATCH_TYPE_RETENTION
+                                    + "; fiscalYear=" + fiscalYear
                                     + "; items=" + scope.size() + "; reason=" + reason.trim());
                     conn.commit();
                     return getBatch(conn, batchId);
@@ -321,10 +359,274 @@ public class DestructionExecutionService {
         }
     }
 
-    private String newBatchId(Connection conn, int fiscalYear) throws SQLException {
+    // ---------- 簽名銷毀申請（L5） ----------
+
+    /**
+     * 簽名銷毀候選一列（預覽）：未銷毀版本、是否現行版本、引用傳票數
+     * （postedReferenceCount 含 POSTED／VOID，draftReferenceCount 為
+     * DRAFT）、是否已在未結批次、是否可申請銷毀（eligible）。
+     */
+    public record SignatureDestructionCandidate(long signatureId, String username, int version,
+                                                String fileName, String sha256Hex,
+                                                String uploadedAt, boolean currentVersion,
+                                                int postedReferenceCount,
+                                                int draftReferenceCount,
+                                                boolean inOpenBatch, boolean eligible) {}
+
+    /** 簽名版本引用傳票數（依傳票狀態分計）。 */
+    private record SignatureReferences(int postedOrVoid, int draft) {
+        int total() {
+            return postedOrVoid + draft;
+        }
+    }
+
+    private record SignatureRow(long id, String username, int version, String fileName,
+                                String storedPath, String sha256Hex, String destroyedAt,
+                                String destructionBatchId) {}
+
+    /**
+     * 預覽簽名銷毀候選清單（僅 CHECKER）：全部未銷毀簽名版本與引用
+     * 狀況。被傳票引用或已在未結批次者 eligible=false 並明示原因
+     * 欄位；現行版本標記 currentVersion（銷毀後該使用者視為未設定
+     * 簽名，申請前須明示警告）。
+     */
+    public List<SignatureDestructionCandidate> previewSignatureDestructionScope(String operator) {
+        requireChecker(operator, "預覽簽名銷毀清單");
+        synchronized (DESTRUCTION_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+                List<SignatureDestructionCandidate> list = new ArrayList<>();
+                String sql = "SELECT s.id, s.username, s.version, s.file_name, s.sha256_hex, "
+                        + "s.uploaded_at, "
+                        + "(SELECT MAX(s2.version) FROM user_signatures s2 "
+                        + "WHERE s2.username = s.username COLLATE NOCASE) AS max_version, "
+                        + "EXISTS (SELECT 1 FROM destruction_batch_items i "
+                        + "WHERE i.item_type = 'SIGNATURE' AND i.signature_id = s.id "
+                        + "AND i.status IN ('PENDING', 'FAILED')) AS in_open_batch "
+                        + "FROM user_signatures s WHERE s.destroyed_at IS NULL "
+                        + "ORDER BY s.username, s.version";
+                try (PreparedStatement ps = conn.prepareStatement(sql);
+                     ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        long signatureId = rs.getLong("id");
+                        SignatureReferences refs = countSignatureReferences(conn, signatureId);
+                        boolean inOpenBatch = rs.getInt("in_open_batch") != 0;
+                        list.add(new SignatureDestructionCandidate(
+                                signatureId, rs.getString("username"), rs.getInt("version"),
+                                rs.getString("file_name"), rs.getString("sha256_hex"),
+                                rs.getString("uploaded_at"),
+                                rs.getInt("version") == rs.getInt("max_version"),
+                                refs.postedOrVoid(), refs.draft(), inOpenBatch,
+                                refs.total() == 0 && !inOpenBatch));
+                    }
+                }
+                return list;
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("預覽簽名銷毀清單失敗: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * 提出簽名銷毀申請（CHECKER，L5）：指定未被任何傳票引用的簽名
+     * 版本識別清單，系統快照版本識別與銷毀前 SHA-256，建立獨立
+     * SIGNATURE 批次（不與年度項目混合、不受憑證保存年限閘門
+     * 約束）。被引用、已銷毀、不存在或已在未結批次者拒絕並寫
+     * DESTROY_DENIED；拒絕訊息明示引用傳票數。現行版本可申請，
+     * 審計註記 includesCurrentVersion（銷毀後該使用者視為未設定
+     * 簽名，UI 須明示警告）。
+     */
+    public DestructionBatch requestSignatureDestruction(List<Long> signatureIds, String reason,
+                                                        String operator) {
+        String norm = requireChecker(operator, "申請簽名銷毀");
+        if (reason == null || reason.isBlank()) {
+            throw new BusinessException("簽名銷毀申請必須填寫原因");
+        }
+        if (signatureIds == null || signatureIds.isEmpty()) {
+            throw new BusinessException("簽名銷毀申請必須指定至少一個簽名版本");
+        }
+        List<Long> ids = new ArrayList<>(new java.util.LinkedHashSet<>(signatureIds));
+        synchronized (DESTRUCTION_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+                boolean originAutoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                try {
+                    List<DestructionItem> scope = new ArrayList<>();
+                    boolean includesCurrent = false;
+                    for (Long signatureId : ids) {
+                        if (signatureId == null || signatureId <= 0) {
+                            throw new BusinessException("簽名版本識別不合法: " + signatureId);
+                        }
+                        SignatureRow row = loadSignatureRow(conn, signatureId);
+                        if (row == null) {
+                            throw new BusinessException("簽名版本不存在（ID: " + signatureId + "）");
+                        }
+                        if (row.destroyedAt() != null) {
+                            throw new BusinessException("簽名版本 " + row.username()
+                                    + " v" + row.version() + "（ID: " + signatureId
+                                    + "）已銷毀，不可重複申請");
+                        }
+                        assertSignatureUnreferenced(conn, row);
+                        if (isCurrentSignatureVersion(conn, row)) {
+                            includesCurrent = true;
+                        }
+                        scope.add(new DestructionItem(0, null, "S:" + signatureId, "SIGNATURE",
+                                null, null, null, null, null, row.fileName(),
+                                row.storedPath(), row.sha256Hex(), "PENDING", null, null,
+                                signatureId, row.username(), row.version()));
+                    }
+                    assertNoOpenOverlap(conn, scope);
+                    String batchId = newBatchId(conn, "DST-SIG-");
+                    String requestedAt = now();
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "INSERT INTO destruction_batches (id, batch_type, fiscal_year, reason, "
+                            + "requested_by, requested_at, status) VALUES (?,?,?,?,?,?,?)")) {
+                        ps.setString(1, batchId);
+                        ps.setString(2, BATCH_TYPE_SIGNATURE);
+                        ps.setInt(3, 0);
+                        ps.setString(4, reason.trim());
+                        ps.setString(5, norm);
+                        ps.setString(6, requestedAt);
+                        ps.setString(7, STATUS_REQUESTED);
+                        ps.executeUpdate();
+                    }
+                    for (DestructionItem item : scope) {
+                        insertItem(conn, batchId, item);
+                    }
+                    auditDao.log(conn, "DESTROY_REQUEST", "destruction_batches", null, norm,
+                            null, "batchId=" + batchId + "; batchType=" + BATCH_TYPE_SIGNATURE
+                                    + "; signatureIds=" + ids + "; items=" + scope.size()
+                                    + "; includesCurrentVersion=" + includesCurrent
+                                    + "; reason=" + reason.trim());
+                    conn.commit();
+                    return getBatch(conn, batchId);
+                } catch (Exception e) {
+                    conn.rollback();
+                    if (e instanceof BusinessException be) {
+                        retentionService.logDestructionDenied("SIGNATURE",
+                                "signatureIds=" + ids, norm, be.getMessage());
+                        throw be;
+                    }
+                    throw new BusinessException("提出簽名銷毀申請失敗: " + e.getMessage(), e);
+                } finally {
+                    conn.setAutoCommit(originAutoCommit);
+                }
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("提出簽名銷毀申請失敗: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private SignatureRow loadSignatureRow(Connection conn, long signatureId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, username, version, file_name, stored_path, sha256_hex, "
+                        + "destroyed_at, destruction_batch_id FROM user_signatures WHERE id = ?")) {
+            ps.setLong(1, signatureId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                return new SignatureRow(rs.getLong("id"), rs.getString("username"),
+                        rs.getInt("version"), rs.getString("file_name"),
+                        rs.getString("stored_path"), rs.getString("sha256_hex"),
+                        rs.getString("destroyed_at"), rs.getString("destruction_batch_id"));
+            }
+        }
+    }
+
+    /** 引用傳票數：制單或審核快照指向此簽名版本的傳票，依狀態分計。 */
+    private SignatureReferences countSignatureReferences(Connection conn, long signatureId)
+            throws SQLException {
+        int postedOrVoid = 0;
+        int draft = 0;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT status, COUNT(*) AS cnt FROM vouchers "
+                + "WHERE preparer_signature_id = ? OR reviewer_signature_id = ? "
+                + "GROUP BY status")) {
+            ps.setLong(1, signatureId);
+            ps.setLong(2, signatureId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if ("DRAFT".equals(rs.getString("status"))) {
+                        draft += rs.getInt("cnt");
+                    } else {
+                        postedOrVoid += rs.getInt("cnt");
+                    }
+                }
+            }
+        }
+        return new SignatureReferences(postedOrVoid, draft);
+    }
+
+    /**
+     * 被引用簽名版本不得銷毀（L5 三時點共用檢查）：已過帳（POSTED／
+     * VOID）引用為硬性阻擋；DRAFT 引用一併阻擋——草稿日後過帳即成
+     * 已過帳引用，若先銷毀將使已過帳傳票快照指向已銷毀圖檔。
+     */
+    private void assertSignatureUnreferenced(Connection conn, SignatureRow row)
+            throws SQLException {
+        SignatureReferences refs = countSignatureReferences(conn, row.id());
+        if (refs.total() > 0) {
+            throw new BusinessException("簽名版本 " + row.username() + " v" + row.version()
+                    + "（ID: " + row.id() + "）被 " + refs.total() + " 張傳票快照引用"
+                    + "（已過帳／作廢 " + refs.postedOrVoid() + " 張、草稿 " + refs.draft()
+                    + " 張），不得銷毀；被引用版本保留至引用傳票本身依保存規則處理"
+                    + "（傳票列本不銷毀，實務上長期保留）");
+        }
+    }
+
+    private boolean isCurrentSignatureVersion(Connection conn, SignatureRow row)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT MAX(version) FROM user_signatures WHERE username = ? COLLATE NOCASE")) {
+            ps.setString(1, row.username());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) == row.version();
+            }
+        }
+    }
+
+    /**
+     * 簽名批次未銷毀項目重驗（核准／執行時點）：版本仍存在、未銷毀、
+     * 快照（使用者／版本／路徑／雜湊）未變動、仍未被任何傳票引用。
+     * 申請後傳票快照引用該版本（例如使用者以現行簽名制單）即拒絕，
+     * 須取消批次後重新評估。
+     */
+    private void assertSignatureItemsStillEligible(Connection conn, DestructionBatch batch)
+            throws SQLException {
+        for (DestructionItem item : listItems(conn, batch.id())) {
+            if (!"PENDING".equals(item.status()) && !"FAILED".equals(item.status())) {
+                continue;
+            }
+            SignatureRow row = loadSignatureRow(conn, item.signatureId());
+            if (row == null) {
+                throw new BusinessException("簽名版本紀錄不存在（ID: " + item.signatureId()
+                        + "），拒絕繼續銷毀批次 [" + batch.id() + "]");
+            }
+            if (row.destroyedAt() != null) {
+                throw new BusinessException("簽名版本 " + row.username() + " v" + row.version()
+                        + " 已於批次 [" + row.destructionBatchId() + "] 銷毀，拒絕繼續本批次");
+            }
+            if (!row.username().equals(item.signatureUsername())
+                    || row.version() != item.signatureVersion()
+                    || !row.storedPath().equals(item.storedPath())
+                    || !row.sha256Hex().equalsIgnoreCase(item.sha256Hex())) {
+                throw new BusinessException("簽名版本 " + row.username() + " v" + row.version()
+                        + " 與申請快照不一致，拒絕繼續銷毀批次 [" + batch.id() + "]");
+            }
+            assertSignatureUnreferenced(conn, row);
+        }
+    }
+
+    private String newBatchId(Connection conn, String prefix) throws SQLException {
         String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
         for (int attempt = 0; attempt < 20; attempt++) {
-            String candidate = "DST-" + fiscalYear + "-" + stamp + "-"
+            String candidate = prefix + stamp + "-"
                     + String.format("%04x", RANDOM.nextInt(0x10000));
             try (PreparedStatement ps = conn.prepareStatement(
                     "SELECT 1 FROM destruction_batches WHERE id = ?")) {
@@ -343,7 +645,8 @@ public class DestructionExecutionService {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO destruction_batch_items (batch_id, item_key, item_type, "
                 + "attachment_id, custody_id, voucher_id, voucher_date, custody_no, "
-                + "file_name, stored_path, sha256_hex, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                + "file_name, stored_path, sha256_hex, signature_id, signature_username, "
+                + "signature_version, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, batchId);
             ps.setString(2, item.itemKey());
             ps.setString(3, item.itemType());
@@ -355,22 +658,35 @@ public class DestructionExecutionService {
             ps.setString(9, item.fileName());
             ps.setString(10, item.storedPath());
             ps.setString(11, item.sha256Hex());
-            ps.setString(12, "PENDING");
+            setNullableLong(ps, 12, item.signatureId());
+            ps.setString(13, item.signatureUsername());
+            if (item.signatureVersion() != null) {
+                ps.setInt(14, item.signatureVersion());
+            } else {
+                ps.setNull(14, Types.INTEGER);
+            }
+            ps.setString(15, "PENDING");
             ps.executeUpdate();
         }
     }
 
     private void assertNoOpenOverlap(Connection conn, List<DestructionItem> scope) throws SQLException {
         for (DestructionItem item : scope) {
-            String sql = "ATTACHMENT".equals(item.itemType())
-                    ? "SELECT batch_id FROM destruction_batch_items WHERE attachment_id = ? "
-                            + "AND status IN ('PENDING', 'FAILED')"
-                    : "SELECT batch_id FROM destruction_batch_items WHERE custody_id = ? "
-                            + "AND status IN ('PENDING', 'FAILED')";
-            long targetId = "ATTACHMENT".equals(item.itemType())
-                    ? item.attachmentId() : item.custodyId();
+            String column = switch (item.itemType()) {
+                case "ATTACHMENT" -> "attachment_id";
+                case "SIGNATURE" -> "signature_id";
+                default -> "custody_id";
+            };
+            String sql = "SELECT batch_id FROM destruction_batch_items WHERE " + column
+                    + " = ? AND item_type = ? AND status IN ('PENDING', 'FAILED')";
+            long targetId = switch (item.itemType()) {
+                case "ATTACHMENT" -> item.attachmentId();
+                case "SIGNATURE" -> item.signatureId();
+                default -> item.custodyId();
+            };
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setLong(1, targetId);
+                ps.setString(2, item.itemType());
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
                         throw new BusinessException("銷毀項目 " + item.itemKey()
@@ -395,8 +711,10 @@ public class DestructionExecutionService {
                 ensureTables(conn);
                 boolean originAutoCommit = conn.getAutoCommit();
                 conn.setAutoCommit(false);
+                String deniedType = "VOUCHER";
                 try {
                     DestructionBatch batch = getBatch(conn, batchId);
+                    deniedType = deniedDataType(batch);
                     if (!STATUS_REQUESTED.equals(batch.status())) {
                         throw new BusinessException("銷毀批次 [" + batchId + "] 狀態為 "
                                 + batch.status() + "，僅 REQUESTED 批次可核准");
@@ -405,9 +723,15 @@ public class DestructionExecutionService {
                         throw new BusinessException("雙人核准：銷毀申請人（" + batch.requestedBy()
                                 + "）不得核准自己的申請，須由另一位 CHECKER 核准");
                     }
-                    retentionService.requireDestructionGateForYear(
-                            conn, batch.fiscalYear(), LocalDate.now());
-                    assertScopeUnchanged(conn, batch);
+                    if (batch.isSignatureBatch()) {
+                        // L5：簽名批次不受憑證保存年限閘門約束，改重驗
+                        // 未引用／未銷毀／快照未變動。
+                        assertSignatureItemsStillEligible(conn, batch);
+                    } else {
+                        retentionService.requireDestructionGateForYear(
+                                conn, batch.fiscalYear(), LocalDate.now());
+                        assertScopeUnchanged(conn, batch);
+                    }
                     String approvedAt = now();
                     try (PreparedStatement ps = conn.prepareStatement(
                             "UPDATE destruction_batches SET status = ?, approved_by = ?, "
@@ -423,14 +747,18 @@ public class DestructionExecutionService {
                     }
                     auditDao.log(conn, "DESTROY_BATCH_APPROVE", "destruction_batches", null, norm,
                             "batchId=" + batchId + "; requestedBy=" + batch.requestedBy(),
-                            "batchId=" + batchId + "; fiscalYear=" + batch.fiscalYear()
-                                    + "; approvedBy=" + norm + "; closingBasis=REGISTERED");
+                            "batchId=" + batchId + "; batchType=" + batch.batchType()
+                                    + "; fiscalYear=" + batch.fiscalYear()
+                                    + "; approvedBy=" + norm
+                                    + (batch.isSignatureBatch()
+                                            ? "; basis=SIGNATURE_UNREFERENCED_POLICY"
+                                            : "; closingBasis=REGISTERED"));
                     conn.commit();
                     return getBatch(conn, batchId);
                 } catch (Exception e) {
                     conn.rollback();
                     if (e instanceof BusinessException be) {
-                        retentionService.logDestructionDenied("VOUCHER",
+                        retentionService.logDestructionDenied(deniedType,
                                 "batchId=" + batchId, norm, be.getMessage());
                         throw be;
                     }
@@ -538,7 +866,9 @@ public class DestructionExecutionService {
     // ---------- 執行 ----------
 
     /**
-     * 執行已核准銷毀批次（CHECKER）：閘門與清單驗證 → 執行前自動
+     * 執行已核准銷毀批次（CHECKER，執行人不得為申請人——L6，核准人
+     * 或其他 CHECKER 可執行，申請人執行拒絕並寫 DESTROY_DENIED）：
+     * 閘門與清單驗證 → 執行前自動
      * 加密備份（失敗中止）→ 再次驗證 → 逐項銷毀 → 銷毀證明。
      * PARTIALLY_EXECUTED 批次重跑僅處理未銷毀項並重新備份；
      * EXECUTED 批次重跑冪等回傳既有結果（不備份、不新增證明）。
@@ -558,6 +888,17 @@ public class DestructionExecutionService {
             try (Connection conn = DbManager.get()) {
                 ensureTables(conn);
                 batch = getBatch(conn, batchId);
+                // L6：執行人不得為申請人（核准人或其他 CHECKER 可執行）。
+                // 含 PARTIALLY_EXECUTED 重跑與 EXECUTED 冪等重跑在內，
+                // 執行入口一律檢查，拒絕寫 DESTROY_DENIED 審計。
+                if (norm.equals(batch.requestedBy())) {
+                    String msg = "銷毀執行人不得為申請人（申請人：" + batch.requestedBy()
+                            + "）：雙人控制延伸至執行時點，須由核准人或其他 CHECKER 執行批次 ["
+                            + batchId + "]";
+                    retentionService.logDestructionDenied(deniedDataType(batch),
+                            "batchId=" + batchId, norm, msg);
+                    throw new BusinessException(msg);
+                }
                 if (STATUS_EXECUTED.equals(batch.status())) {
                     List<DestructionItem> items = listItems(conn, batchId);
                     int totalDestroyed = (int) items.stream()
@@ -574,11 +915,15 @@ public class DestructionExecutionService {
                             + batch.status() + "，僅 APPROVED／PARTIALLY_EXECUTED 批次可執行");
                 }
                 try {
-                    retentionService.requireDestructionGateForYear(
-                            conn, batch.fiscalYear(), LocalDate.now());
-                    assertScopeUnchanged(conn, batch);
+                    if (batch.isSignatureBatch()) {
+                        assertSignatureItemsStillEligible(conn, batch);
+                    } else {
+                        retentionService.requireDestructionGateForYear(
+                                conn, batch.fiscalYear(), LocalDate.now());
+                        assertScopeUnchanged(conn, batch);
+                    }
                 } catch (BusinessException e) {
-                    retentionService.logDestructionDenied("VOUCHER",
+                    retentionService.logDestructionDenied(deniedDataType(batch),
                             "batchId=" + batchId, norm, e.getMessage());
                     throw e;
                 }
@@ -593,7 +938,8 @@ public class DestructionExecutionService {
             if (!dbFile.toAbsolutePath().normalize().equals(currentDb)) {
                 String msg = "執行前備份來源須為目前帳套（" + currentDb
                         + "），實際指定：" + dbFile.toAbsolutePath().normalize();
-                retentionService.logDestructionDenied("VOUCHER", "batchId=" + batchId, norm, msg);
+                retentionService.logDestructionDenied(deniedDataType(batch),
+                        "batchId=" + batchId, norm, msg);
                 throw new BusinessException(msg);
             }
 
@@ -604,7 +950,8 @@ public class DestructionExecutionService {
                 backupSha = AttachmentService.sha256Hex(backupPath);
             } catch (IOException | RuntimeException e) {
                 String msg = "執行前自動備份失敗，中止銷毀（未銷毀任何項目）: " + e.getMessage();
-                retentionService.logDestructionDenied("VOUCHER", "batchId=" + batchId, norm, msg);
+                retentionService.logDestructionDenied(deniedDataType(batch),
+                        "batchId=" + batchId, norm, msg);
                 throw new BusinessException(msg, e);
             }
 
@@ -634,11 +981,15 @@ public class DestructionExecutionService {
                 // 備份後再次驗證閘門與清單（備份期間條件變化仍須擋下）
                 DestructionBatch refreshed = getBatch(conn, batchId);
                 try {
-                    retentionService.requireDestructionGateForYear(
-                            conn, refreshed.fiscalYear(), LocalDate.now());
-                    assertScopeUnchanged(conn, refreshed);
+                    if (refreshed.isSignatureBatch()) {
+                        assertSignatureItemsStillEligible(conn, refreshed);
+                    } else {
+                        retentionService.requireDestructionGateForYear(
+                                conn, refreshed.fiscalYear(), LocalDate.now());
+                        assertScopeUnchanged(conn, refreshed);
+                    }
                 } catch (BusinessException e) {
-                    retentionService.logDestructionDenied("VOUCHER",
+                    retentionService.logDestructionDenied(deniedDataType(refreshed),
                             "batchId=" + batchId, norm, e.getMessage());
                     throw e;
                 }
@@ -679,6 +1030,8 @@ public class DestructionExecutionService {
                 if ("ATTACHMENT".equals(item.itemType())) {
                     destroyAttachmentItem(batch, item, norm);
                     attachmentDestroyed.put(item.attachmentId(), Boolean.TRUE);
+                } else if ("SIGNATURE".equals(item.itemType())) {
+                    destroySignatureItem(batch, item, norm);
                 } else {
                     if (item.attachmentId() != null
                             && attachmentDestroyed.containsKey(item.attachmentId())
@@ -728,7 +1081,8 @@ public class DestructionExecutionService {
                         STATUS_EXECUTED.equals(resultStatus) ? "DESTROY_EXECUTE" : "DESTROY_PARTIAL",
                         "destruction_batches", certificateId, norm,
                         "batchId=" + batch.id() + "; status=" + batch.status(),
-                        "batchId=" + batch.id() + "; fiscalYear=" + batch.fiscalYear()
+                        "batchId=" + batch.id() + "; batchType=" + batch.batchType()
+                                + "; fiscalYear=" + batch.fiscalYear()
                                 + "; requestedBy=" + batch.requestedBy()
                                 + "; approvedBy=" + batch.approvedBy()
                                 + "; executedBy=" + norm
@@ -838,6 +1192,131 @@ public class DestructionExecutionService {
                 throw e;
             } finally {
                 conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * 執行單一簽名項目（L5）：圖檔雜湊與申請快照相符才覆寫刪除，
+     * 版本列標記已銷毀（trigger 僅允許此一次性標記），不物理刪列。
+     * 執行當下再驗未被引用（備份後重驗與逐項執行之間的競態防護）。
+     */
+    private void destroySignatureItem(DestructionBatch batch, DestructionItem item,
+                                      String norm) throws Exception {
+        SignatureRow row;
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            row = loadSignatureRow(conn, item.signatureId());
+            if (row == null) {
+                throw new BusinessException("簽名版本紀錄不存在（ID: " + item.signatureId() + "）");
+            }
+            if (row.destroyedAt() != null) {
+                if (batch.id().equals(row.destructionBatchId())) {
+                    markItemDestroyed(item.id());
+                    return;
+                }
+                throw new BusinessException("簽名版本 " + row.username() + " v" + row.version()
+                        + " 已於批次 [" + row.destructionBatchId() + "] 銷毀，拒絕重複銷毀");
+            }
+            assertSignatureUnreferenced(conn, row);
+        }
+        if (!row.storedPath().equals(item.storedPath())) {
+            throw new BusinessException("簽名圖檔儲存路徑與申請快照不一致（快照："
+                    + item.storedPath() + "，現行：" + row.storedPath() + "），拒絕銷毀");
+        }
+        if (!row.sha256Hex().equalsIgnoreCase(item.sha256Hex())) {
+            throw new BusinessException("簽名圖檔雜湊紀錄與申請快照不一致，拒絕銷毀");
+        }
+        Path path = Paths.get(row.storedPath());
+        boolean alreadyMissing = !Files.exists(path, LinkOption.NOFOLLOW_LINKS);
+        if (!alreadyMissing) {
+            if (Files.isSymbolicLink(path)
+                    || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw new BusinessException("簽名圖檔非一般檔案或為符號連結，拒絕銷毀: " + path);
+            }
+            com.ledger.config.TenantPathResolver.assertNoSymlinkOrJunction(
+                    path.toAbsolutePath().normalize(),
+                    AttachmentService.getAttachmentsRoot());
+            String actual = AttachmentService.sha256Hex(path);
+            if (!item.sha256Hex().equalsIgnoreCase(actual)) {
+                throw new BusinessException("簽名圖檔雜湊與申請快照不符（疑似竄改或更換），拒絕銷毀");
+            }
+            AttachmentService.secureOverwriteDelete(path);
+        }
+        String destroyedAt = now();
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                int updated;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE user_signatures SET destroyed_at = ?, destroyed_by = ?, "
+                        + "destruction_batch_id = ? WHERE id = ? AND destroyed_at IS NULL")) {
+                    ps.setString(1, destroyedAt);
+                    ps.setString(2, norm);
+                    ps.setString(3, batch.id());
+                    ps.setLong(4, item.signatureId());
+                    updated = ps.executeUpdate();
+                }
+                if (updated != 1) {
+                    throw new BusinessException("簽名版本狀態已變更，標記銷毀中止（ID: "
+                            + item.signatureId() + "）");
+                }
+                updateItemDestroyed(conn, item.id(), destroyedAt,
+                        alreadyMissing ? "圖檔於執行前已不存在，僅標記銷毀" : null);
+                upsertSignatureDestructionLog(conn, batch, item);
+                auditDao.log(conn, "SIGNATURE_DESTROY", "user_signatures",
+                        item.signatureId(), norm,
+                        "username=" + item.signatureUsername()
+                                + "; version=" + item.signatureVersion()
+                                + "; sha256=" + item.sha256Hex(),
+                        "status=DESTROYED; batchId=" + batch.id()
+                                + (alreadyMissing ? "; fileAlreadyMissing=true" : ""));
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                throw e;
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /** 簽名銷毀同步 destruction_log（data_type=SIGNATURE，無會計年度／保存年限）。 */
+    private void upsertSignatureDestructionLog(Connection conn, DestructionBatch batch,
+                                               DestructionItem item) throws SQLException {
+        retentionService.ensureTables(conn);
+        String targetRef = "signature:" + item.signatureId();
+        Long existingId = null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id FROM destruction_log WHERE data_type = 'SIGNATURE' AND target_ref = ?")) {
+            ps.setString(1, targetRef);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    existingId = rs.getLong(1);
+                }
+            }
+        }
+        if (existingId != null) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE destruction_log SET batch_id = ?, status = 'EXECUTED' WHERE id = ?")) {
+                ps.setString(1, batch.id());
+                ps.setLong(2, existingId);
+                ps.executeUpdate();
+            }
+        } else {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO destruction_log (batch_id, data_type, target_ref, "
+                    + "fiscal_year, record_date, closing_completion_date, reason, "
+                    + "approved_by, status, retention_years) "
+                    + "VALUES (?,?,?,NULL,NULL,NULL,?,?,'EXECUTED',NULL)")) {
+                ps.setString(1, batch.id());
+                ps.setString(2, "SIGNATURE");
+                ps.setString(3, targetRef);
+                ps.setString(4, batch.reason());
+                ps.setString(5, batch.approvedBy());
+                ps.executeUpdate();
             }
         }
     }
@@ -988,6 +1467,9 @@ public class DestructionExecutionService {
                     .append("; type=").append(item.itemType())
                     .append("; attachmentId=").append(item.attachmentId())
                     .append("; custodyId=").append(item.custodyId())
+                    .append("; signatureId=").append(item.signatureId())
+                    .append("; signatureUsername=").append(item.signatureUsername())
+                    .append("; signatureVersion=").append(item.signatureVersion())
                     .append("; custodyNo=").append(item.custodyNo())
                     .append("; voucherId=").append(item.voucherId())
                     .append("; file=").append(item.fileName())
@@ -1005,7 +1487,8 @@ public class DestructionExecutionService {
                 prevHash = rs.getString(1);
             }
         }
-        String canonical = prevHash + "|" + batch.id() + "|" + batch.fiscalYear()
+        String canonical = prevHash + "|" + batch.id() + "|" + batch.batchType()
+                + "|" + batch.fiscalYear()
                 + "|" + batch.requestedBy() + "|" + batch.approvedBy() + "|" + norm
                 + "|" + executedAt + "|" + backupPath + "|" + backupSha
                 + "|" + resultStatus + "|" + destroyedThisRun + "|" + failed
@@ -1071,7 +1554,7 @@ public class DestructionExecutionService {
             throw new BusinessException("銷毀批次編號不可為空");
         }
         try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT id, fiscal_year, reason, requested_by, requested_at, status, "
+                "SELECT id, batch_type, fiscal_year, reason, requested_by, requested_at, status, "
                 + "approved_by, approved_at, executed_by, executed_at, backup_path, "
                 + "backup_sha256 FROM destruction_batches WHERE id = ?")) {
             ps.setString(1, batchId.trim());
@@ -1090,7 +1573,7 @@ public class DestructionExecutionService {
             ensureTables(conn);
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery(
-                         "SELECT id, fiscal_year, reason, requested_by, requested_at, status, "
+                         "SELECT id, batch_type, fiscal_year, reason, requested_by, requested_at, status, "
                          + "approved_by, approved_at, executed_by, executed_at, backup_path, "
                          + "backup_sha256 FROM destruction_batches ORDER BY requested_at DESC, id DESC")) {
                 while (rs.next()) {
@@ -1117,7 +1600,8 @@ public class DestructionExecutionService {
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT id, batch_id, item_key, item_type, attachment_id, custody_id, "
                 + "voucher_id, voucher_date, custody_no, file_name, stored_path, "
-                + "sha256_hex, status, error_message, destroyed_at "
+                + "sha256_hex, status, error_message, destroyed_at, signature_id, "
+                + "signature_username, signature_version "
                 + "FROM destruction_batch_items WHERE batch_id = ? ORDER BY item_type, id")) {
             ps.setString(1, batchId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1164,7 +1648,8 @@ public class DestructionExecutionService {
     }
 
     private static DestructionBatch mapBatch(ResultSet rs) throws SQLException {
-        return new DestructionBatch(rs.getString("id"), rs.getInt("fiscal_year"),
+        return new DestructionBatch(rs.getString("id"), rs.getString("batch_type"),
+                rs.getInt("fiscal_year"),
                 rs.getString("reason"), rs.getString("requested_by"),
                 rs.getString("requested_at"), rs.getString("status"),
                 rs.getString("approved_by"), rs.getString("approved_at"),
@@ -1179,13 +1664,18 @@ public class DestructionExecutionService {
         Long custodyId = rs.wasNull() ? null : custodyVal;
         long voucherVal = rs.getLong("voucher_id");
         Long voucherId = rs.wasNull() ? null : voucherVal;
+        long signatureVal = rs.getLong("signature_id");
+        Long signatureId = rs.wasNull() ? null : signatureVal;
+        int signatureVersionVal = rs.getInt("signature_version");
+        Integer signatureVersion = rs.wasNull() ? null : signatureVersionVal;
         return new DestructionItem(rs.getLong("id"), rs.getString("batch_id"),
                 rs.getString("item_key"), rs.getString("item_type"),
                 attachmentId, custodyId, voucherId, rs.getString("voucher_date"),
                 rs.getString("custody_no"), rs.getString("file_name"),
                 rs.getString("stored_path"), rs.getString("sha256_hex"),
                 rs.getString("status"), rs.getString("error_message"),
-                rs.getString("destroyed_at"));
+                rs.getString("destroyed_at"), signatureId,
+                rs.getString("signature_username"), signatureVersion);
     }
 
     private static void setNullableLong(PreparedStatement ps, int index, Long value)

@@ -61,7 +61,7 @@ public class MigrationV10Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn), "升級後版本應為 14");
+            assertEquals(15, DbManager.getSchemaVersion(conn), "升級後版本應為 15");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
 
             // v10 新欄位／新表／索引／觸發器存在
@@ -89,14 +89,14 @@ public class MigrationV10Test {
                     + "AND estimated_total_units IS NULL AND estimated_total_hours IS NULL"));
 
             // 遷移稽核紀錄：schema_migrations 一筆＋audit_log 一筆（v9 → v10），操作人一致
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
-            String migOperator = queryString(conn, "SELECT operator FROM schema_migrations WHERE version = 14");
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
+            String migOperator = queryString(conn, "SELECT operator FROM schema_migrations WHERE version = 15");
             assertNotNull(migOperator, "schema_migrations.operator 不可為空");
             assertFalse(migOperator.isBlank(), "schema_migrations.operator 不可為空白");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 14 AND old_data = 'v9' AND new_data = 'v14'"));
+                    + "AND target = 'schema' AND record_id = 15 AND old_data = 'v9' AND new_data = 'v15'"));
             assertEquals(migOperator, queryString(conn,
-                    "SELECT operator FROM audit_log WHERE action = 'SCHEMA_MIGRATE' AND record_id = 14"),
+                    "SELECT operator FROM audit_log WHERE action = 'SCHEMA_MIGRATE' AND record_id = 15"),
                     "audit_log 操作人應與 schema_migrations 一致");
 
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
@@ -112,7 +112,7 @@ public class MigrationV10Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
             // 直接重複執行 migrateToV10 不可拋錯
             DbManager.migrateToV10(conn);
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM fixed_assets WHERE asset_code = 'FA-V10-001'"));
@@ -122,10 +122,10 @@ public class MigrationV10Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 14"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 15"));
         }
     }
 
@@ -134,15 +134,15 @@ public class MigrationV10Test {
     void freshDatabaseIsCompleteV10() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 14");
+            assertEquals(15, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 15");
             assertTrue(columnExists(conn, "fixed_assets", "estimated_total_units"));
             assertTrue(columnExists(conn, "fixed_assets", "estimated_total_hours"));
             assertTrue(tableExists(conn, "depreciation_usage_history"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_dep_usage_immutable_update'"));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 14 AND old_data = 'v0' AND new_data = 'v14'"));
+                    + "AND target = 'schema' AND record_id = 15 AND old_data = 'v0' AND new_data = 'v15'"));
         }
     }
 

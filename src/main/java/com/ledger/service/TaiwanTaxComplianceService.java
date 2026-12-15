@@ -494,12 +494,18 @@ public class TaiwanTaxComplianceService {
     }
 
     /**
-     * 各類所得扣繳稅額試算（依給付日區分法規版本，含 2018 年前後非居住者股利扣繳率 20% vs 21%）：
-     * - SALARY（薪資）: 居住者 5% / 非居住者 18%
-     * - RENT / PROFESSIONAL / ROYALTY / COMMISSION / INTEREST / COMPETITION_PRIZE: 居住者 10% / 非居住者 20%
-     * - RETIREMENT_SEVERANCE（退職所得）: 居住者 6% / 非居住者 18%
-     * - DIVIDEND（股利）: 居住者 0% / 非居住者 2018-01-01 前 20%、2018-01-01 起 21%
+     * 各類所得扣繳稅額試算（費率依給付日取 tax_rate_versions 適用版本，L4）：
+     * - SALARY（薪資）: 居住者 5% / 非居住者 18%（WH_SALARY_RES／_NONRES 種子）
+     * - RENT / PROFESSIONAL / ROYALTY / COMMISSION / INTEREST / COMPETITION_PRIZE:
+     *   居住者 10% / 非居住者 20%（WH_<類別>_RES／_NONRES 種子）
+     * - RETIREMENT_SEVERANCE（退職所得）: 居住者 6% / 非居住者 18%（種子）
+     * - DIVIDEND（股利）: 居住者 0%（不扣繳；版本表費率須大於 0，不登記）/
+     *   非居住者 2018-01-01 前 20%、2018-01-01 起 21%（DIV_NONRES 既有版本）
+     * 種子值沿用改版前程式寫死值，生效日 2010-01-01 為種子基準日、非法規
+     * 施行日主張；查無適用版本時退回同值 fallback，試算結果與改版前一致。
+     * 實際申報前須核對現行法規（INTERNAL_ESTIMATE_ONLY）。
      * 居住者每次應扣繳稅額不超過新臺幣 2,000 元免予扣繳；非居住者給付日起 10 日內須辦理扣繳申報。
+     * 稅額以 minor units（分）計、HALF_UP 四捨五入至分（既有邊界，L4 未變更）。
      */
     public WithholdingResult calculateWithholding(long grossPayMinor, String incomeCategory,
                                                   boolean isResident, LocalDate paymentDate) {
@@ -509,18 +515,9 @@ public class TaiwanTaxComplianceService {
         if (paymentDate == null) {
             throw new BusinessException("給付日期不可為空");
         }
-        String cat = incomeCategory == null ? "" : incomeCategory.trim().toUpperCase();
-        // 非居住者股利扣繳率按給付日取適用版本（tax_rate_versions；
-        // 2018-01-01 前 20%、2018-01-01 起 21%；查無版本時退回該日法定值）。
-        BigDecimal dividendNonResidentRate = rateVersionService.dividendNonResidentRate(paymentDate);
-        BigDecimal rate = switch (cat) {
-            case "SALARY" -> isResident ? new BigDecimal("0.05") : new BigDecimal("0.18");
-            case "RENT", "PROFESSIONAL", "ROYALTY", "COMMISSION", "INTEREST", "COMPETITION_PRIZE" ->
-                    isResident ? new BigDecimal("0.10") : new BigDecimal("0.20");
-            case "RETIREMENT_SEVERANCE" -> isResident ? new BigDecimal("0.06") : new BigDecimal("0.18");
-            case "DIVIDEND" -> isResident ? BigDecimal.ZERO : dividendNonResidentRate;
-            default -> throw new BusinessException("不支援的扣繳所得類別: " + incomeCategory);
-        };
+        // 扣繳率按給付日取適用版本（tax_rate_versions，L4 全類別版本化；
+        // 種子值＝改版前寫死值，查無版本時退回同值 fallback；不支援類別拋錯）。
+        BigDecimal rate = rateVersionService.withholdingRate(incomeCategory, isResident, paymentDate);
         long tax = BigDecimal.valueOf(grossPayMinor)
                 .multiply(rate)
                 .setScale(0, RoundingMode.HALF_UP)
