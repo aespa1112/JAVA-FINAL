@@ -158,6 +158,43 @@ public final class DbManager {
     }
 
     /**
+     * 租賃拒絕的結構化原因碼（I4）。需要程式化判別拒絕原因的呼叫端
+     * （例如 BackupService 完整性檢查區分「系統忙／路徑拒絕」與
+     * 「檔案損壞」）應看 {@link LeaseRejectedException#reason()}，
+     * 不得比對訊息措辭——措辭可隨文案調整，原因碼才是穩定契約
+     * （比照 Batch I2 的 BusinessException.ReasonCode 慣例）。
+     */
+    public enum LeaseRejectionReason {
+        /** 同時租賃總數已達上限（系統忙），釋放連線後可再試。 */
+        CAPACITY_EXCEEDED,
+        /** 路徑不符輔助租賃白名單／邊界（系統庫、租戶庫根目錄、不存在檔案等）。 */
+        PATH_REJECTED,
+        /** 呼叫端不符該 kind 的允許服務（防誤用檢查）。 */
+        CALLER_REJECTED,
+        /** 請求本身不合法（kind 為 null／LEDGER 經輔助入口等）。 */
+        INVALID_REQUEST
+    }
+
+    /**
+     * 租賃拒絕例外（I4）：仍為 {@link SQLException} 子類，既有呼叫端
+     * 的 fail-closed catch 語意與訊息文字不變；額外攜帶結構化
+     * {@link LeaseRejectionReason} 供需要區分原因的呼叫端判別。
+     */
+    public static class LeaseRejectedException extends SQLException {
+        private final LeaseRejectionReason reason;
+
+        public LeaseRejectedException(LeaseRejectionReason reason, String message) {
+            super(message);
+            this.reason = reason;
+        }
+
+        /** 結構化拒絕原因碼。 */
+        public LeaseRejectionReason reason() {
+            return reason;
+        }
+    }
+
+    /**
      * 測試專用租賃上限覆寫（H2）。僅測試模式
      * （{@link SessionContext#isTestMode()}）生效，正式環境一律忽略；
      * 測試用畢必須還原為 {@code null}。比照
@@ -330,12 +367,14 @@ public final class DbManager {
     /** 輔助租賃邊界驗證（kind／路徑白名單／呼叫端）；違者 SQLException 拒絕。 */
     private static void validateAuxiliaryRequest(String dbPath, LeaseKind kind) throws SQLException {
         if (kind == null || kind == LeaseKind.LEDGER) {
-            throw new SQLException("輔助租賃 kind 必須為 TENANT_AUTH/USER_AUTH/BACKUP；"
+            throw new LeaseRejectedException(LeaseRejectionReason.INVALID_REQUEST,
+                    "輔助租賃 kind 必須為 TENANT_AUTH/USER_AUTH/BACKUP；"
                     + "帳套庫請經 get()/getForTenant()/getForDb() 開啟");
         }
         if (dbPath == null || dbPath.isBlank()
                 || ":memory:".equalsIgnoreCase(dbPath.trim()) || dbPath.contains("?")) {
-            throw new SQLException("輔助租賃路徑不合法: " + dbPath);
+            throw new LeaseRejectedException(LeaseRejectionReason.PATH_REJECTED,
+                    "輔助租賃路徑不合法: " + dbPath);
         }
         String trimmed = dbPath.trim();
         // 呼叫端檢查（正式環境）：僅對應服務可直接呼叫；測試模式放行。
@@ -353,20 +392,23 @@ public final class DbManager {
                     .map(Class::getName)
                     .orElse(""));
             if (!expectedCaller.equals(caller)) {
-                throw new SQLException("輔助租賃 kind=" + kind + " 僅供 " + expectedCaller
+                throw new LeaseRejectedException(LeaseRejectionReason.CALLER_REJECTED,
+                        "輔助租賃 kind=" + kind + " 僅供 " + expectedCaller
                         + " 直接呼叫（實際呼叫端: " + caller + "）");
             }
         }
         switch (kind) {
             case TENANT_AUTH -> {
                 if (!sameDbPath(trimmed, TenantSecurityService.AUTH_DB_PATH)) {
-                    throw new SQLException("TENANT_AUTH 輔助租賃僅可開啟租戶授權庫 "
+                    throw new LeaseRejectedException(LeaseRejectionReason.PATH_REJECTED,
+                            "TENANT_AUTH 輔助租賃僅可開啟租戶授權庫 "
                             + TenantSecurityService.AUTH_DB_PATH + "，拒絕: " + dbPath);
                 }
             }
             case USER_AUTH -> {
                 if (!sameDbPath(trimmed, USER_AUTH_DB_PATH)) {
-                    throw new SQLException("USER_AUTH 輔助租賃僅可開啟使用者帳號庫 "
+                    throw new LeaseRejectedException(LeaseRejectionReason.PATH_REJECTED,
+                            "USER_AUTH 輔助租賃僅可開啟使用者帳號庫 "
                             + USER_AUTH_DB_PATH + "，拒絕: " + dbPath);
                 }
             }
@@ -378,13 +420,16 @@ public final class DbManager {
                 if (abs.startsWith(systemRoot) || abs.startsWith(tenantRoot)
                         || sameDbPath(trimmed, USER_AUTH_DB_PATH)
                         || sameDbPath(trimmed, TenantSecurityService.AUTH_DB_PATH)) {
-                    throw new SQLException("BACKUP 輔助租賃不得開啟系統庫或租戶庫路徑，拒絕: " + dbPath);
+                    throw new LeaseRejectedException(LeaseRejectionReason.PATH_REJECTED,
+                            "BACKUP 輔助租賃不得開啟系統庫或租戶庫路徑，拒絕: " + dbPath);
                 }
                 if (!Files.isRegularFile(Paths.get(trimmed))) {
-                    throw new SQLException("BACKUP 輔助租賃僅可開啟既有檔案（不建立新檔），拒絕: " + dbPath);
+                    throw new LeaseRejectedException(LeaseRejectionReason.PATH_REJECTED,
+                            "BACKUP 輔助租賃僅可開啟既有檔案（不建立新檔），拒絕: " + dbPath);
                 }
             }
-            case LEDGER -> throw new SQLException("帳套庫不得經輔助租賃開啟");
+            case LEDGER -> throw new LeaseRejectedException(LeaseRejectionReason.INVALID_REQUEST,
+                    "帳套庫不得經輔助租賃開啟");
         }
     }
 
@@ -420,7 +465,8 @@ public final class DbManager {
         int max = effectiveMaxLeases();
         int current = activeLeases.size();
         if (current >= max) {
-            throw new SQLException("連線租賃已達上限：目前 " + current + " 條，上限 " + max
+            throw new LeaseRejectedException(LeaseRejectionReason.CAPACITY_EXCEEDED,
+                    "連線租賃已達上限：目前 " + current + " 條，上限 " + max
                     + " 條，拒絕新租賃（請釋放未關閉的連線後再試）");
         }
     }

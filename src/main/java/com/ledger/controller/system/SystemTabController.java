@@ -54,6 +54,13 @@ import java.util.List;
  * 可依狀態篩選；不新增、不修改資產，金額以 minor units 經
  * {@link MoneyUtil#format(long)} 顯示為元。清單查詢本身無角色限制，
  * 沿用本頁慣例（法規／用量列表同為可見唯讀），不另創角色規則。</p>
+ * <p>I1：折舊區塊另含批次折舊入口（H4 service 層
+ * {@link FixedAssetService#depreciateAllActiveAssetsWithReport} 的 UI）：
+ * 月份欄位沿用用量登錄的 YYYY-MM 格式，草稿日期為該月 1 日；結果清單
+ * 逐筆明示已建立草稿與跳過資產（編號＋原因分類＋說明），不靜默跳過。
+ * UI 只傳目前登入操作者、不做自己的角色判斷：批次建立的是折舊草稿，
+ * 制單人僅 MAKER、由服務層強制（CHECKER 不得兼任制單），過帳須由
+ * 另一位 CHECKER 執行，權限不足時顯示服務層訊息。</p>
  * <p>D4：同分頁另含必要附件規則設定（P0-02）：顯示現行模式／適用種類／
  * 金額門檻，可切換 WARN／ENFORCE、勾選適用傳票種類、設定門檻。
  * CHECKER 強制在 {@link VoucherService#setAttachmentRule} 服務層；
@@ -93,6 +100,9 @@ public class SystemTabController {
     @FXML private Button correctUsageButton;
     @FXML private DatePicker depreciationVoucherDatePicker;
     @FXML private Button depreciateUsageAssetButton;
+    @FXML private TextField batchDepreciationPeriodField;
+    @FXML private Button batchDepreciationButton;
+    @FXML private ListView<String> batchDepreciationResultList;
     @FXML private ListView<String> depreciationUsageList;
     @FXML private Label depreciationHint;
 
@@ -292,6 +302,7 @@ public class SystemTabController {
         depreciationTotalAsOfDatePicker.setValue(today);
         depreciationVoucherDatePicker.setValue(today);
         depreciationUsagePeriodField.setText(YearMonth.now().toString());
+        batchDepreciationPeriodField.setText(YearMonth.now().toString());
     }
 
     private String depreciationAssetCode() {
@@ -451,7 +462,9 @@ public class SystemTabController {
             onQueryDepreciationAsset();
             depreciationHint.setText("已作廢更正 " + created.periodYearMonth()
                     + " 用量為 " + created.usage().stripTrailingZeros().toPlainString()
-                    + "（原列保留為 VOID，理論累計依新用量重算）。");
+                    + "（原列保留為 VOID，理論累計依新用量重算；"
+                    + "如原列連結未過帳折舊草稿，已一併作廢且不自動重建，"
+                    + "請依新用量重新提列）。");
         } catch (NumberFormatException e) {
             depreciationHint.setText("更正後用量格式錯誤，請輸入數字。");
         } catch (Exception e) {
@@ -487,6 +500,77 @@ public class SystemTabController {
         } catch (Exception e) {
             depreciationHint.setText("提列折舊失敗：" + e.getMessage());
         }
+    }
+
+    /**
+     * 批次提列全部 ACTIVE 資產折舊草稿（I1）：月份欄位沿用用量登錄的
+     * YYYY-MM 格式，草稿日期為該月 1 日。UI 只傳目前登入操作者、不做
+     * 自己的角色判斷；制單人僅 MAKER 由服務層強制，過帳須另一位
+     * CHECKER。結果逐筆列入結果清單：已建立草稿（傳票編號＋摘要）與
+     * 跳過資產（編號＋原因分類＋說明），不靜默跳過；摘要計數顯示於
+     * 提示列。整批失敗時清空結果清單（避免舊結果誤導），已建立的
+     * 草稿不受影響（各資產以自身交易建立），提示至傳票清單確認。
+     */
+    @FXML
+    public void onBatchDepreciateAllAssets() {
+        String periodText = batchDepreciationPeriodField.getText() == null
+                ? "" : batchDepreciationPeriodField.getText().trim();
+        if (periodText.isBlank()) {
+            depreciationHint.setText("請先輸入批次折舊月份（YYYY-MM）。");
+            return;
+        }
+        YearMonth period;
+        try {
+            period = YearMonth.parse(periodText);
+            if (!period.toString().equals(periodText)) {
+                throw new java.time.format.DateTimeParseException(
+                        "非 YYYY-MM 格式", periodText, 0);
+            }
+        } catch (java.time.format.DateTimeParseException e) {
+            depreciationHint.setText("批次折舊月份格式錯誤，請輸入 YYYY-MM（如 2026-02）。");
+            return;
+        }
+        try {
+            FixedAssetService.BatchDepreciationResult result =
+                    fixedAssetService.depreciateAllActiveAssetsWithReport(
+                            period.atDay(1).toString(), SessionContext.getUser());
+            batchDepreciationResultList.setItems(FXCollections.observableArrayList(
+                    describeBatchDepreciationRows(result)));
+            depreciationHint.setText(describeBatchDepreciationSummary(period, result));
+        } catch (Exception e) {
+            batchDepreciationResultList.setItems(FXCollections.observableArrayList());
+            depreciationHint.setText("批次提列折舊失敗：" + e.getMessage()
+                    + "（失敗前已建立的草稿不受影響，請至傳票清單確認）");
+        }
+    }
+
+    /** 批次折舊結果逐筆列：已建立草稿在前、跳過資產（含原因）在後；皆空時明示無 ACTIVE 資產。 */
+    public static List<String> describeBatchDepreciationRows(
+            FixedAssetService.BatchDepreciationResult result) {
+        List<String> rows = new ArrayList<>();
+        for (Voucher draft : result.created()) {
+            rows.add("已建立草稿 " + draft.voucherNo() + "｜" + draft.summary());
+        }
+        for (FixedAssetService.SkippedAsset skipped : result.skipped()) {
+            rows.add("跳過 " + skipped.assetCode() + "｜"
+                    + skipped.reason().chineseLabel() + "：" + skipped.detail());
+        }
+        if (rows.isEmpty()) {
+            rows.add("（無 ACTIVE 資產，未建立任何草稿）");
+        }
+        return rows;
+    }
+
+    /** 批次折舊結果摘要：月份、草稿日期、已建立／跳過計數與過帳提醒。 */
+    public static String describeBatchDepreciationSummary(
+            YearMonth period, FixedAssetService.BatchDepreciationResult result) {
+        if (result.created().isEmpty() && result.skipped().isEmpty()) {
+            return "批次折舊（" + period + "）：無 ACTIVE 資產，未建立任何草稿。";
+        }
+        return "批次折舊（" + period + "，草稿日期 " + period.atDay(1)
+                + "）：已建立草稿 " + result.created().size() + " 張，跳過 "
+                + result.skipped().size() + " 筆（詳見批次折舊結果清單）；"
+                + "草稿請由另一位 CHECKER 過帳。";
     }
 
     // ---- 固定資產清單唯讀檢視（C4） ----

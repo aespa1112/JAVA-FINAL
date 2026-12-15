@@ -51,7 +51,7 @@
     <Separator/>
     <Label text="固定資產折舊方法與用量（用量型：生產數量法／工作時間法）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <Label wrapText="true"
-           text="方法變更僅限會計師（CHECKER），由服務層強制；變更為用量型方法須填預估總量並持久化至資產主檔。每月用量登錄後不可直接改寫，更正須由 CHECKER 作廢重登（已過帳月份須先紅字沖銷原折舊傳票）；依用量提列建立折舊草稿（制單人為目前操作者，過帳須由另一位 CHECKER 執行）。預估總量變更會建立追補／迴轉草稿。"/>
+           text="方法變更僅限會計師（CHECKER），由服務層強制；變更為用量型方法須填預估總量並持久化至資產主檔。每月用量登錄後不可直接改寫，更正須由 CHECKER 作廢重登（已過帳月份須先紅字沖銷原折舊傳票）；依用量提列與批次提列建立折舊草稿（制單人為目前操作者，僅 MAKER 可制單、由服務層強制，過帳須由另一位 CHECKER 執行）。批次提列以所填月份 1 日為草稿日期，對全部 ACTIVE 資產各建一張草稿；按量法資產須先登錄該月用量，未登錄、已提足等跳過情形逐筆列明原因，不靜默跳過。預估總量變更會建立追補／迴轉草稿。"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="資產編號:"/>
         <TextField fx:id="depreciationAssetCodeField" promptText="如 FA-001" prefWidth="160"/>
@@ -95,6 +95,14 @@
         <Button fx:id="correctUsageButton" text="作廢更正該月用量（新用量用上方欄位）"
                 onAction="#onCorrectUsage" styleClass="button-warning"/>
     </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="批次折舊月份（YYYY-MM）:"/>
+        <TextField fx:id="batchDepreciationPeriodField" promptText="如 2026-02" prefWidth="110"/>
+        <Button fx:id="batchDepreciationButton" text="批次提列全部 ACTIVE 資產折舊草稿"
+                onAction="#onBatchDepreciateAllAssets" styleClass="button"/>
+    </HBox>
+    <Label text="批次折舊結果（已建立草稿／跳過資產與原因）:"/>
+    <ListView fx:id="batchDepreciationResultList" prefHeight="90"/>
     <ListView fx:id="depreciationUsageList" prefHeight="90"/>
     <Label fx:id="depreciationHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
     <Separator/>

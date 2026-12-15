@@ -100,6 +100,10 @@ public class LeaseLimitTest {
             assertTrue(ex.getMessage().contains(String.valueOf(limit)), ex.getMessage());
             assertTrue(ex.getMessage().contains(String.valueOf(DbManager.getActiveLeaseCount())),
                     ex.getMessage());
+            // I4：租賃拒絕攜帶結構化原因碼，呼叫端不需比對訊息措辭。
+            assertTrue(ex instanceof DbManager.LeaseRejectedException, ex.toString());
+            assertEquals(DbManager.LeaseRejectionReason.CAPACITY_EXCEEDED,
+                    ((DbManager.LeaseRejectedException) ex).reason());
 
             // 輔助租賃同受上限管制（帳套＋輔助合計）。
             assertThrows(SQLException.class, () -> DbManager.openAuxiliaryLease(
@@ -233,15 +237,20 @@ public class LeaseLimitTest {
                 "AuthService 初始化不得洩漏輔助租賃");
 
         BackupService backupService = new BackupService();
-        assertTrue(backupService.checkFileIntegrity(Paths.get(TEST_DB)));
+        // I4 三態：正常檔案回通過。
+        assertEquals(BackupService.FileIntegrityStatus.PASSED,
+                backupService.checkFileIntegrity(Paths.get(TEST_DB)).status());
         assertNotNull(backupService.readClientIdFromDbFile(Paths.get(TEST_DB)));
         assertEquals(backupBase, DbManager.getActiveLeaseCountByKind(DbManager.LeaseKind.BACKUP),
                 "BackupService 路徑不得洩漏輔助租賃");
 
-        // 不存在檔案的既有語意不變：false／null，且不建立檔案。
+        // 不存在檔案：I4 三態回無法檢查（FILE_NOT_FOUND）／null，且不建立檔案。
         Path missing = Paths.get("target/test-lease-limit-missing.db");
         Files.deleteIfExists(missing);
-        assertFalse(backupService.checkFileIntegrity(missing));
+        var missingResult = backupService.checkFileIntegrity(missing);
+        assertEquals(BackupService.FileIntegrityStatus.UNABLE_TO_CHECK, missingResult.status());
+        assertEquals(BackupService.FileIntegrityReason.FILE_NOT_FOUND, missingResult.reason());
+        assertFalse(missingResult.passed());
         assertNull(backupService.readClientIdFromDbFile(missing));
         assertFalse(Files.exists(missing), "完整性檢查／client_id 讀取不得建立檔案");
         assertEquals(totalBase, DbManager.getActiveLeaseCount());
@@ -263,8 +272,12 @@ public class LeaseLimitTest {
         assertThrows(SQLException.class, () -> DbManager.openAuxiliaryLease(
                 DbManager.USER_AUTH_DB_PATH, DbManager.LeaseKind.TENANT_AUTH));
         // BACKUP 不得開啟系統庫或租戶庫根目錄下路徑。
-        assertThrows(SQLException.class, () -> DbManager.openAuxiliaryLease(
+        SQLException pathRejected = assertThrows(SQLException.class, () -> DbManager.openAuxiliaryLease(
                 DbManager.USER_AUTH_DB_PATH, DbManager.LeaseKind.BACKUP));
+        // I4：路徑拒絕原因碼與上限已滿可分辨。
+        assertTrue(pathRejected instanceof DbManager.LeaseRejectedException, pathRejected.toString());
+        assertEquals(DbManager.LeaseRejectionReason.PATH_REJECTED,
+                ((DbManager.LeaseRejectedException) pathRejected).reason());
         assertThrows(SQLException.class, () -> DbManager.openAuxiliaryLease(
                 TenantSecurityService.AUTH_DB_PATH, DbManager.LeaseKind.BACKUP));
         assertThrows(SQLException.class, () -> DbManager.openAuxiliaryLease(

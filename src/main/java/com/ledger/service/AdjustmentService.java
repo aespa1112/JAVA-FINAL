@@ -290,7 +290,8 @@ String unitName = method == FixedAsset.DepreciationMethod.UNITS_OF_PRODUCTION
 if (usage == null) {
 throw new BusinessException("資產 " + asset.assetCode() + " 採"
 + method.chineseName() + "，提列時必須提供本期" + unitName
-+ "（usage），不可靜默改用直線法");
++ "（usage），不可靜默改用直線法",
+BusinessException.ReasonCode.DEPRECIATION_USAGE_NOT_PROVIDED);
 }
 if (usage.compareTo(BigDecimal.ZERO) <= 0) {
 throw new BusinessException("資產 " + asset.assetCode() + " 本期" + unitName
@@ -299,14 +300,16 @@ throw new BusinessException("資產 " + asset.assetCode() + " 本期" + unitName
 if (estimatedTotal == null || estimatedTotal.compareTo(BigDecimal.ZERO) <= 0) {
 throw new BusinessException("資產 " + asset.assetCode() + " 採"
 + method.chineseName() + "，提列時必須提供預計總"
-+ unitName + "（estimatedTotal），未提供時不得提列");
++ unitName + "（estimatedTotal），未提供時不得提列",
+BusinessException.ReasonCode.DEPRECIATION_ESTIMATED_TOTAL_NOT_PROVIDED);
 }
 long monthly = usage.multiply(BigDecimal.valueOf(base))
 .divide(estimatedTotal, 0, RoundingMode.HALF_UP)
 .longValueExact();
 if (monthly <= 0) {
 throw new BusinessException("資產 " + asset.assetCode() + " 本期" + unitName
-+ "過小，折舊額為 0 分，不得建立折舊草稿");
++ "過小，折舊額為 0 分，不得建立折舊草稿",
+BusinessException.ReasonCode.DEPRECIATION_ZERO_MONTHLY_AMOUNT);
 }
 return Math.min(monthly, remainingBase);
 }
@@ -1014,7 +1017,8 @@ long already = accumulatedDepreciationPosted(assetCode.trim(), accumulatedDeprec
 long remaining = baseMinor - already;
 if (remaining <= 0) {
 throw new BusinessException("資產 " + assetCode.trim() + " 已提足折舊（累計 "
-+ MoneyUtil.format(already) + " 元），不得再提列");
++ MoneyUtil.format(already) + " 元），不得再提列",
+BusinessException.ReasonCode.DEPRECIATION_FULLY_DEPRECIATED);
 }
 monthly = Math.min(monthly, remaining);
 }
@@ -1089,14 +1093,16 @@ already = conn == null
 long remaining = baseMinor - already;
 if (remaining <= 0) {
 throw new BusinessException("資產 " + assetCode.trim() + " 已提足折舊（累計 "
-+ MoneyUtil.format(already) + " 元），不得再提列");
++ MoneyUtil.format(already) + " 元），不得再提列",
+BusinessException.ReasonCode.DEPRECIATION_FULLY_DEPRECIATED);
 }
 }
 long monthly = monthlyDepreciationMinor(synthetic, requireDate(voucherDate),
 already, usage, estimatedTotal);
 if (monthly <= 0) {
 throw new BusinessException("資產 " + (assetCode == null? "": assetCode.trim())
-+ " 本月折舊額為 0 分，不得建立折舊草稿");
++ " 本月折舊額為 0 分，不得建立折舊草稿",
+BusinessException.ReasonCode.DEPRECIATION_ZERO_MONTHLY_AMOUNT);
 }
 monthly = Math.min(monthly, baseMinor - already);
 String assetLabel = (assetCode == null || assetCode.isBlank())? "": "（資產編號：" + assetCode.trim() + "）";
@@ -1297,7 +1303,8 @@ throw new BusinessException("查詢固定資產登記簿失敗: " + e.getMessage
 }
 String yearMonth = voucher.voucherDate().substring(0, 7);
 if (hasPostedMonthlyDepreciation(conn, assetCode, yearMonth)) {
-throw new BusinessException(duplicateMonthlyDepreciationMessage(assetCode, yearMonth));
+throw new BusinessException(duplicateMonthlyDepreciationMessage(assetCode, yearMonth),
+BusinessException.ReasonCode.DEPRECIATION_ALREADY_POSTED_THIS_MONTH);
 }
 }
 
@@ -1769,7 +1776,8 @@ totalHours = null;
 // 例如測試 B02 的 FA-CAP）不在此攔截，其上限仍由提足檢查控管。
 String month = date.substring(0, 7);
 if (hasPostedMonthlyDepreciation(conn, code, month)) {
-throw new BusinessException(duplicateMonthlyDepreciationMessage(code, month));
+throw new BusinessException(duplicateMonthlyDepreciationMessage(code, month),
+BusinessException.ReasonCode.DEPRECIATION_ALREADY_POSTED_THIS_MONTH);
 }
 FixedAsset.DepreciationMethod registered =
 FixedAsset.DepreciationMethod.fromCode(methodCode);
