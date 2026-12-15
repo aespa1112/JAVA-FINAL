@@ -125,7 +125,12 @@ public class BackupSecurityTest {
         assertTrue(Files.exists(backupFile), "加密備份檔應存在");
         assertTrue(backupFile.getFileName().toString().endsWith(".db.enc"), "加密備份應為 .db.enc");
         assertTrue(BackupService.isEncryptedBackup(backupFile), "應偵測為加密備份");
-        assertFalse(backupService.checkFileIntegrity(backupFile), "加密檔不可被當作 SQLite 明文開啟");
+        // I4 三態：加密檔非 SQLite 明文 → 損壞（NOT_A_DATABASE），非「無法檢查」。
+        var encIntegrity = backupService.checkFileIntegrity(backupFile);
+        assertEquals(BackupService.FileIntegrityStatus.CORRUPT, encIntegrity.status(),
+                "加密檔不可被當作 SQLite 明文開啟");
+        assertEquals(BackupService.FileIntegrityReason.NOT_A_DATABASE, encIntegrity.reason());
+        assertFalse(encIntegrity.passed());
         byte[] head = Files.readAllBytes(backupFile);
         assertTrue(head.length > 20 && head[0] == 'E' && head[1] == 'N' && head[2] == 'C' && head[3] == '1',
                 "檔頭應為 ENC1");
@@ -536,5 +541,97 @@ public class BackupSecurityTest {
         assertThrows(Exception.class, () -> backupService.acknowledgeScheduleFailure("Amy"));
         backupService.acknowledgeScheduleFailure("Bob");
         assertNull(backupService.pendingScheduleFailure(), "確認後清除提示");
+    }
+
+    @Test
+    @DisplayName("B12: 完整性檢查三態可分辨（通過／損壞／無法檢查附原因，I4）")
+    void fileIntegrityTriStateClassification() throws Exception {
+        createPostedVoucher("2026-11-05", "三態分類測試", "1000.00");
+
+        // 正常檔案 → 通過。
+        var ok = backupService.checkFileIntegrity(Paths.get(TEST_DB_PATH));
+        assertEquals(BackupService.FileIntegrityStatus.PASSED, ok.status());
+        assertEquals(BackupService.FileIntegrityReason.NONE, ok.reason());
+        assertTrue(ok.passed());
+
+        // 損壞檔案（非 SQLite 內容）→ 損壞，不是無法檢查。
+        Path garbage = backupDir.resolve("garbage.db");
+        byte[] junk = new byte[4096];
+        for (int i = 0; i < junk.length; i++) {
+            junk[i] = (byte) (i * 31 + 7);
+        }
+        Files.write(garbage, junk);
+        var corrupt = backupService.checkFileIntegrity(garbage);
+        assertEquals(BackupService.FileIntegrityStatus.CORRUPT, corrupt.status());
+        assertEquals(BackupService.FileIntegrityReason.NOT_A_DATABASE, corrupt.reason());
+        assertFalse(corrupt.passed());
+
+        // 路徑拒絕（系統庫目錄下）→ 無法檢查，原因與損壞可分辨。
+        Path systemProbe = Paths.get("data/system/i4_path_reject_probe.db");
+        Files.createDirectories(systemProbe.getParent());
+        Files.copy(Paths.get(TEST_DB_PATH), systemProbe,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        try {
+            var rejected = backupService.checkFileIntegrity(systemProbe);
+            assertEquals(BackupService.FileIntegrityStatus.UNABLE_TO_CHECK, rejected.status());
+            assertEquals(BackupService.FileIntegrityReason.PATH_REJECTED, rejected.reason());
+            assertFalse(rejected.passed(), "無法檢查絕不誤報通過");
+        } finally {
+            Files.deleteIfExists(systemProbe);
+        }
+
+        // 檔案不存在 → 無法檢查（FILE_NOT_FOUND），且不建立檔案。
+        Path missing = backupDir.resolve("no_such_backup.db");
+        var notFound = backupService.checkFileIntegrity(missing);
+        assertEquals(BackupService.FileIntegrityStatus.UNABLE_TO_CHECK, notFound.status());
+        assertEquals(BackupService.FileIntegrityReason.FILE_NOT_FOUND, notFound.reason());
+        assertFalse(notFound.passed());
+        assertFalse(Files.exists(missing), "完整性檢查不得建立檔案");
+    }
+
+    @Test
+    @DisplayName("B13: 租賃上限滿時完整性檢查回無法檢查（系統忙），還原仍拒絕且訊息不誤報損壞（I4）")
+    void leaseCapacityFullRestoreStillRejectedAsUnableToCheck() throws Exception {
+        createPostedVoucher("2026-11-05", "租賃滿還原測試", "1000.00");
+
+        // 舊明文備份（無 sidecar、無紀錄），還原路徑依賴完整性檢查放行。
+        // 檔名與目標庫同基底：租賃滿時 client_id 讀取退回檔名推導，
+        // 仍須通過身分比對、走到完整性檢查才被拒（本測試標的）。
+        Path legacy = backupDir.resolve("test_backup_security_20261105_120000.db");
+        try (Connection conn = DbManager.get();
+             Statement st = conn.createStatement()) {
+            st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
+            String p = legacy.toAbsolutePath().toString().replace("'", "''");
+            Files.deleteIfExists(legacy);
+            st.execute("VACUUM INTO '" + p + "';");
+        }
+        createDraftVoucher("2026-11-06", "干擾資料", "50.00");
+        assertEquals(2, voucherDao.countAll());
+
+        // 租賃上限壓到 0：任何新租賃（含 BACKUP 輔助租賃）皆被拒絕。
+        DbManager.maxLeasesOverrideForTest = 0;
+        try {
+            var busy = backupService.checkFileIntegrity(legacy);
+            assertEquals(BackupService.FileIntegrityStatus.UNABLE_TO_CHECK, busy.status(),
+                    "租賃上限滿應回無法檢查，而非損壞");
+            assertEquals(BackupService.FileIntegrityReason.LEASE_CAPACITY_EXCEEDED, busy.reason());
+            assertFalse(busy.passed(), "無法檢查絕不誤報通過");
+
+            // 依賴檢查放行的還原路徑在無法檢查時維持拒絕（fail-safe），
+            // 訊息明示無法檢查／系統忙，不誤報檔案損壞。
+            IOException denied = assertThrows(IOException.class,
+                    () -> backupService.restore(legacy, Paths.get(TEST_DB_PATH), "Bob", true));
+            assertTrue(denied.getMessage().contains("無法進行完整性檢查"), denied.getMessage());
+            assertTrue(denied.getMessage().contains("上限"), denied.getMessage());
+            assertFalse(denied.getMessage().contains("檔案損壞"), denied.getMessage());
+        } finally {
+            DbManager.maxLeasesOverrideForTest = null;
+        }
+
+        // 排除系統忙後同一檔案檢查通過、還原成功——證明先前是忙、不是壞。
+        assertEquals(2, voucherDao.countAll(), "無法檢查拒絕後現行庫不變");
+        assertTrue(backupService.checkFileIntegrity(legacy).passed());
+        backupService.restore(legacy, Paths.get(TEST_DB_PATH), "Bob", true);
+        assertEquals(1, voucherDao.countAll(), "系統忙排除後還原應成功");
     }
 }

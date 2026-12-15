@@ -130,20 +130,140 @@ public class BackupService {
         return false;
     }
 
-    public boolean checkFileIntegrity(Path file) {
-        if (!Files.exists(file)) return false;
+    /** 檔案完整性檢查三態結果（I4）：通過／損壞／無法檢查。 */
+    public enum FileIntegrityStatus {
+        /** integrity_check 回傳 ok。 */
+        PASSED,
+        /** 檔案本身損壞或非 SQLite 資料庫（檢查有結論、結論為壞）。 */
+        CORRUPT,
+        /**
+         * 無法完成檢查（租賃上限已滿、路徑拒絕、檔案不存在等），
+         * 對檔案好壞<b>沒有結論</b>；fail-safe：絕不誤報通過，
+         * 依賴此檢查放行的路徑在此狀態維持拒絕。
+         */
+        UNABLE_TO_CHECK
+    }
+
+    /** 完整性檢查結果的結構化原因碼（I4）；分類不比對訊息措辭。 */
+    public enum FileIntegrityReason {
+        /** 通過，無異常。 */
+        NONE,
+        /** integrity_check 回傳非 ok 的損壞描述列。 */
+        INTEGRITY_CHECK_FAILED,
+        /** 非 SQLite 資料庫檔（SQLITE_NOTADB，如加密檔、亂數檔）或影像損壞（SQLITE_CORRUPT）。 */
+        NOT_A_DATABASE,
+        /** 檔案不存在（不建立新檔）。 */
+        FILE_NOT_FOUND,
+        /** 連線租賃已達上限（系統忙），釋放連線後可再試。 */
+        LEASE_CAPACITY_EXCEEDED,
+        /** 路徑不符 BACKUP 輔助租賃白名單／邊界而被拒絕。 */
+        PATH_REJECTED,
+        /** 其他租賃拒絕（呼叫端／請求不合法等）。 */
+        LEASE_REJECTED,
+        /** 其他檢查錯誤（無法歸類為損壞者一律歸此，不誤報損壞亦不誤報通過）。 */
+        CHECK_ERROR
+    }
+
+    /**
+     * 檔案完整性檢查結果（I4）。{@code detail} 為人類可讀細節
+     * （integrity_check 首列描述或底層錯誤訊息），供訊息呈現；
+     * 程式判別應看 {@code status}／{@code reason}，不比對 detail。
+     */
+    public record FileIntegrityResult(FileIntegrityStatus status,
+                                      FileIntegrityReason reason, String detail) {
+        /** 僅 PASSED 為 true；CORRUPT 與 UNABLE_TO_CHECK 皆 false（fail-safe）。 */
+        public boolean passed() {
+            return status == FileIntegrityStatus.PASSED;
+        }
+    }
+
+    // SQLite 主要結果碼（extended code 以 & 0xFF 取主要碼）。
+    private static final int SQLITE_CORRUPT = 11;
+    private static final int SQLITE_NOTADB = 26;
+
+    /**
+     * 檢查備份檔（明文 SQLite）的完整性，回傳三態結果（I4）：
+     * 通過／損壞／無法檢查附原因。舊 boolean 簽名把「租賃上限已滿／
+     * 路徑拒絕（系統忙）」與「檔案損壞」都回 false，呼叫端分不出；
+     * 三態使還原訊息可區分，且無法檢查絕不誤報通過。
+     */
+    public FileIntegrityResult checkFileIntegrity(Path file) {
+        if (file == null || !Files.exists(file)) {
+            return new FileIntegrityResult(FileIntegrityStatus.UNABLE_TO_CHECK,
+                    FileIntegrityReason.FILE_NOT_FOUND, "檔案不存在: " + file);
+        }
+        if (!Files.isRegularFile(file)) {
+            return new FileIntegrityResult(FileIntegrityStatus.UNABLE_TO_CHECK,
+                    FileIntegrityReason.PATH_REJECTED, "不是一般檔案: " + file);
+        }
         // 輔助租賃記帳（H2，kind=BACKUP，豁免逾時回收）：不遷移、不改動
-        // 備份檔；不存在檔案已於上方守衛回傳 false，入口亦拒絕建檔。
-        // 租賃上限已滿／路徑邊界拒絕時以 SQLException 失敗，回傳 false
-        // （fail-safe，不誤報完整性通過）。
+        // 備份檔；不存在檔案已於上方守衛回傳，入口亦拒絕建檔。
         try (Connection conn = DbManager.openAuxiliaryLease(
                      file.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP);
              Statement st = conn.createStatement();
              ResultSet rs = st.executeQuery("PRAGMA integrity_check;")) {
-            return rs.next() && "ok".equalsIgnoreCase(rs.getString(1));
+            if (!rs.next()) {
+                return new FileIntegrityResult(FileIntegrityStatus.UNABLE_TO_CHECK,
+                        FileIntegrityReason.CHECK_ERROR, "integrity_check 未回傳結果");
+            }
+            String first = rs.getString(1);
+            if ("ok".equalsIgnoreCase(first)) {
+                return new FileIntegrityResult(FileIntegrityStatus.PASSED,
+                        FileIntegrityReason.NONE, "ok");
+            }
+            return new FileIntegrityResult(FileIntegrityStatus.CORRUPT,
+                    FileIntegrityReason.INTEGRITY_CHECK_FAILED, first);
+        } catch (DbManager.LeaseRejectedException e) {
+            // 租賃拒絕（上限已滿／路徑邊界／呼叫端）：檔案好壞無結論，
+            // 依結構化原因碼分類，不比對訊息措辭。
+            FileIntegrityReason reason = switch (e.reason()) {
+                case CAPACITY_EXCEEDED -> FileIntegrityReason.LEASE_CAPACITY_EXCEEDED;
+                case PATH_REJECTED -> FileIntegrityReason.PATH_REJECTED;
+                case CALLER_REJECTED, INVALID_REQUEST -> FileIntegrityReason.LEASE_REJECTED;
+            };
+            return new FileIntegrityResult(FileIntegrityStatus.UNABLE_TO_CHECK,
+                    reason, e.getMessage());
         } catch (SQLException e) {
-            return false;
+            int primaryCode = e.getErrorCode() & 0xFF;
+            if (primaryCode == SQLITE_NOTADB || primaryCode == SQLITE_CORRUPT) {
+                return new FileIntegrityResult(FileIntegrityStatus.CORRUPT,
+                        FileIntegrityReason.NOT_A_DATABASE, e.getMessage());
+            }
+            // 無法歸類為損壞的 SQL 錯誤（如 I/O、鎖定）：無法檢查，
+            // 不誤報損壞、更不誤報通過（fail-safe）。
+            return new FileIntegrityResult(FileIntegrityStatus.UNABLE_TO_CHECK,
+                    FileIntegrityReason.CHECK_ERROR, e.getMessage());
         }
+    }
+
+    /**
+     * 還原放行閘門（I4）：完整性通過才放行；損壞與無法檢查皆拒絕
+     * （fail-safe），但訊息區分「檔案損壞」與「目前無法檢查（系統忙／
+     * 路徑拒絕等），排除原因後再試」，不再一律誤報檔案壞。
+     */
+    private void requireFileIntegrityOrThrow(Path plainSource) throws IOException {
+        FileIntegrityResult result = checkFileIntegrity(plainSource);
+        switch (result.status()) {
+            case PASSED -> {
+                // 放行
+            }
+            case CORRUPT -> throw new IOException(
+                    "待還原備份檔案完整性校驗未通過（檔案損壞：" + result.detail() + "），中止還原！");
+            case UNABLE_TO_CHECK -> throw new IOException(
+                    "待還原備份檔案目前無法進行完整性檢查（" + unableReasonDescription(result.reason())
+                            + "：" + result.detail()
+                            + "），為安全起見中止還原，請排除原因後再試！");
+        }
+    }
+
+    private static String unableReasonDescription(FileIntegrityReason reason) {
+        return switch (reason) {
+            case LEASE_CAPACITY_EXCEEDED -> "連線租賃已達上限，系統忙碌";
+            case PATH_REJECTED -> "檔案路徑不符備份檢查的允許範圍";
+            case FILE_NOT_FOUND -> "檔案不存在";
+            case LEASE_REJECTED -> "連線租賃被拒絕";
+            default -> "檢查過程發生錯誤";
+        };
     }
 
     // ---------- 備份 ----------
@@ -293,18 +413,14 @@ public class BackupService {
                 plainSource = decryptedTemp;
                 // 1c. 客戶身分比對（以解密後明文內容為準；檔名比對沿用原始備份檔名）。
                 assertClientIdCompatible(plainSource, backupFile, targetDbFile);
-                // 1d. 完整性驗證（解密後明文）。
-                if (!checkFileIntegrity(plainSource)) {
-                    throw new IOException("待還原備份檔案完整性校驗未通過，中止還原！");
-                }
+                // 1d. 完整性驗證（解密後明文；三態結果，無法檢查亦拒絕）。
+                requireFileIntegrityOrThrow(plainSource);
             } else {
                 // 既有順序：先客戶身分比對（保留既有測試對 dummy／偽造檔名的
                 // BusinessException 行為），再 checksum、再完整性。
                 assertClientIdCompatible(backupFile, backupFile, targetDbFile);
                 verifyStoredChecksumOrThrow(backupFile, normOp);
-                if (!checkFileIntegrity(backupFile)) {
-                    throw new IOException("待還原備份檔案完整性校驗未通過，中止還原！");
-                }
+                requireFileIntegrityOrThrow(backupFile);
             }
 
             // 1e. 租戶授權閘門（B1）：還原來源內容／備份檔名／既有目標庫

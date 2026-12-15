@@ -352,8 +352,9 @@ voucherDate, maker, assetCode, usage, estimatedTotal);
 * 不計入，故不影響重提）。預檢口徑與建立路徑一致：已提足／已過帳／
 * 未登錄用量／非按量法月額為零先行判定；按量法月額（用量過小致
 * 0 分、預估總量未設定等）不另行預算，交由建立路徑決定，其可跳過的
-* 業務拒絕（無用量、無預估總量、已提足、月額為零、重複提列）轉入
-* 跳過清單並帶原拒絕訊息；其餘例外（科目不存在、制單人無效、資料庫
+* 業務拒絕（無用量、無預估總量、已提足、月額為零、重複提列）依例外
+* 攜帶的結構化原因碼（Batch I2，不比對訊息措辭）轉入跳過清單並帶
+* 原拒絕訊息；其餘例外（科目不存在、制單人無效、資料庫
 * 異常等系統／設定錯誤）不吞掉，照舊拋出使整批中止，已建立的其他
 * 草稿不受影響（各資產以自身交易建立）。</p>
 *
@@ -448,28 +449,28 @@ return new BatchDepreciationResult(created, skipped);
 
 /**
 * 將建立路徑的可跳過業務拒絕分類為跳過原因；非可跳過者回傳 null
-* （呼叫端照舊拋出，不吞系統／設定錯誤）。訊息措辭與
-* AdjustmentService 的拒絕訊息對應：重複提列、已提足、月額為零、
-* 未提供本期用量、未提供預估總量。
+* （呼叫端照舊拋出，不吞系統／設定錯誤，fail-closed）。
+*
+* <p>分類只看例外攜帶的結構化原因碼
+* （{@link BusinessException#reasonCode()}，Batch I2），不看訊息文字：
+* AdjustmentService 的拒絕訊息措辭日後調整不影響分類；未標記原因碼
+* 的拒絕（科目不存在、制單人無效、資料庫異常等）一律回傳 null 照舊
+* 拋出，即使訊息文字恰含可跳過措辭亦不猜測分類。跳過清單的 detail
+* 仍帶原拒絕訊息供使用者閱讀。</p>
 */
 private static BatchSkipReason classifySkippableBatchRejection(BusinessException e) {
-String message = e.getMessage() == null? "": e.getMessage();
-if (message.contains("已有已過帳折舊分錄")) {
-return BatchSkipReason.ALREADY_POSTED_THIS_MONTH;
-}
-if (message.contains("已提足折舊")) {
-return BatchSkipReason.FULLY_DEPRECIATED;
-}
-if (message.contains("折舊額為 0 分")) {
-return BatchSkipReason.ZERO_MONTHLY_AMOUNT;
-}
-if (message.contains("必須提供本期")) {
-return BatchSkipReason.USAGE_NOT_RECORDED;
-}
-if (message.contains("必須提供預計總")) {
-return BatchSkipReason.ESTIMATED_TOTAL_NOT_SET;
-}
+if (e.reasonCode() == null) {
 return null;
+}
+return switch (e.reasonCode()) {
+case DEPRECIATION_ALREADY_POSTED_THIS_MONTH ->
+BatchSkipReason.ALREADY_POSTED_THIS_MONTH;
+case DEPRECIATION_FULLY_DEPRECIATED -> BatchSkipReason.FULLY_DEPRECIATED;
+case DEPRECIATION_ZERO_MONTHLY_AMOUNT -> BatchSkipReason.ZERO_MONTHLY_AMOUNT;
+case DEPRECIATION_USAGE_NOT_PROVIDED -> BatchSkipReason.USAGE_NOT_RECORDED;
+case DEPRECIATION_ESTIMATED_TOTAL_NOT_PROVIDED ->
+BatchSkipReason.ESTIMATED_TOTAL_NOT_SET;
+};
 }
 
 /**
@@ -1013,9 +1014,18 @@ throw new BusinessException("查詢用量歷史失敗: " + e.getMessage(), e);
  * 拒絕並提示直接登錄；該月折舊已過帳時拒絕，須先以紅字沖銷原折舊
  * 傳票再更正用量（不自動變更已過帳金額）。預估總量快照比照
  * recordUsage 取主檔現行估計，主檔未設定時沿用原列快照（不遺失
- * 提列當下估計）。新列不連結傳票，之後提列該月折舊時補連結；
- * 原列連結的未過帳草稿不自動作廢，呼叫端應另行作廢該草稿。
- * 審計寫入 USAGE_VOID_CORRECT 一筆。</p>
+ * 提列當下估計）。新列不連結傳票，之後提列該月折舊時補連結。</p>
+ *
+ * <p>連動未過帳草稿（Batch I3）：原列連結（voucher_id）的折舊傳票
+ * 尚為 DRAFT 時，其金額按舊用量，同交易一併作廢——走既有
+ * {@link VoucherCommandService#voidDraft(Connection, long, String, String)}
+ * 路徑（CHECKER、VOID 審計，作廢理由明示係用量更正連動），不自動
+ * 重建新草稿，呼叫端依新用量重新提列。連結傳票已非草稿時不重複
+ * 處理：已作廢（VOID）跳過；已過帳且未沖銷維持上述拒絕（須先紅字
+ * 沖銷），已過帳且已被已過帳紅字沖銷沖銷者跳過。連結傳票不存在或
+ * 狀態異常視為資料不一致，fail-closed 拒絕更正、整體回滾。未連結
+ * 原用量列的其他草稿不在連動範圍（見文件已知限制）。
+ * 審計寫入 USAGE_VOID_CORRECT 一筆，並記載連結傳票與連動作廢結果。</p>
  *
  * @return 更正後的新用量列（ACTIVE）
  */
@@ -1062,6 +1072,33 @@ throw new BusinessException("資產 " + code + " 在 " + period
 + " 已有已過帳折舊分錄，不得直接更正用量；請先以紅字沖銷原折舊傳票，"
 + "再作廢更正用量並重新提列");
 }
+// I3：原列連結傳票的狀態先行判定（同一交易連線查詢）。DRAFT 者於
+// 用量作廢重登後同交易連動作廢；VOID／已沖銷的 POSTED 不重複處理；
+// 未沖銷的 POSTED 維持拒絕（摘要／月份比對未攔到時亦 fail-closed）；
+// 連結傳票不存在或狀態異常視為資料不一致，拒絕更正。
+Long linkedVoucherId = original.voucherId();
+String linkedStatusBefore = null;
+if (linkedVoucherId != null) {
+linkedStatusBefore = linkedVoucherStatus(conn, linkedVoucherId);
+if (linkedStatusBefore == null) {
+throw new BusinessException("資產 " + code + " 在 " + period
++ " 的用量紀錄連結傳票 ID " + linkedVoucherId
++ " 不存在，資料不一致，拒絕更正用量");
+}
+if ("POSTED".equals(linkedStatusBefore)
+&& !hasPostedReversal(conn, linkedVoucherId)) {
+throw new BusinessException("資產 " + code + " 在 " + period
++ " 連結的折舊傳票已過帳，不得直接更正用量；請先以紅字沖銷原折舊傳票，"
++ "再作廢更正用量並重新提列");
+}
+if (!"DRAFT".equals(linkedStatusBefore)
+&& !"VOID".equals(linkedStatusBefore)
+&& !"POSTED".equals(linkedStatusBefore)) {
+throw new BusinessException("資產 " + code + " 在 " + period
++ " 連結傳票 ID " + linkedVoucherId + " 狀態異常（"
++ linkedStatusBefore + "），拒絕更正用量");
+}
+}
 String now = java.time.LocalDateTime.now().toString();
 int voided = AdjustmentService.markDepreciationUsageVoid(
 conn, original.id(), reason.trim(), normOp, now);
@@ -1075,12 +1112,31 @@ BigDecimal snapshot = persisted != null
 ? BigDecimal.valueOf(persisted) : original.estimatedTotal();
 long newId = AdjustmentService.recordDepreciationUsage(conn, code, period,
 newUsage, snapshot, null, normOp, original.id());
+// I3：連結草稿金額按舊用量，同交易走既有作廢路徑一併作廢（CHECKER、
+// VOID 審計；理由明示用量更正連動），不自動重建新草稿。任一步失敗
+// 整體回滾，用量更正與草稿作廢同生共死。
+boolean linkedDraftVoided = false;
+if (linkedVoucherId != null && "DRAFT".equals(linkedStatusBefore)) {
+voucherService.voidDraft(conn, linkedVoucherId,
+"用量作廢更正連動：資產 " + code + " " + period + " 用量由 "
++ original.usage().stripTrailingZeros().toPlainString()
++ " 更正為 " + newUsage.stripTrailingZeros().toPlainString()
++ "（更正理由：" + reason.trim()
++ "），原折舊草稿金額按舊用量，一併作廢；不自動重建新草稿，"
++ "請依新用量重新提列",
+normOp);
+linkedDraftVoided = true;
+}
 auditDao.log(conn, "USAGE_VOID_CORRECT", "depreciation_usage_history", newId, normOp,
 "assetCode=" + code + "; period=" + period
 + "; usage=" + original.usage().stripTrailingZeros().toPlainString(),
 "supersedesId=" + original.id() + "; assetCode=" + code + "; period=" + period
 + "; usage=" + newUsage.stripTrailingZeros().toPlainString()
-+ "; reason=" + reason.trim());
++ "; reason=" + reason.trim()
++ "; linkedVoucherId=" + (linkedVoucherId == null ? "" : linkedVoucherId)
++ "; linkedVoucherStatusBefore="
++ (linkedStatusBefore == null ? "" : linkedStatusBefore)
++ "; linkedDraftVoided=" + linkedDraftVoided);
 AdjustmentService.DepreciationUsage created =
 AdjustmentService.findDepreciationUsage(conn, code, period);
 conn.commit();
@@ -1096,6 +1152,30 @@ conn.setAutoCommit(originAutoCommit);
 }
 } catch (SQLException e) {
 throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+}
+}
+
+/** 查詢傳票狀態（呼叫端交易連線）；傳票不存在時回傳 null。 */
+private static String linkedVoucherStatus(Connection conn, long voucherId)
+throws SQLException {
+try (PreparedStatement ps = conn.prepareStatement(
+"SELECT status FROM vouchers WHERE id =?")) {
+ps.setLong(1, voucherId);
+try (ResultSet rs = ps.executeQuery()) {
+return rs.next() ? rs.getString(1) : null;
+}
+}
+}
+
+/** 該傳票是否已被已過帳的紅字沖銷傳票沖銷（reversed_id 連結）。 */
+private static boolean hasPostedReversal(Connection conn, long voucherId)
+throws SQLException {
+try (PreparedStatement ps = conn.prepareStatement(
+"SELECT COUNT(*) FROM vouchers WHERE reversed_id =? AND status = 'POSTED'")) {
+ps.setLong(1, voucherId);
+try (ResultSet rs = ps.executeQuery()) {
+return rs.next() && rs.getInt(1) > 0;
+}
 }
 }
 
