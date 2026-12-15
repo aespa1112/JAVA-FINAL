@@ -64,6 +64,42 @@ CREATE TABLE IF NOT EXISTS fiscal_periods (
     UNIQUE (year, month)
 );
 
+-- ========== 2b. 使用者簽名圖檔（v14，K 批；與 MIGRATION-v14 相同定義） ==========
+-- 每位使用者一張簽名圖（PNG/JPEG，服務層驗證 magic bytes／大小／尺寸）；
+-- 更換保留舊版本（version 遞增、UNIQUE(username, version)），列不可
+-- UPDATE／DELETE。圖檔存於 attachments/<帳套>/signatures/<使用者>/，
+-- 以 SHA-256＋HMAC-SHA256（外部 keystore，沿用附件機制）防竄改。
+-- 內部簽核圖檔，不是政府 CA 電子簽章、不具電子簽章法效力。
+CREATE TABLE IF NOT EXISTS user_signatures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version > 0),
+    file_name TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    content_type TEXT NOT NULL CHECK (content_type IN ('image/png', 'image/jpeg')),
+    file_size INTEGER NOT NULL CHECK (file_size > 0),
+    width INTEGER NOT NULL CHECK (width > 0),
+    height INTEGER NOT NULL CHECK (height > 0),
+    sha256_hex TEXT NOT NULL,
+    hmac_signature TEXT NOT NULL,
+    key_version TEXT NOT NULL DEFAULT 'v1',
+    uploaded_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    UNIQUE (username, version)
+);
+CREATE INDEX IF NOT EXISTS idx_user_signatures_username ON user_signatures(username);
+
+CREATE TRIGGER IF NOT EXISTS trg_user_signatures_no_update
+BEFORE UPDATE ON user_signatures
+BEGIN
+    SELECT RAISE(ABORT, '簽名圖檔版本紀錄不可修改，更換簽名請上傳新版本');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_user_signatures_no_delete
+BEFORE DELETE ON user_signatures
+BEGIN
+    SELECT RAISE(ABORT, '簽名圖檔版本紀錄不可刪除，舊版本須保留備查');
+END;
+
 -- ========== 3. 傳票主檔 ==========
 CREATE TABLE IF NOT EXISTS vouchers (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,6 +118,17 @@ CREATE TABLE IF NOT EXISTS vouchers (
     status       TEXT    NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','POSTED','VOID')),
     preparer     TEXT    NOT NULL,
     reviewer     TEXT,
+    -- v14：簽名圖檔快照（K 批）。制單者簽名於建立草稿時快照、審核者
+    -- 簽名於過帳時快照（版本識別＋圖檔 SHA-256，同一交易內寫入）；
+    -- 未設定簽名圖檔時為 NULL（不阻斷制單／過帳，檢視明示未設定）。
+    -- 日後更換簽名不影響已快照傳票；已過帳後受 trg_voucher_no_update
+    -- 全面保護。第三簽（APPROVER）維持文字歷程，不做圖檔快照。
+    preparer_signature_id INTEGER REFERENCES user_signatures(id),
+    preparer_signature_version INTEGER CHECK (preparer_signature_version IS NULL OR preparer_signature_version > 0),
+    preparer_signature_sha256 TEXT,
+    reviewer_signature_id INTEGER REFERENCES user_signatures(id),
+    reviewer_signature_version INTEGER CHECK (reviewer_signature_version IS NULL OR reviewer_signature_version > 0),
+    reviewer_signature_sha256 TEXT,
     reversed_id  INTEGER REFERENCES vouchers(id),
     created_at   TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
     posted_at    TEXT,

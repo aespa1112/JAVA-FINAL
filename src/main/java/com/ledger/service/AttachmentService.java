@@ -764,9 +764,11 @@ public class AttachmentService {
         return getKeystorePath();
     }
 
-    private record VersionedKey(String version, String hexKey) {}
+    /** HMAC 金鑰版本＋金鑰（K 批簽名圖檔共用同一外部 keystore／輪替機制）。 */
+    record VersionedKey(String version, String hexKey) {}
 
-    private static VersionedKey getActiveSigningKey() {
+    /** 目前啟用中的 HMAC 金鑰（附件與簽名圖檔共用；金鑰只存外部 keystore）。 */
+    static VersionedKey getActiveSigningKey() {
         synchronized (KEYSTORE_LOCK) {
             Path ksPath = getKeystorePath();
             Properties props = loadOrInitKeystore(ksPath);
@@ -782,7 +784,8 @@ public class AttachmentService {
         }
     }
 
-    private static String getHmacKeyForVersion(String version) {
+    /** 依 key_version 取舊版 HMAC 金鑰（輪替後舊簽章仍可驗證；不存在回傳 null）。 */
+    static String getHmacKeyForVersion(String version) {
         String ver = (version == null || version.isBlank()) ? "v1" : version.trim();
         synchronized (KEYSTORE_LOCK) {
             Path ksPath = getKeystorePath();
@@ -1139,7 +1142,8 @@ public class AttachmentService {
         }
     }
 
-    private static Path getAttachmentsRoot() {
+    /** 附件／簽名圖檔儲存根目錄（attachments/，不得為符號連結）。 */
+    static Path getAttachmentsRoot() {
         Path root = Paths.get("attachments").toAbsolutePath().normalize();
         if (Files.isSymbolicLink(root)) {
             throw new SecurityException("安全異常：attachments 根目錄不得為符號連結");
@@ -1147,7 +1151,8 @@ public class AttachmentService {
         return root;
     }
 
-    private static String sanitizePathSegment(String value) {
+    /** 儲存路徑片段消毒（拒絕路徑穿越）；附件與簽名圖檔共用。 */
+    static String sanitizePathSegment(String value) {
         if (value == null || value.isBlank()) return "";
         String trimmed = value.trim();
         if (trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") || trimmed.indexOf('\0') >= 0) {
@@ -1188,6 +1193,15 @@ public class AttachmentService {
         String payload = (keyVersion != null ? keyVersion : "v1") + "|"
                 + voucherId + "|" + (docNo != null ? docNo : "") + "|"
                 + (docDate != null ? docDate : "") + "|" + sha256 + "|" + (operator != null ? operator : "");
+        return hmacSha256Hex(hexKey, payload);
+    }
+
+    /**
+     * HMAC-SHA256（小寫十六進位）：附件簽章與 K 批簽名圖檔防竄改共用，
+     * 金鑰一律來自外部 keystore（{@link #getActiveSigningKey()}／
+     * {@link #getHmacKeyForVersion(String)}，輪替相容），不另造金鑰儲存。
+     */
+    static String hmacSha256Hex(String hexKey, String payload) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(HexFormat.of().parseHex(hexKey), "HmacSHA256"));
         return HexFormat.of().formatHex(mac.doFinal(payload.getBytes(StandardCharsets.UTF_8)));

@@ -27,6 +27,24 @@ public record Voucher(
         String status,       // DRAFT, POSTED, VOID
         String preparer,
         String reviewer,
+        /**
+         * 制單者簽名圖檔快照（v14）：建立草稿當下制單者目前簽名版本識別
+         * （user_signatures.id／version）＋圖檔 SHA-256；未設定簽名圖檔
+         * 時皆為 null（不阻斷制單）。日後更換簽名不影響本張傳票。
+         * 內部簽核圖檔，不是政府 CA 電子簽章。
+         */
+        Long preparerSignatureId,
+        Integer preparerSignatureVersion,
+        String preparerSignatureSha256,
+        /**
+         * 審核者簽名圖檔快照（v14）：過帳當下審核者（CHECKER）目前簽名
+         * 版本識別＋圖檔 SHA-256，於過帳交易內與狀態轉 POSTED 同一
+         * UPDATE 寫入；未設定或尚未過帳時皆為 null（不阻斷過帳）。
+         * 第三簽（APPROVER）維持文字歷程，不做圖檔快照。
+         */
+        Long reviewerSignatureId,
+        Integer reviewerSignatureVersion,
+        String reviewerSignatureSha256,
         Long reversedId,
         String createdAt,
         String postedAt,
@@ -44,6 +62,9 @@ public record Voucher(
         companyName = companyName == null ? "" : companyName.trim();
         // 內部傳票類型：空白／未知值正規化為 NORMAL（與 DB DEFAULT 一致）。
         voucherType = normalizeVoucherType(voucherType);
+        // 簽名快照雜湊：空白正規化為 null（未設定），與 DB NULL 一致。
+        preparerSignatureSha256 = blankToNull(preparerSignatureSha256);
+        reviewerSignatureSha256 = blankToNull(reviewerSignatureSha256);
     }
 
     /** 內部傳票類型正規化：僅保留三種已知值，其餘一律 NORMAL。 */
@@ -89,6 +110,34 @@ public record Voucher(
             }
             return TRANSFER;
         }
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    /** 制單者是否已有簽名圖檔快照（false 表示未設定簽名圖檔）。 */
+    public boolean hasPreparerSignature() {
+        return preparerSignatureId != null && preparerSignatureSha256 != null;
+    }
+
+    /** 審核者是否已有簽名圖檔快照（false 表示未設定或尚未過帳）。 */
+    public boolean hasReviewerSignature() {
+        return reviewerSignatureId != null && reviewerSignatureSha256 != null;
+    }
+
+    /**
+     * 相容 v13 版 15 參數建構（有公司名稱快照／內部類型、無簽名圖檔
+     * 快照）：簽名快照皆為 null。正式建立／過帳路徑應使用完整建構子
+     * 帶入快照（見 VoucherService.createDraftInternal／post）。
+     */
+    public Voucher(Long id, Long periodId, String voucherNo, String voucherDate,
+                   String summary, String voucherName, String companyName, String voucherType,
+                   String status, String preparer, String reviewer, Long reversedId,
+                   String createdAt, String postedAt, List<VoucherEntry> entries) {
+        this(id, periodId, voucherNo, voucherDate, summary, voucherName, companyName, voucherType,
+                status, preparer, reviewer, null, null, null, null, null, null,
+                reversedId, createdAt, postedAt, entries);
     }
 
     /**

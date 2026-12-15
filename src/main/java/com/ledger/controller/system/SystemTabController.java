@@ -8,6 +8,7 @@ import com.ledger.dao.RegulationVersionDao.RegulationVersion;
 import com.ledger.service.AdjustmentService;
 import com.ledger.service.FixedAssetService;
 import com.ledger.service.RegulationVersionService;
+import com.ledger.service.SignatureImageService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
@@ -22,6 +23,11 @@ import javafx.scene.control.ListView;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
+import javafx.scene.image.Image;
+import javafx.scene.image.ImageView;
+import javafx.stage.FileChooser;
+import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.YearMonth;
@@ -65,6 +71,11 @@ import java.util.List;
  * 金額門檻，可切換 WARN／ENFORCE、勾選適用傳票種類、設定門檻。
  * CHECKER 強制在 {@link VoucherService#setAttachmentRule} 服務層；
  * UI 只傳目前登入操作者、不做自己的角色判斷。預設 WARN＋未啟用不變。</p>
+ * <p>K 批：同分頁另含本人簽名圖檔上傳／更換與預覽（PNG／JPEG、
+ * 512KB 上限、更換保留舊版本）。本人／角色強制在
+ * {@link SignatureImageService} 服務層；UI 只傳目前登入操作者、
+ * 不做自己的角色判斷，權限不足時顯示服務層訊息。內部簽核圖檔，
+ * 不是政府 CA 電子簽章、不具電子簽章法效力（UI 明示）。</p>
  */
 public class SystemTabController {
 
@@ -130,20 +141,28 @@ public class SystemTabController {
     @FXML private Button saveAttachmentRuleButton;
     @FXML private Label attachmentRuleHint;
 
+    @FXML private ImageView signatureImagePreview;
+    @FXML private Label signatureCurrentLabel;
+    @FXML private Button uploadSignatureButton;
+    @FXML private Label signatureHint;
+
     private VoucherService voucherService;
     private RegulationVersionService regulationService;
     private FixedAssetService fixedAssetService;
+    private SignatureImageService signatureImageService;
 
     @FXML
     public void initialize() {
         voucherService = new VoucherService();
         regulationService = new RegulationVersionService();
         fixedAssetService = new FixedAssetService();
+        signatureImageService = new SignatureImageService();
         refreshCompanyName();
         initRegulationRegistry();
         initDepreciationSection();
         initAssetListSection();
         initAttachmentRuleSection();
+        initSignatureSection();
     }
 
     /** 依目前登入者角色決定欄位是否可編輯；僅 CHECKER 可改。 */
@@ -710,6 +729,77 @@ public class SystemTabController {
             attachmentRuleHint.setText("已儲存必要附件規則：" + attachmentRuleCurrentLabel.getText());
         } catch (Exception e) {
             attachmentRuleHint.setText("儲存失敗：" + e.getMessage());
+        }
+    }
+
+    // ---- 簽名圖檔（K 批，本人上傳／預覽） ----
+
+    private void initSignatureSection() {
+        // 首次載入失敗（如資料庫尚未就緒）不阻擋分頁開啟，留待按「重新整理」重試。
+        try {
+            onRefreshSignature();
+        } catch (Exception e) {
+            if (signatureHint != null) {
+                signatureHint.setText("簽名圖檔載入失敗：" + e.getMessage());
+            }
+        }
+    }
+
+    /** 顯示目前操作者自己的現行簽名預覽；未上傳明示未設定。 */
+    @FXML
+    public void onRefreshSignature() {
+        if (signatureCurrentLabel == null) {
+            return;
+        }
+        try {
+            var current = signatureImageService.currentOwnSignature(SessionContext.getUser());
+            if (current.isEmpty()) {
+                signatureImagePreview.setImage(null);
+                signatureCurrentLabel.setText(SignatureImageService.NOT_SET_LABEL);
+                signatureHint.setText("尚未上傳簽名圖檔；未上傳不阻斷制單／過帳，"
+                        + "傳票將明示未設定簽名圖檔。" + SignatureImageService.DISCLAIMER + "。");
+                return;
+            }
+            var signature = current.get();
+            byte[] bytes = signatureImageService.readSignatureImage(signature);
+            signatureImagePreview.setImage(new Image(new ByteArrayInputStream(bytes)));
+            signatureCurrentLabel.setText(signature.username() + " 簽名 v" + signature.version()
+                    + "（" + signature.width() + "×" + signature.height()
+                    + "，上傳於 " + signature.uploadedAt() + "）");
+            signatureHint.setText("更換簽名保留舊版本；已快照傳票不受更換影響。"
+                    + SignatureImageService.DISCLAIMER + "。");
+        } catch (Exception e) {
+            signatureImagePreview.setImage(null);
+            signatureCurrentLabel.setText("簽名圖檔載入失敗");
+            signatureHint.setText("簽名圖檔載入失敗：" + e.getMessage());
+        }
+    }
+
+    /** 上傳／更換自己的簽名圖檔；本人／角色強制在服務層，UI 只傳目前操作者。 */
+    @FXML
+    public void onUploadSignature() {
+        if (uploadSignatureButton == null) {
+            return;
+        }
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("選擇簽名圖檔（PNG／JPEG，上限 512KB）");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter(
+                "簽名圖檔（PNG／JPEG）", "*.png", "*.jpg", "*.jpeg"));
+        File file = chooser.showOpenDialog(
+                uploadSignatureButton.getScene() == null
+                        ? null : uploadSignatureButton.getScene().getWindow());
+        if (file == null) {
+            return;
+        }
+        try {
+            var uploaded = signatureImageService.uploadOwnSignature(
+                    file.toPath(), SessionContext.getUser());
+            onRefreshSignature();
+            signatureHint.setText("已上傳簽名圖檔 v" + uploaded.version()
+                    + "（舊版本保留）；之後建立／過帳的傳票將快照此版本。"
+                    + SignatureImageService.DISCLAIMER + "。");
+        } catch (Exception e) {
+            signatureHint.setText("上傳失敗：" + e.getMessage());
         }
     }
 }

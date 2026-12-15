@@ -16,6 +16,7 @@ import com.ledger.model.VoucherEntry;
 import com.ledger.service.AdjustmentService;
 import com.ledger.service.AttachmentService;
 import com.ledger.service.CustodyService;
+import com.ledger.service.SignatureImageService;
 import com.ledger.service.VoucherExportService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
@@ -27,6 +28,8 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.*;
+import javafx.scene.image.Image;
+import javafx.scene.image.ImageView;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
@@ -34,6 +37,7 @@ import javafx.stage.FileChooser;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -74,6 +78,10 @@ public class VoucherTabController {
     @FXML private ComboBox<String> voucherStatusFilter;
     @FXML private TextField voucherKeywordFilter;
 
+    @FXML private ImageView preparerSignatureImage;
+    @FXML private ImageView reviewerSignatureImage;
+    @FXML private Label signatureStatusLabel;
+
     @FXML private TextField ftsField;
     @FXML private TableView<Voucher> ftsTable;
     @FXML private TableColumn<Voucher, String> colFtsDate;
@@ -93,6 +101,7 @@ public class VoucherTabController {
     private VoucherExportService exportService;
     private CustodyService custodyService;
     private AdjustmentService adjustmentService;
+    private SignatureImageService signatureImageService;
     private FtsDao ftsDao;
 
     public void setHost(TabHost host) {
@@ -110,6 +119,7 @@ public class VoucherTabController {
         exportService = new VoucherExportService();
         custodyService = new CustodyService();
         adjustmentService = new AdjustmentService();
+        signatureImageService = new SignatureImageService();
         ftsDao = new FtsDao();
 
         if (voucherTable != null) {
@@ -150,6 +160,7 @@ public class VoucherTabController {
             } else {
                 entryTable.getItems().clear();
             }
+            refreshSignatureViews(newV);
         });
 
         // 雙擊草稿傳票可直接開啟編輯
@@ -185,6 +196,54 @@ public class VoucherTabController {
             }
         } catch (SQLException e) {
             host.showError("載入傳票清單失敗", e.getMessage());
+        }
+    }
+
+    /**
+     * K 批：顯示選取傳票的制單／審核簽名圖檔狀態。圖檔 bytes 與狀態
+     * 由 {@link SignatureImageService#voucherSignatureViews(long)} 提供
+     * （驗證通過才給圖）；未設定明示「未設定簽名圖檔」，竄改／遺失
+     * 明示異常。內部簽核圖檔，不是政府 CA 電子簽章（FXML 明示）。
+     */
+    private void refreshSignatureViews(Voucher selected) {
+        if (signatureStatusLabel == null) {
+            return;
+        }
+        if (selected == null) {
+            preparerSignatureImage.setImage(null);
+            reviewerSignatureImage.setImage(null);
+            signatureStatusLabel.setText(SignatureImageService.NOT_SET_LABEL);
+            return;
+        }
+        try {
+            var views = signatureImageService.voucherSignatureViews(selected.id());
+            StringBuilder sb = new StringBuilder();
+            for (var view : views) {
+                ImageView target = "PREPARER".equals(view.role())
+                        ? preparerSignatureImage : reviewerSignatureImage;
+                target.setImage(view.imageBytes() == null ? null
+                        : new Image(new ByteArrayInputStream(view.imageBytes())));
+                String roleName = "PREPARER".equals(view.role()) ? "制單" : "審核";
+                if (sb.length() > 0) {
+                    sb.append("；");
+                }
+                sb.append(roleName).append("簽名：");
+                if (!view.configured()) {
+                    sb.append(SignatureImageService.NOT_SET_LABEL);
+                } else if (view.status() == SignatureImageService.VerificationStatus.VERIFIED) {
+                    sb.append(view.signerName()).append(" v").append(view.version())
+                            .append("（已驗證）");
+                } else {
+                    sb.append(view.signerName()).append(" v").append(view.version())
+                            .append("（").append(view.status()).append("：")
+                            .append(view.message()).append("）");
+                }
+            }
+            signatureStatusLabel.setText(sb.toString());
+        } catch (Exception e) {
+            preparerSignatureImage.setImage(null);
+            reviewerSignatureImage.setImage(null);
+            signatureStatusLabel.setText("簽名圖檔狀態載入失敗：" + e.getMessage());
         }
     }
 

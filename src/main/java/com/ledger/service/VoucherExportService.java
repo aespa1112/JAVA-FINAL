@@ -32,8 +32,12 @@ import org.apache.poi.xssf.streaming.SXSSFWorkbook;
  * <p>單張匯出與批次匯出（E4：依日期區間，表頭列加明細列同一檔案）共用
  * 列建構與公式注入防護。商業名稱採逐張傳票快照（E1，v11
  * vouchers.company_name），不以目前 system_meta 設定回填舊傳票；
- * 快照為空時如實顯示未設定。列印與簽名圖檔本批不做（延後，見
- * docs/voucher-fields-note.md）。</p>
+ * 快照為空時如實顯示未設定。簽名圖檔（K 批，schema v14）匯出
+ * 制單／審核簽名版本與 SHA-256 雜湊欄位（單張與批次共用列建構、
+ * 行為一致）；xlsx 不嵌入簽名圖片（僅版本與雜湊，圖片呈現留待
+ * 列印批次處理），未設定簽名時版本欄明示「未設定簽名圖檔」。
+ * 簽名圖檔為內部簽核圖檔，不是政府 CA 電子簽章。列印仍延後
+ * （見 docs/voucher-fields-note.md）。</p>
  *
  * <p>公式注入防護沿用 {@code ReportService} 模式：CSV 以 tab 前綴中和
  * {@code =、+、-、@} 開頭文字並加引號；xlsx 一律以 STRING 儲存格寫入
@@ -45,7 +49,8 @@ public class VoucherExportService {
     private static final String[] HEADERS = {
             "公司名稱", "傳票號碼", "傳票日期", "傳票名稱", "傳票類型", "狀態",
             "科目代碼", "科目名稱", "摘要", "借方金額", "貸方金額",
-            "制單人", "審核人", "核准人"
+            "制單人", "審核人", "核准人",
+            "制單簽名版本", "制單簽名SHA-256", "審核簽名版本", "審核簽名SHA-256"
     };
 
     private final VoucherDao voucherDao;
@@ -286,10 +291,21 @@ public class VoucherExportService {
                     e.creditMinor(),
                     preparer,
                     reviewer,
-                    approver
+                    approver,
+                    signatureVersionLabel(voucher.preparerSignatureVersion()),
+                    voucher.preparerSignatureSha256() == null
+                            ? "" : voucher.preparerSignatureSha256(),
+                    signatureVersionLabel(voucher.reviewerSignatureVersion()),
+                    voucher.reviewerSignatureSha256() == null
+                            ? "" : voucher.reviewerSignatureSha256()
             });
         }
         return rows;
+    }
+
+    /** 簽名版本匯出標示：未設定明示「未設定簽名圖檔」，不留白假裝已簽。 */
+    private static String signatureVersionLabel(Integer version) {
+        return version == null ? SignatureImageService.NOT_SET_LABEL : "v" + version;
     }
 
     // ---- 公式注入防護（與 ReportService.escapeCsv／safeXlsxText 相同規則） ----

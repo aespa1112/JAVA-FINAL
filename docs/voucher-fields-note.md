@@ -32,14 +32,54 @@
   `main.fxml`（`<fx:include fx:id="systemTab" source="system-tab.fxml"/>`），
   可直接在系統分頁設定；亦可由程式呼叫上述方法設定。
 
-## 3. 簽名／蓋章（簽核歷程，不做影像簽名）
+## 3. 簽名／蓋章（簽核歷程＋簽名圖檔，K 批 schema v14）
 
 - 簽核紀錄存於 `voucher_signatures`（`voucher_id`、`signer_name`、`role`、`signed_at`，
   `UNIQUE(voucher_id, role)`；role 為 `PREPARER`／`REVIEWER`／`APPROVER`）。
 - 過帳時自動記錄制單人（PREPARER）與審核人（REVIEWER）。
 - 第三簽核人由 CHECKER 以 `VoucherService.recordApproval(voucherId, approverName, operator)`
   記錄；僅已過帳傳票可核准，核准人不得為制單人或審核人，每張傳票限一位核准人。
+  **第三簽維持文字歷程，不做圖檔快照**（設計未核准擴大）。
 - 查詢：`VoucherService.listSignatures(voucherId)`；傳票分頁有「簽核歷程」「記錄核准」按鈕。
+- **定位：簽名圖檔為內部簽核圖檔，不是政府 CA 電子簽章、不具電子簽章法效力**；
+  正式電子簽章維持系統外。UI 與匯出皆明示。
+- **上傳（`SignatureImageService`）**：每位使用者一張自己的簽名圖，
+  只能上傳／更換自己的（身分經 `SessionContext.resolveOperator` 強制，
+  正式環境以 Session 為準、不信任前端傳入名稱；代他人上傳一律拒絕，
+  ADMIN 亦不得代上傳）。角色白名單僅 MAKER／CHECKER；ADMIN 僅做
+  使用者／租戶管理、AUDITOR 唯讀，皆不可上傳（唯讀角色不產生簽核
+  圖檔，避免查核身分與簽核身分混淆）。格式僅 PNG／JPEG、上限
+  512KB，以 magic bytes 判定實際格式（副檔名須相符）並以 ImageIO
+  解碼＋尺寸 sanity 檢查（寬高 ≤4096px、總像素上限），非圖檔／
+  損毀／超大一律拒絕。更換保留舊版本（`user_signatures` 版本號
+  遞增、列不可 UPDATE／DELETE），上傳／更換寫入審計
+  （`SIGNATURE_IMAGE_UPLOAD`／`SIGNATURE_IMAGE_REPLACE`）。
+- **快照時點**：制單者簽名於建立草稿時、審核者（CHECKER）簽名於
+  過帳時，各自快照當時簽名版本識別（`user_signatures.id`／
+  `version`）＋圖檔 SHA-256 至傳票欄位
+  （`preparer_signature_*`／`reviewer_signature_*`），在建立／過帳
+  交易內完成（過帳與狀態轉 POSTED 同一 UPDATE），不事後改已過帳
+  傳票；已過帳快照受 `trg_voucher_no_update` 全面保護。之後更換
+  簽名不影響已快照傳票；草稿修改保留建立時快照、不重新快照。
+  所有建立路徑（一般／調整／年結／期初／沖銷草稿）皆經
+  `createDraftInternal`、所有過帳路徑皆經 `VoucherService.post`，
+  快照行為一致；沖銷傳票制單人為原傳票制單人，快照其目前簽名，
+  審核比照一般傳票。
+- **無簽名不阻斷（政策決定）**：未上傳簽名仍可制單／過帳，快照
+  欄位留空，傳票檢視與匯出明示「未設定簽名圖檔」；本批不強制
+  上傳，是否強制屬政策決定，日後如需強制另行核准。
+- **防竄改**：圖檔存於 `attachments/<帳套>/signatures/<使用者>/`，
+  比照附件以 SHA-256＋HMAC-SHA256 保護，共用附件外部 keystore 與
+  金鑰輪替機制（`key_version` 隨版本列記錄，舊版金鑰保留供驗證）。
+  `verifyVoucherSignatures(voucherId)` 查傳票快照與圖檔現況
+  （存在性、SHA-256、HMAC），結構化回報 `NOT_SET`／`VERIFIED`／
+  `RECORD_MISSING`／`FILE_MISSING`／`HASH_MISMATCH`／
+  `HMAC_MISMATCH`／`KEY_MISSING`，竄改或遺失明示、不靜默；
+  檢視（`voucherSignatureViews`）驗證通過才給圖檔 bytes。
+- **UI**：系統分頁「簽名圖檔（本人）」上傳／更換與預覽；傳票分頁
+  選取傳票顯示制單／審核簽名圖或未設定提示與驗證狀態。UI 只傳
+  目前操作者、不自做角色檢查。JavaFX 視覺啟動與圖檔預覽渲染
+  尚未在桌面環境驗證（靜態接線檢查見 `FxmlWiringTest`）。
 
 ## 4. 傳票匯出（列印延後）
 
@@ -48,14 +88,19 @@
 - **批次（E4）**：`exportVouchersCsv(startDate, endDate, target)`／
   `exportVouchersXlsx(...)` 依日期區間（含起訖日）匯出單一檔案，
   表頭列加明細列，每列含公司名稱快照、傳票號碼／日期／名稱、
-  `voucher_type`、狀態、科目、摘要、金額、制單／審核／核准人；
+  `voucher_type`、狀態、科目、摘要、金額、制單／審核／核准人、
+  制單／審核簽名版本與 SHA-256（K 批）；
   空區間產生僅含表頭的檔案並回傳 0 張，不合法區間拒絕。
 - 公式注入防護沿用 `ReportService` 模式：CSV 以 tab 前綴中和 `=`、`+`、`-`、`@`
   開頭文字並加引號；xlsx 一律 STRING 儲存格、危險開頭加單引號，永不建立公式儲存格；
   xlsx 以 SXSSF 串流寫入。
 - 傳票分頁「匯出傳票」「批次匯出」按鈕可選 CSV 或 xlsx。
-- **列印與簽名圖檔本批不做（E5 延後）**：JavaFX 視覺啟動尚未驗證、
-  簽名圖檔為另一塊工程；簽核維持文字歷程（§3）。
+- **簽名欄位（K 批）**：單張與批次匯出（CSV／xlsx，共用列建構、
+  行為一致）皆加制單／審核簽名版本與 SHA-256 欄位；未設定時版本
+  欄明示「未設定簽名圖檔」。**xlsx 不嵌入簽名圖片**（僅版本與
+  雜湊，圖片呈現留待列印批次處理）。
+- **列印延後（E5）**：JavaFX 視覺啟動尚未驗證，傳票列印待桌面
+  視覺驗證後以 PDF 產生方式處理；簽名圖檔已於 K 批實作（§3）。
 
 ## 5. 必要附件規則（原始憑證）
 

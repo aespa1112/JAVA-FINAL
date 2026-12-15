@@ -2,6 +2,7 @@
 
 <?import javafx.scene.control.*?>
 <?import javafx.scene.layout.*?>
+<?import javafx.scene.image.ImageView?>
 
 <VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.voucher.VoucherTabController"
@@ -53,4 +54,16 @@
             <TableColumn fx:id="colEntryCredit" text="貸方金額" prefWidth="140" styleClass="money-cell"/>
         </columns>
     </TableView>
+
+    <Label text="簽名圖檔（制單於建立草稿時快照、審核於過帳時快照；第三簽維持文字歷程）"
+           style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="制單簽名:"/>
+        <ImageView fx:id="preparerSignatureImage" fitWidth="140" fitHeight="48" preserveRatio="true"/>
+        <Label text="審核簽名:"/>
+        <ImageView fx:id="reviewerSignatureImage" fitWidth="140" fitHeight="48" preserveRatio="true"/>
+        <Label fx:id="signatureStatusLabel" text="未設定簽名圖檔" wrapText="true"/>
+    </HBox>
+    <Label text="內部簽核圖檔，不是政府 CA 電子簽章、不具電子簽章法效力。"
+           style="-fx-text-fill: #64748b;" wrapText="true"/>
 </VBox>
