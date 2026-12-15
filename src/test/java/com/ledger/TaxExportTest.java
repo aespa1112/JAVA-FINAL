@@ -121,9 +121,16 @@ public class TaxExportTest {
         String text = exportService.exportWithholdingFixedWidth(rows);
 
         String[] lines = text.split("\n");
-        assertEquals(2, lines.length);
+        // L3：末列新增 # 合計說明列（總額核對），2 列 → 3 列
+        assertEquals(3, lines.length);
         assertTrue(lines[0].startsWith("#"));
         assertTrue(lines[0].contains("非申報本身"));
+        assertTrue(lines[2].startsWith("# 合計"));
+        assertTrue(lines[2].contains("筆數=1"));
+        assertTrue(lines[2].contains("給付總額=30000"));
+        assertTrue(lines[2].contains("扣繳稅額=3000"));
+        assertTrue(lines[2].contains("給付淨額=27000"));
+        assertTrue(lines[2].contains("INTERNAL_ESTIMATE_ONLY"));
         String row = lines[1];
         assertEquals(102, row.length());
         assertEquals("12345678", row.substring(0, 8));
@@ -235,5 +242,79 @@ public class TaxExportTest {
                 base.gui(), base.companyName(), base.taxYear(),
                 base.bookNetIncomeMinor(), 0L, 0L, 0L,
                 base.taxableIncomeMinor(), base.taxRate(), base.taxableIncomeMinor() + 1)));
+    }
+
+    @Test
+    @DisplayName("L3: 扣繳多筆逐筆驗證（任一筆不合法整批拒絕並指出第幾筆；CSV 與固定格式皆然）")
+    void withholdingMultiRowValidationRowIndex() {
+        WithholdingRow ok = new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", "RENT",
+                LocalDate.of(2026, 3, 1), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000"));
+        WithholdingRow badAmount = new WithholdingRow("12345678", "測試商行", "陳大華", "B223456789", "RENT",
+                LocalDate.of(2026, 3, 2), MoneyUtil.toMinor("3000"), MoneyUtil.toMinor("3001"));
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> exportService.exportWithholdingCsv(List.of(ok, badAmount, ok)));
+        assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
+        ex = assertThrows(BusinessException.class,
+                () -> exportService.exportWithholdingFixedWidth(List.of(ok, ok, badAmount)));
+        assertTrue(ex.getMessage().contains("第 3 筆"), ex.getMessage());
+        // 必填欄位空白指出該筆
+        WithholdingRow blankName = new WithholdingRow("12345678", "測試商行", " ", "C323456789", "RENT",
+                LocalDate.of(2026, 3, 3), MoneyUtil.toMinor("10000"), MoneyUtil.toMinor("1000"));
+        ex = assertThrows(BusinessException.class,
+                () -> exportService.validateWithholdingRows(List.of(ok, blankName)));
+        assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("所得人姓名"), ex.getMessage());
+    }
+
+    @Test
+    @DisplayName("L3: 扣繳多筆合計核對（summarize 與 CSV 合計列筆數；合計溢位整批拒絕）")
+    void withholdingTotalsSummary() {
+        List<WithholdingRow> rows = List.of(
+                new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", "RENT",
+                        LocalDate.of(2026, 3, 1), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000")),
+                new WithholdingRow("12345678", "測試商行", "陳大華", "B223456789", "PROFESSIONAL",
+                        LocalDate.of(2026, 3, 15), MoneyUtil.toMinor("50000"), MoneyUtil.toMinor("5000")),
+                new WithholdingRow("12345678", "測試商行", "林小美", "C323456789", "SALARY",
+                        LocalDate.of(2026, 3, 31), MoneyUtil.toMinor("40000"), MoneyUtil.toMinor("2000")));
+        var totals = exportService.summarizeWithholding(rows);
+        assertEquals(3, totals.rowCount());
+        assertEquals(MoneyUtil.toMinor("120000"), totals.grossMinor());
+        assertEquals(MoneyUtil.toMinor("10000"), totals.withheldMinor());
+        assertEquals(MoneyUtil.toMinor("110000"), totals.netMinor());
+        String csv = exportService.exportWithholdingCsv(rows);
+        assertTrue(csv.contains("合計（3 筆）"));
+        assertTrue(csv.contains("INTERNAL_ESTIMATE_ONLY"));
+        // 合計溢位拒絕（不靜默溢位給錯誤合計）
+        WithholdingRow huge = new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", "RENT",
+                LocalDate.of(2026, 3, 1), Long.MAX_VALUE, 0L);
+        assertThrows(BusinessException.class,
+                () -> exportService.summarizeWithholding(List.of(huge, huge)));
+    }
+
+    @Test
+    @DisplayName("L3: 扣繳固定格式多筆合計列與欄寬超限逐筆拒絕（不靜默截斷）")
+    void withholdingFixedWidthMultiRowAndWidth() {
+        List<WithholdingRow> rows = List.of(
+                new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", "RENT",
+                        LocalDate.of(2026, 3, 1), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000")),
+                new WithholdingRow("12345678", "測試商行", "陳大華", "B223456789", "PROFESSIONAL",
+                        LocalDate.of(2026, 3, 15), MoneyUtil.toMinor("50000"), MoneyUtil.toMinor("5000")));
+        String text = exportService.exportWithholdingFixedWidth(rows);
+        String[] lines = text.split("\n");
+        assertEquals(4, lines.length); // 定位列＋2 資料列＋合計列
+        assertEquals(102, lines[1].length());
+        assertEquals(102, lines[2].length());
+        assertTrue(lines[3].contains("筆數=2"));
+        assertTrue(lines[3].contains("給付總額=80000"));
+        assertTrue(lines[3].contains("扣繳稅額=8000"));
+        assertTrue(lines[3].contains("給付淨額=72000"));
+        // 姓名逾 20 字元：第 2 筆拒絕（CSV 無欄寬限制仍可匯出）
+        WithholdingRow longName = new WithholdingRow("12345678", "測試商行",
+                "一二三四五六七八九十一二三四五六七八九十一", "B223456789", "RENT",
+                LocalDate.of(2026, 3, 15), MoneyUtil.toMinor("50000"), MoneyUtil.toMinor("5000"));
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> exportService.exportWithholdingFixedWidth(List.of(rows.get(0), longName)));
+        assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
+        assertTrue(exportService.exportWithholdingCsv(List.of(rows.get(0), longName)).contains("合計（2 筆）"));
     }
 }

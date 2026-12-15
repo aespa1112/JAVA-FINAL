@@ -65,6 +65,16 @@ import javax.imageio.stream.ImageInputStream;
  * <p><b>無簽名不阻斷</b>：未上傳簽名仍可制單／過帳，快照欄位留空，
  * 檢視明示「未設定簽名圖檔」；本批不強制上傳，屬政策決定（文件
  * 明示）。</p>
+ *
+ * <p><b>保存／銷毀政策（L5，schema v15 區段 3）</b>：被任一傳票
+ * 快照引用（制單／審核 snapshot id，含 DRAFT／POSTED／VOID）的
+ * 簽名版本不得銷毀——傳票列本不銷毀，故被引用版本實務上長期
+ * 保留。未被引用的版本可經 J 批雙人銷毀批次（獨立 SIGNATURE
+ * 批次，{@link DestructionExecutionService}）銷毀：圖檔覆寫刪除、
+ * 版本列標記已銷毀保留追溯（不物理刪列）。現行版本可銷毀
+ * （離職使用者清理），銷毀後該使用者視為未設定簽名、不回退舊版；
+ * 之後重新上傳版本號續增不重用。使用者離職／停用不自動刪除
+ * 簽名，無自動刪除路徑，僅能經雙人批次人工銷毀。</p>
  */
 public class SignatureImageService {
 
@@ -84,7 +94,7 @@ public class SignatureImageService {
     private static final DateTimeFormatter UPLOADED_AT_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-    /** 使用者簽名圖檔版本一列（user_signatures）。 */
+    /** 使用者簽名圖檔版本一列（user_signatures；destroyed* 為 L5 銷毀標記，未銷毀皆 null）。 */
     public record UserSignature(
             long id,
             String username,
@@ -98,8 +108,22 @@ public class SignatureImageService {
             String sha256Hex,
             String hmacSignature,
             String keyVersion,
-            String uploadedAt
-    ) {}
+            String uploadedAt,
+            String destroyedAt,
+            String destroyedBy,
+            String destructionBatchId
+    ) {
+        /** 是否已依 L5 雙人批次銷毀（圖檔已覆寫刪除、版本列保留追溯）。 */
+        public boolean isDestroyed() {
+            return destroyedAt != null;
+        }
+    }
+
+    private static final String SIGNATURE_COLUMNS =
+            "id, username, version, file_name, stored_path, content_type, "
+                    + "file_size, width, height, sha256_hex, hmac_signature, "
+                    + "key_version, uploaded_at, destroyed_at, destroyed_by, "
+                    + "destruction_batch_id";
 
     /**
      * 簽名快照（寫入傳票欄位的版本識別＋圖檔 SHA-256）。
@@ -129,7 +153,9 @@ public class SignatureImageService {
         /** HMAC 簽章不符（紀錄或圖檔疑似竄改）。 */
         HMAC_MISMATCH,
         /** 對應 key_version 金鑰不存在（keystore 遺失或未保留舊版）。 */
-        KEY_MISSING
+        KEY_MISSING,
+        /** 簽名版本已依 L5 雙人批次銷毀（圖檔覆寫刪除，快照雜湊保留）。 */
+        DESTROYED
     }
 
     /** 單一簽核角色的簽名驗證結果。 */
@@ -236,6 +262,7 @@ public class SignatureImageService {
         synchronized (UPLOAD_LOCK) {
             Path target = null;
             try (Connection conn = DbManager.get()) {
+                DbManager.ensureSignatureDestructionSchema(conn);
                 boolean originAutoCommit = conn.getAutoCommit();
                 conn.setAutoCommit(false);
                 try {
@@ -310,7 +337,7 @@ public class SignatureImageService {
                     return new UserSignature(id, canonicalOp, nextVersion, safeFileName,
                             relativeStored, image.contentType(), bytes.length,
                             image.width(), image.height(), sha256, hmac,
-                            activeKey.version(), uploadedAt);
+                            activeKey.version(), uploadedAt, null, null, null);
                 } catch (Exception e) {
                     conn.rollback();
                     if (target != null) {
@@ -364,23 +391,23 @@ public class SignatureImageService {
         }
     }
 
-    /** 目前操作者自己的全部簽名版本（舊版保留，依版本升冪）。 */
+    /** 目前操作者自己的全部簽名版本（舊版保留、含已銷毀標記，依版本升冪）。 */
     public List<UserSignature> listOwnSignatureVersions(String operator) {
         String canonical = OperatorRole.normalize(SessionContext.resolveOperator(operator));
-        try (Connection conn = DbManager.get();
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT id, username, version, file_name, stored_path, content_type, "
-                             + "file_size, width, height, sha256_hex, hmac_signature, "
-                             + "key_version, uploaded_at FROM user_signatures "
+        try (Connection conn = DbManager.get()) {
+            DbManager.ensureSignatureDestructionSchema(conn);
+            try (PreparedStatement ps = conn.prepareStatement(
+                     "SELECT " + SIGNATURE_COLUMNS + " FROM user_signatures "
                              + "WHERE username = ? COLLATE NOCASE ORDER BY version")) {
             ps.setString(1, canonical);
-            List<UserSignature> list = new ArrayList<>();
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    list.add(mapSignature(rs));
+                List<UserSignature> list = new ArrayList<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        list.add(mapSignature(rs));
+                    }
                 }
+                return list;
             }
-            return list;
         } catch (SQLException e) {
             throw new BusinessException("查詢簽名圖檔版本失敗: " + e.getMessage(), e);
         }
@@ -388,14 +415,19 @@ public class SignatureImageService {
 
     static Optional<UserSignature> currentSignature(Connection conn, String username)
             throws SQLException {
+        DbManager.ensureSignatureDestructionSchema(conn);
         try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT id, username, version, file_name, stored_path, content_type, "
-                        + "file_size, width, height, sha256_hex, hmac_signature, "
-                        + "key_version, uploaded_at FROM user_signatures "
+                "SELECT " + SIGNATURE_COLUMNS + " FROM user_signatures "
                         + "WHERE username = ? COLLATE NOCASE ORDER BY version DESC LIMIT 1")) {
             ps.setString(1, username);
             try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? Optional.of(mapSignature(rs)) : Optional.empty();
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                UserSignature latest = mapSignature(rs);
+                // L5：現行版本已銷毀 → 視為未設定簽名，不回退舊版本
+                //（避免已銷毀的現行簽名被舊版默默取代）。
+                return latest.isDestroyed() ? Optional.empty() : Optional.of(latest);
             }
         }
     }
@@ -414,7 +446,10 @@ public class SignatureImageService {
                 rs.getString("sha256_hex"),
                 rs.getString("hmac_signature"),
                 rs.getString("key_version"),
-                rs.getString("uploaded_at"));
+                rs.getString("uploaded_at"),
+                rs.getString("destroyed_at"),
+                rs.getString("destroyed_by"),
+                rs.getString("destruction_batch_id"));
     }
 
     /**
@@ -548,6 +583,14 @@ public class SignatureImageService {
         } catch (SQLException e) {
             throw new BusinessException("查詢簽名圖檔紀錄失敗: " + e.getMessage(), e);
         }
+        if (record.isDestroyed()) {
+            return new SignatureVerification(role, signerName,
+                    VerificationStatus.DESTROYED, snapshot.signatureId(),
+                    snapshot.version(), snapshot.sha256Hex(), null,
+                    "簽名版本已依銷毀批次 [" + record.destructionBatchId() + "] 銷毀（"
+                            + record.destroyedAt() + "，執行人 " + record.destroyedBy()
+                            + "），圖檔已覆寫刪除；傳票快照雜湊保留備查");
+        }
         if (record.version() != snapshot.version()
                 || !record.sha256Hex().equalsIgnoreCase(snapshot.sha256Hex())) {
             return new SignatureVerification(role, signerName,
@@ -616,10 +659,9 @@ public class SignatureImageService {
     }
 
     private static Optional<UserSignature> findById(Connection conn, long id) throws SQLException {
+        DbManager.ensureSignatureDestructionSchema(conn);
         try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT id, username, version, file_name, stored_path, content_type, "
-                        + "file_size, width, height, sha256_hex, hmac_signature, "
-                        + "key_version, uploaded_at FROM user_signatures WHERE id = ?")) {
+                "SELECT " + SIGNATURE_COLUMNS + " FROM user_signatures WHERE id = ?")) {
             ps.setLong(1, id);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.of(mapSignature(rs)) : Optional.empty();

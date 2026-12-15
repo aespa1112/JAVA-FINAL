@@ -254,4 +254,101 @@ public class OciTest {
                 "推算期末現金須與帳列現金勾稽一致");
         assertTrue(com.ledger.dao.ReportDaoExtra.isCashReconciled(cf));
     }
+
+    @Test
+    @DisplayName("O06: 3403 確定福利計畫再衡量數——明細／OCI 合計、綜合損益、資負表餘額、現金流量分類")
+    void testO06_DefinedBenefitRemeasurement3403() throws SQLException {
+        int year = 2049;
+        assertEquals(com.ledger.dao.ReportDaoExtra.CashFlowCategory.OCI,
+                com.ledger.dao.ReportDaoExtra.classifyAccount("3403", "確定福利計畫再衡量數", "EQUITY"),
+                "3403 現金流量分類應為 OCI（比照 O05 口徑）");
+        // 銷售 1,000 元、費用 400 元 → 淨利 600 元
+        post(year + "-02-01", "銷貨收入 1,000 元", List.of(
+                entry("1101", "1000.00", "0"),
+                entry("4101", "0", "1000.00")));
+        post(year + "-02-02", "費用 400 元", List.of(
+                entry("5101", "400.00", "0"),
+                entry("1101", "0", "400.00")));
+        // 有現金對價的 3403：現金 300 元／3403 貸 300 元
+        post(year + "-02-03", "確定福利計畫再衡量利益（現金對價）300 元", List.of(
+                entry("1101", "300.00", "0"),
+                entry("3403", "0", "300.00")));
+        // 無現金 3403：存貨 100 元／3403 貸 100 元，僅揭露
+        post(year + "-02-04", "確定福利計畫再衡量利益（非現金）100 元", List.of(
+                entry("1201", "100.00", "0"),
+                entry("3403", "0", "100.00")));
+
+        var eq = reportService.getEquityChanges(year + "-01-01", year + "-12-31");
+        assertEquals(40_000L, amountOf(eq, "3403"), "權益變動表應逐科目列示 3403 明細 400 元");
+        assertEquals(40_000L, amountOf(eq, "OCI"), "OCI 合計應含 3403 變動 400 元");
+        assertEquals(60_000L, amountOf(eq, "NI"), "本期淨利仍為 600 元");
+        assertEquals(100_000L, amountOf(eq, "END"), "期末權益＝淨利 600＋OCI 400 元");
+
+        var is = reportService.getIncomeStatement(year + "-01-01", year + "-12-31");
+        assertEquals(60_000L, amountOf(is, "NET_INCOME"), "損益表本期淨利不得含 3403");
+        assertEquals(40_000L, amountOf(is, "3403"), "損益表應列示 3403 OCI 明細");
+        assertEquals(40_000L, amountOf(is, "OCI"), "損益表其他綜合損益合計應含 3403");
+        assertEquals(100_000L, amountOf(is, "TOTAL_COMPREHENSIVE_INCOME"),
+                "綜合損益總額＝本期淨利 600＋其他綜合損益 400 元");
+
+        var bs = reportService.getBalanceSheet(year + "-12-31");
+        assertEquals(40_000L, amountOf(bs, "3403"), "資負表 3403 餘額應為 400 元");
+        assertEquals(amountOf(eq, "END"), amountOf(bs, "TOTAL_EQUITY"),
+                "權益變動表期末權益應與資負表權益總額勾稽一致");
+        assertEquals(amountOf(bs, "TOTAL_ASSET"), amountOf(bs, "TOTAL_LIAB_EQUITY"),
+                "資產負債表必須平衡");
+
+        var cf = reportService.getCashFlow(year + "-01-01", year + "-12-31");
+        assertEquals(60_000L, amountOf(cf, "CFO"), "營業現金流＝銷貨 1,000－費用 400 元");
+        assertEquals(0L, amountOf(cf, "CFF"), "3403 現金對價不得計入籌資現金流");
+        assertEquals(30_000L, amountOf(cf, "OCI_CASH"), "3403 現金變動單獨列示 300 元");
+        assertEquals(10_000L, amountOf(cf, "OCI_NONCASH"), "3403 非現金變動揭露 100 元");
+        assertEquals(90_000L, amountOf(cf, "NET"), "現金淨變動＝營業 600＋OCI 現金 300 元");
+        assertEquals(amountOf(cf, "END_CASH"), amountOf(cf, "ACTUAL_CASH"),
+                "推算期末現金須與帳列現金勾稽一致");
+        assertTrue(com.ledger.dao.ReportDaoExtra.isCashReconciled(cf));
+    }
+
+    @Test
+    @DisplayName("O07: 年結不掃入 3403——結帳後再衡量數仍累積於 3403，3302 歸零、3301 只含淨利")
+    void testO07_ClosingDoesNotSweep3403() throws SQLException {
+        int year = 2050;
+        post(year + "-02-01", "銷貨收入 1,000 元", List.of(
+                entry("1101", "1000.00", "0"),
+                entry("4101", "0", "1000.00")));
+        post(year + "-02-02", "費用 400 元", List.of(
+                entry("5101", "400.00", "0"),
+                entry("1101", "0", "400.00")));
+        post(year + "-02-03", "確定福利計畫再衡量利益 300 元", List.of(
+                entry("1101", "300.00", "0"),
+                entry("3403", "0", "300.00")));
+
+        closeMonths1to11(year);
+        YearEndClosingService ye = new YearEndClosingService();
+        var ids = ye.closeYear(year, "Amy", "Bob");
+        assertFalse(ids.isEmpty());
+        assertEquals(60_000L, reportService.getClosingTransferToRetained(year),
+                "年結轉入 3301 應只等於淨利 600 元，不得含 3403");
+
+        var bs = reportService.getBalanceSheet(year + "-12-31");
+        assertEquals(60_000L, amountOf(bs, "3301"), "年結後淨利應轉入保留盈餘");
+        assertEquals(0L, amountOf(bs, "3302"), "年結後 3302 實際餘額為 0");
+        assertEquals(30_000L, amountOf(bs, "3403"), "年結後 3403 餘額仍為 300 元（不得被掃入 3302）");
+        assertEquals(90_000L, amountOf(bs, "TOTAL_EQUITY"));
+        assertEquals(amountOf(bs, "TOTAL_ASSET"), amountOf(bs, "TOTAL_LIAB_EQUITY"),
+                "年結後資產負債表必須平衡");
+
+        var eq = reportService.getEquityChanges(year + "-01-01", year + "-12-31");
+        assertEquals(30_000L, amountOf(eq, "3403"), "年結後權益變動表 3403 明細仍為 300 元");
+        assertEquals(30_000L, amountOf(eq, "OCI"), "年結後權益變動表 OCI 仍為 300 元");
+        assertEquals(90_000L, amountOf(eq, "END"));
+        assertEquals(amountOf(eq, "END"), amountOf(bs, "TOTAL_EQUITY"));
+
+        var is = reportService.getIncomeStatement(year + "-01-01", year + "-12-31");
+        assertEquals(60_000L, amountOf(is, "NET_INCOME"), "年結後損益表淨利仍為 600 元");
+        assertEquals(90_000L, amountOf(is, "TOTAL_COMPREHENSIVE_INCOME"),
+                "年結後綜合損益總額＝淨利 600＋3403 再衡量 300 元");
+
+        new ReportReconciliationService().assertAllPass(year + "-01-01", year + "-12-31");
+    }
 }

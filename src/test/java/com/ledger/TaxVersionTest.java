@@ -32,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * 進項扣抵規則與特殊稅別。
  *
  * <p>測試資料庫獨立（data/test_tax_version.db），每個測試皆重建全新資料庫
- *（含 schema.sql 之 v9 稅率版本種子 5 筆）。</p>
+ *（含 schema.sql 之 v9 稅率版本種子 5 筆與 L4 扣繳率種子 16 筆）。</p>
  */
 public class TaxVersionTest {
 
@@ -52,7 +52,9 @@ public class TaxVersionTest {
 
         SessionContext.clear();
         System.setProperty("ledger.test", "true");
-        SessionContext.enableTestIdentityProvider("Amy");
+        // L4：稅率登記僅限 CHECKER，測試身分改為 Bob（CHECKER）；
+        // 其餘試算不分角色，結果不受影響。
+        SessionContext.enableTestIdentityProvider("Bob");
         DbManager.switchDatabase(TEST_DB_PATH);
 
         rateService = new TaxRateVersionService();
@@ -284,5 +286,85 @@ public class TaxVersionTest {
         assertTrue(TaiwanTaxComplianceService.SYSTEM_POSITIONING_NOTICE.contains("TaxExportService"));
         assertTrue(TaiwanTaxComplianceService.SYSTEM_POSITIONING_NOTICE.contains("非申報本身"));
         assertTrue(TaiwanTaxComplianceService.SYSTEM_POSITIONING_NOTICE.contains("官方申報系統辦理"));
+    }
+
+    @Test
+    @DisplayName("L4: 扣繳率種子與改版前寫死值一致（全類別居住者／非居住者迴歸；種子日前退回同值 fallback）")
+    void withholdingSeedRatesMatchPreL4Hardcoded() {
+        long gross = MoneyUtil.toMinor("100000");
+        LocalDate date = LocalDate.of(2026, 6, 1);
+        // 薪資 5%／18%
+        assertEquals(MoneyUtil.toMinor("5000"),
+                complianceService.calculateWithholding(gross, "SALARY", true, date).taxWithheldMinor());
+        assertEquals(MoneyUtil.toMinor("18000"),
+                complianceService.calculateWithholding(gross, "SALARY", false, date).taxWithheldMinor());
+        // 租金／執行業務／權利金／佣金／利息／競技競賽獎金 10%／20%
+        for (String cat : List.of("RENT", "PROFESSIONAL", "ROYALTY", "COMMISSION", "INTEREST", "COMPETITION_PRIZE")) {
+            assertEquals(MoneyUtil.toMinor("10000"),
+                    complianceService.calculateWithholding(gross, cat, true, date).taxWithheldMinor(), cat + " 居住者");
+            assertEquals(MoneyUtil.toMinor("20000"),
+                    complianceService.calculateWithholding(gross, cat, false, date).taxWithheldMinor(), cat + " 非居住者");
+        }
+        // 退職 6%／18%
+        assertEquals(MoneyUtil.toMinor("6000"),
+                complianceService.calculateWithholding(gross, "RETIREMENT_SEVERANCE", true, date).taxWithheldMinor());
+        assertEquals(MoneyUtil.toMinor("18000"),
+                complianceService.calculateWithholding(gross, "RETIREMENT_SEVERANCE", false, date).taxWithheldMinor());
+        // 股利：居住者 0%（不登記）、非居住者沿用 DIV_NONRES 21%
+        assertEquals(0L, complianceService.calculateWithholding(gross, "DIVIDEND", true, date).taxWithheldMinor());
+        assertEquals(MoneyUtil.toMinor("21000"),
+                complianceService.calculateWithholding(gross, "DIVIDEND", false, date).taxWithheldMinor());
+        // 種子基準日（2010-01-01）前給付：查無適用版本，退回同值 fallback，結果不變
+        assertEquals(MoneyUtil.toMinor("20000"),
+                complianceService.calculateWithholding(gross, "RENT", false, LocalDate.of(2009, 6, 1)).taxWithheldMinor());
+        // 種子列確實入庫（每稅別 1 筆，生效日為種子基準日）
+        var seeds = rateService.listVersions("WH_RENT_NONRES");
+        assertEquals(1, seeds.size());
+        assertEquals(0, new BigDecimal("0.20").compareTo(seeds.get(0).rate()));
+        assertEquals(LocalDate.of(2010, 1, 1), seeds.get(0).effectiveDate());
+        assertTrue(seeds.get(0).note().contains("沿用既有程式寫死值"));
+        // 不支援類別仍拋錯（訊息與改版前相同）
+        assertThrows(BusinessException.class, () ->
+                complianceService.calculateWithholding(gross, "LOTTERY", false, date));
+    }
+
+    @Test
+    @DisplayName("L4: 非居住者扣繳率新版本依給付日生效（登記附審計；居住者不受影響）")
+    void withholdingFutureVersionByPaymentDate() throws Exception {
+        // 測試用假設費率：2030-01-01 起非居住者租金扣繳 25%（僅驗證版本查詢語意）
+        rateService.registerRate("WH_RENT_NONRES", new BigDecimal("0.25"),
+                LocalDate.of(2030, 1, 1), null, "測試用未來稅率");
+        long gross = MoneyUtil.toMinor("100000");
+        assertEquals(MoneyUtil.toMinor("20000"),
+                complianceService.calculateWithholding(gross, "RENT", false, LocalDate.of(2029, 6, 1)).taxWithheldMinor());
+        assertEquals(MoneyUtil.toMinor("25000"),
+                complianceService.calculateWithholding(gross, "RENT", false, LocalDate.of(2030, 6, 1)).taxWithheldMinor());
+        assertEquals(MoneyUtil.toMinor("10000"),
+                complianceService.calculateWithholding(gross, "RENT", true, LocalDate.of(2030, 6, 1)).taxWithheldMinor());
+        // 登記審計：TAX_RATE_REGISTER、操作者 Bob（CHECKER）
+        try (var conn = DbManager.get();
+             var ps = conn.prepareStatement(
+                     "SELECT COUNT(*) FROM audit_log WHERE action = 'TAX_RATE_REGISTER' AND operator = 'Bob' "
+                             + "AND new_data LIKE 'WH_RENT_NONRES%'")) {
+            try (var rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("L4: 稅率登記僅限 CHECKER（MAKER／AUDITOR／ADMIN 拒絕且不入庫）")
+    void registerRateRequiresChecker() {
+        for (String user : List.of("Amy", "Charlie", "Admin")) {
+            SessionContext.enableTestIdentityProvider(user);
+            BusinessException ex = assertThrows(BusinessException.class, () ->
+                    rateService.registerRate("WH_RENT_NONRES", new BigDecimal("0.30"),
+                            LocalDate.of(2031, 1, 1), null, "測試用"), user);
+            assertTrue(ex.getMessage().contains("CHECKER"), user + ": " + ex.getMessage());
+        }
+        SessionContext.enableTestIdentityProvider("Bob");
+        // 被拒登記未入庫：WH_RENT_NONRES 仍僅種子 1 筆
+        assertEquals(1, rateService.listVersions("WH_RENT_NONRES").size());
     }
 }

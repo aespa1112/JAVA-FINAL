@@ -20,8 +20,10 @@ import java.util.Optional;
  * 不刪除、不覆寫；本 DAO 不提供任何 UPDATE／DELETE 方法。</p>
  *
  * <p>稅率代碼：{@code VAT} 營業稅、{@code CIT} 營利事業所得稅、
- * {@code DIV_NONRES} 非居住者股利扣繳。種子版本見 schema.sql／
- * MIGRATION-v9-acceptance.sql。</p>
+ * {@code DIV_NONRES} 非居住者股利扣繳、{@code WH_<所得類別>_RES／
+ * _NONRES} 各類所得扣繳（L4，schema v15 區段 2 種子，值沿用改版前
+ * 程式寫死值）。種子版本見 schema.sql／MIGRATION-v9-acceptance.sql／
+ * MIGRATION-v15-batch-l.sql 區段 2。</p>
  */
 public class TaxRateVersionDao {
 
@@ -106,6 +108,19 @@ public class TaxRateVersionDao {
      */
     public TaxRateVersion insert(String taxType, BigDecimal rate, LocalDate effectiveDate,
                                  Integer fiscalYear, String note) {
+        try (Connection conn = DbManager.get()) {
+            return insert(conn, taxType, rate, effectiveDate, fiscalYear, note);
+        } catch (SQLException e) {
+            throw new BusinessException("新增稅率版本失敗（" + taxType + "）: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 同上，共用呼叫端交易連線（L4：登記與審計紀錄同一交易由
+     * TaxRateVersionService 包覆，本方法不自行 commit／rollback）。
+     */
+    public TaxRateVersion insert(Connection conn, String taxType, BigDecimal rate, LocalDate effectiveDate,
+                                 Integer fiscalYear, String note) {
         if (taxType == null || taxType.isBlank()) {
             throw new BusinessException("稅率類別不可為空");
         }
@@ -119,8 +134,7 @@ public class TaxRateVersionDao {
                 + "WHERE tax_type = ? AND rate = ? AND effective_date = ?";
         String sql = "INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note) "
                 + "VALUES (?, ?, ?, ?, ?)";
-        try (Connection conn = DbManager.get();
-             PreparedStatement psCheck = conn.prepareStatement(check)) {
+        try (PreparedStatement psCheck = conn.prepareStatement(check)) {
             psCheck.setString(1, taxType.trim());
             psCheck.setDouble(2, rate.doubleValue());
             psCheck.setString(3, effectiveDate.toString());

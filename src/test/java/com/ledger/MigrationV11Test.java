@@ -65,7 +65,7 @@ public class MigrationV11Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn), "升級後版本應為 14");
+            assertEquals(15, DbManager.getSchemaVersion(conn), "升級後版本應為 15");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
             assertTrue(columnExists(conn, "vouchers", "company_name"),
                     "vouchers.company_name 應存在");
@@ -86,9 +86,9 @@ public class MigrationV11Test {
             }
 
             // 遷移稽核紀錄：schema_migrations 一筆＋audit_log 一筆（v10 → v11）
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 14 AND old_data = 'v10' AND new_data = 'v14'"));
+                    + "AND target = 'schema' AND record_id = 15 AND old_data = 'v10' AND new_data = 'v15'"));
 
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
             assertTrue(verification.valid(), "審計雜湊鏈應有效，問題：" + verification.problems());
@@ -103,7 +103,7 @@ public class MigrationV11Test {
 
         DbManager.switchDatabase(NO_NAME_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
             assertEquals(2, count(conn, "SELECT COUNT(*) FROM vouchers WHERE company_name IS NULL"),
                     "未設定公司名稱時舊傳票 company_name 應維持 NULL");
         }
@@ -118,7 +118,7 @@ public class MigrationV11Test {
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get();
              Statement st = conn.createStatement()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
             // 草稿快照改為其他值後重跑遷移，不可被回填覆寫（僅回填 NULL）
             st.execute("UPDATE vouchers SET company_name = '草稿快照' WHERE voucher_no = '202601-0002'");
             DbManager.migrateToV11(conn);
@@ -131,10 +131,10 @@ public class MigrationV11Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 14"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 15"));
         }
     }
 
@@ -143,13 +143,13 @@ public class MigrationV11Test {
     void freshDatabaseIsCompleteV11() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 14");
+            assertEquals(15, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 15");
             assertTrue(columnExists(conn, "vouchers", "company_name"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_voucher_no_update'"));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 14 AND old_data = 'v0' AND new_data = 'v14'"));
+                    + "AND target = 'schema' AND record_id = 15 AND old_data = 'v0' AND new_data = 'v15'"));
         }
     }
 

@@ -236,7 +236,8 @@ public class DestructionExecutionTest {
         assertThrows(BusinessException.class, () ->
                 destructionService.executeDestruction(batch.id(), "Amy", dbFile(), BACKUP_DIR));
 
-        var result = destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR);
+        // L6：執行人不得為申請人（Bob），改由核准人 David 執行。
+        var result = destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR);
         assertEquals("EXECUTED", result.status());
         assertEquals(2, result.destroyedThisRun());
         assertEquals(0, result.failedCount());
@@ -252,7 +253,7 @@ public class DestructionExecutionTest {
         assertEquals(1, history.size());
         assertEquals("DESTROYED", history.get(0).status());
         assertEquals(batch.id(), history.get(0).destructionBatchId());
-        assertEquals("Bob", history.get(0).destroyedBy());
+        assertEquals("David", history.get(0).destroyedBy(), "L6：執行人為核准人 David");
         assertNotNull(history.get(0).destroyedAt());
         assertEquals("DESTROYED",
                 attachmentService.verifyAttachment(f.attachment().id()).status());
@@ -294,7 +295,7 @@ public class DestructionExecutionTest {
         var cert = certs.get(0);
         assertEquals("Bob", cert.requestedBy());
         assertEquals("David", cert.approvedBy());
-        assertEquals("Bob", cert.executedBy());
+        assertEquals("David", cert.executedBy(), "L6：執行人為核准人，非申請人 Bob");
         assertEquals("EXECUTED", cert.resultStatus());
         assertEquals(2, cert.destroyedCount());
         assertEquals(0, cert.failedCount());
@@ -379,8 +380,9 @@ public class DestructionExecutionTest {
         assertEquals("CANCELLED", cancelled.status());
         assertTrue(destructionService.listItems(batch.id()).stream()
                 .allMatch(i -> "CANCELLED".equals(i.status())));
+        // L6 後執行改核准人以外之 David（非申請人），保留「已取消不可執行」斷言意圖。
         assertThrows(BusinessException.class,
-                () -> destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR));
+                () -> destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR));
 
         var again = destructionService.requestDestruction(2020, "重新申請", "David");
         assertEquals("REQUESTED", again.status());
@@ -412,8 +414,9 @@ public class DestructionExecutionTest {
         destructionService.approveDestruction(batch.id(), "David");
 
         closingService.reopenPeriod(2020, 12, "Bob", "查核需要重新開啟");
+        // L6 後執行改核准人 David，保留未了結閘門拒絕斷言意圖。
         BusinessException blocked = assertThrows(BusinessException.class, () ->
-                destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR));
+                destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR));
         assertTrue(blocked.getMessage().contains("未了結"), blocked.getMessage());
         assertTrue(Files.exists(Paths.get(f.attachment().storedPath())), "未執行銷毀");
         assertEquals("APPROVED", destructionService.getBatch(batch.id()).status());
@@ -436,8 +439,9 @@ public class DestructionExecutionTest {
         };
         var svc = new DestructionExecutionService(
                 auditDao, retentionService, failing, new CustodyDao());
+        // L6 後執行改核准人 David，保留備份失敗中止斷言意圖。
         BusinessException ex = assertThrows(BusinessException.class, () ->
-                svc.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR));
+                svc.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR));
         assertTrue(ex.getMessage().contains("執行前自動備份失敗"), ex.getMessage());
         assertTrue(Files.exists(Paths.get(f.attachment().storedPath())));
         assertEquals("APPROVED", destructionService.getBatch(batch.id()).status());
@@ -468,7 +472,8 @@ public class DestructionExecutionTest {
         // 申請後竄改其中一附件檔案：執行時雜湊與快照不符，該項失敗。
         Files.write(Paths.get(bad.storedPath()), "竄改內容".getBytes(StandardCharsets.UTF_8));
 
-        var result = destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR);
+        // L6：執行改核准人 David（申請人 Bob 不得執行）。
+        var result = destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR);
         assertEquals("PARTIALLY_EXECUTED", result.status());
         assertEquals(2, result.destroyedThisRun(), "正常附件＋其保管");
         assertEquals(2, result.failedCount(), "竄改附件＋其保管");
@@ -489,6 +494,11 @@ public class DestructionExecutionTest {
         assertEquals(1, countAuditAction("DESTROY_PARTIAL"));
 
         // 修復檔案內容後重跑：僅處理未銷毀項，重新備份、新增證明。
+        // L6：PARTIALLY_EXECUTED 重跑亦不得由申請人 Bob 執行。
+        BusinessException rerunByRequester = assertThrows(BusinessException.class, () ->
+                destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR));
+        assertTrue(rerunByRequester.getMessage().contains("執行人不得為申請人"),
+                rerunByRequester.getMessage());
         Files.write(Paths.get(bad.storedPath()), badContent.getBytes(StandardCharsets.UTF_8));
         var rerun = destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR);
         assertEquals("EXECUTED", rerun.status());
@@ -511,7 +521,8 @@ public class DestructionExecutionTest {
         destructionService.approveDestruction(batch.id(), "David");
         Files.delete(Paths.get(f.attachment().storedPath()));
 
-        var result = destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR);
+        // L6：執行改核准人 David。
+        var result = destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR);
         assertEquals("EXECUTED", result.status());
         var attItem = destructionService.listItems(batch.id()).stream()
                 .filter(i -> "ATTACHMENT".equals(i.itemType())).findFirst().orElseThrow();
@@ -537,5 +548,40 @@ public class DestructionExecutionTest {
                 () -> destructionService.requestDestruction(2020, "屆滿銷毀", "Bob"));
         assertTrue(ex.getMessage().contains("跨年度"), ex.getMessage());
         assertTrue(destructionService.listBatches().isEmpty());
+    }
+
+    @Test
+    @DisplayName("J10（L6）: 執行人不得為申請人——申請人執行拒絕並寫 DESTROY_DENIED，核准人可執行；已完成批次申請人冪等重跑亦拒絕")
+    void testJ10_ExecutorMustNotBeRequester() throws Exception {
+        EligibleFixture f = eligible2020("CUS-2020-0010");
+        var batch = destructionService.requestDestruction(2020, "屆滿銷毀", "Bob");
+        destructionService.approveDestruction(batch.id(), "David");
+
+        int deniedBefore = countAuditAction("DESTROY_DENIED");
+        BusinessException ex = assertThrows(BusinessException.class, () ->
+                destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR));
+        assertTrue(ex.getMessage().contains("執行人不得為申請人"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("Bob"), ex.getMessage());
+        assertEquals(deniedBefore + 1, countAuditAction("DESTROY_DENIED"),
+                "申請人執行拒絕寫 DESTROY_DENIED");
+        assertEquals("APPROVED", destructionService.getBatch(batch.id()).status(),
+                "拒絕後批次不動");
+        assertTrue(Files.exists(Paths.get(f.attachment().storedPath())), "未執行銷毀");
+        assertTrue(destructionService.listCertificates(batch.id()).isEmpty());
+
+        // 核准人 David 可執行（其他 CHECKER 同理，僅排除申請人）。
+        var result = destructionService.executeDestruction(batch.id(), "David", dbFile(), BACKUP_DIR);
+        assertEquals("EXECUTED", result.status());
+        assertEquals("David", destructionService.getBatch(batch.id()).executedBy());
+
+        // 已完成批次：申請人冪等重跑亦拒絕（執行入口一律檢查）；核准人重跑冪等。
+        BusinessException rerun = assertThrows(BusinessException.class, () ->
+                destructionService.executeDestruction(batch.id(), "Bob", dbFile(), BACKUP_DIR));
+        assertTrue(rerun.getMessage().contains("執行人不得為申請人"), rerun.getMessage());
+        var idempotent = destructionService.executeDestruction(
+                batch.id(), "David", dbFile(), BACKUP_DIR);
+        assertEquals(0, idempotent.destroyedThisRun());
+        assertEquals(1, destructionService.listCertificates(batch.id()).size());
+        assertTrue(auditDao.verifyAuditChain().valid());
     }
 }

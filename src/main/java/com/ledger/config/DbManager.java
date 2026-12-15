@@ -67,7 +67,7 @@ import com.ledger.dao.AuditDao;
  *       備份租賃（kind=BACKUP）豁免逾時回收（計入上限），避免長備份／演練
  *       中途斷連。唯讀身分探測 {@link #readInternalClientIdReadOnly} 不納入
  *       記帳（理由見該方法說明）。</li>
- *   <li>遷移：schema v14；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v15；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -85,7 +85,7 @@ import com.ledger.dao.AuditDao;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 14;
+    public static final int CURRENT_SCHEMA_VERSION = 15;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -1122,12 +1122,12 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v14，含全部
-            // v9／v10／v11／v12／v13／v14 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v15，含全部
+            // v9／v10／v11／v12／v13／v14／v15 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10／v11／v12／v13／v14 物件，此七遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11／v12／v13／v14／v15 物件，此八遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
@@ -1135,6 +1135,7 @@ public final class DbManager {
             migrateToV12(conn);
             migrateToV13(conn);
             migrateToV14(conn);
+            migrateToV15(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -1208,6 +1209,9 @@ public final class DbManager {
                 if (version < 14) {
                     migrateToV14(conn);
                 }
+                if (version < 15) {
+                    migrateToV15(conn);
+                }
                 if (toggleForeignKeys) {
                     assertForeignKeyCheck(conn);
                 }
@@ -1225,6 +1229,13 @@ public final class DbManager {
                     setForeignKeys(conn, originForeignKeys);
                 }
             }
+        }
+
+        if (version == CURRENT_SCHEMA_VERSION) {
+            // L5：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套不會重跑
+            // 遷移，開庫時以冪等守衛補齊區段 3 結構（簽名銷毀標記欄位、
+            // trigger 調整、批次類型、SIGNATURE 項目 CHECK 與索引）。
+            ensureSignatureDestructionSchema(conn);
         }
     }
 
@@ -2482,6 +2493,230 @@ public final class DbManager {
         }
     }
 
+    /**
+     * 遷移至 v15（L 批，MIGRATION-v15-batch-l.sql 的 Java 對等執行器，冪等）。
+     *
+     * <p>本批 L1+L2 內容（區段 1）：新建 report_note_fields 附註結構化
+     * 欄位值子表（非「說明」欄位值；金額 value_minor 分、其餘 value_text；
+     * 列不可 UPDATE／DELETE）。「說明」欄位即既有 report_notes.content，
+     * 舊自由文字資料零改寫對應，不回填子表列；附註新類型
+     * OTHER_COMPREHENSIVE_INCOME 為 note_type 文字值，不需 schema 變更。
+     * 只含加法，不移除、不弱化任何既有觸發器。</p>
+     *
+     * <p>區段 2（L4）：各類所得扣繳率版本種子（tax_rate_versions 新
+     * tax_type 值 {@code WH_<所得類別>_RES／_NONRES} 共 16 筆，既有表
+     * 結構足夠、不改表；值沿用改版前程式寫死值，生效日為種子基準日、
+     * 非法規施行日主張）。查無適用版本時程式退回同值 fallback，故已先
+     * 升 v15（僅區段 1）而未跑區段 2 的帳套試算結果不變。</p>
+     *
+     * <p>區段 3（L5）：簽名圖檔銷毀政策——user_signatures 新增銷毀
+     * 標記欄位（destroyed_at／destroyed_by／destruction_batch_id），
+     * 不可變 trigger 調整為僅允許一次性銷毀標記（其餘欄位逐字不變、
+     * DELETE 仍禁止，只增不減）；destruction_batches 新增 batch_type
+     * （RETENTION／SIGNATURE）；destruction_batch_items 重建擴充
+     * item_type CHECK 納入 SIGNATURE 並新增簽名快照欄位（既有列逐欄
+     * 保留）。已先升 v15 而未跑區段 3 的帳套不會重跑本遷移，由
+     * {@link #ensureSignatureDestructionSchema} 守衛於開庫與服務入口
+     * 冪等補齊（披露於 migration 檔區段 3 註解）。L3／L6 無 schema
+     * 變更。</p>
+     *
+     * <p>執行方式與 {@link #migrateToV14} 相同：讀取 classpath 資源
+     * {@code /sql/MIGRATION-v15-batch-l.sql} 逐句執行，ALTER 句先以
+     * PRAGMA table_info 檢查、欄位已存在時跳過，新表／索引／觸發器以
+     * IF NOT EXISTS 補建。由 {@link #migrateSchema} 在 v15 升級交易內
+     * 呼叫；亦可單獨呼叫（自行管理交易）。</p>
+     */
+    public static void migrateToV15(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            List<String> statements = loadMigrationStatements("/sql/MIGRATION-v15-batch-l.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (isRedundantAddColumn(conn, sql)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            // 區段 3 守衛：SQL 檔已含等價語句，此處再冪等確認（例如
+            // destruction 表由 ensure 路徑以舊定義先建時補齊 CHECK）。
+            ensureSignatureDestructionSchema(conn);
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v15 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
+     * L5 簽名銷毀 schema 守衛（MIGRATION-v15 區段 3 的 Java 等價冪等
+     * 補齊）：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套不會重跑
+     * 遷移，故於開庫（{@link #migrateSchema} 版本已為 15 時）、
+     * {@link #migrateToV15} 尾端與銷毀／簽名服務入口呼叫本守衛，
+     * 使升級路徑冪等可用。
+     *
+     * <p>內容：user_signatures 銷毀標記欄位（destroyed_at／
+     * destroyed_by／destruction_batch_id）與不可變 trigger 調整
+     * （僅允許一次性銷毀標記、其餘欄位逐字不變，DELETE 仍禁止）；
+     * destruction_batches.batch_type（RETENTION／SIGNATURE）；
+     * destruction_batch_items 簽名快照欄位與 item_type CHECK 擴充
+     * SIGNATURE（表重建逐欄保留既有列）；未結項目唯一索引補建。
+     * 已是區段 3 結構時僅做唯讀檢查、不改寫任何資料。</p>
+     */
+    public static void ensureSignatureDestructionSchema(Connection conn) throws SQLException {
+        if (!tableExists(conn, "user_signatures") && tableExists(conn, "vouchers")) {
+            migrateToV14(conn);
+        }
+        if (tableExists(conn, "user_signatures")) {
+            try (Statement st = conn.createStatement()) {
+                if (!columnExists(conn, "user_signatures", "destroyed_at")) {
+                    st.execute("ALTER TABLE user_signatures ADD COLUMN destroyed_at TEXT");
+                }
+                if (!columnExists(conn, "user_signatures", "destroyed_by")) {
+                    st.execute("ALTER TABLE user_signatures ADD COLUMN destroyed_by TEXT");
+                }
+                if (!columnExists(conn, "user_signatures", "destruction_batch_id")) {
+                    st.execute("ALTER TABLE user_signatures "
+                            + "ADD COLUMN destruction_batch_id TEXT");
+                }
+                String triggerSql = null;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                                + "AND name = 'trg_user_signatures_no_update'");
+                     ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        triggerSql = rs.getString(1);
+                    }
+                }
+                if (triggerSql == null || !triggerSql.contains("destroyed_at")) {
+                    st.execute("DROP TRIGGER IF EXISTS trg_user_signatures_no_update");
+                    st.execute(SIGNATURE_NO_UPDATE_TRIGGER_SQL);
+                }
+                st.execute("CREATE TRIGGER IF NOT EXISTS trg_user_signatures_no_delete "
+                        + "BEFORE DELETE ON user_signatures "
+                        + "BEGIN SELECT RAISE(ABORT, "
+                        + "'簽名圖檔版本紀錄不可刪除，舊版本須保留備查'); END");
+            }
+        }
+        if (!tableExists(conn, "destruction_batches")
+                || !tableExists(conn, "destruction_batch_items")
+                || !tableExists(conn, "destruction_certificates")) {
+            createDestructionTablesV13(conn);
+        }
+        try (Statement st = conn.createStatement()) {
+            if (!columnExists(conn, "destruction_batches", "batch_type")) {
+                st.execute("ALTER TABLE destruction_batches ADD COLUMN batch_type "
+                        + "TEXT NOT NULL DEFAULT 'RETENTION' "
+                        + "CHECK (batch_type IN ('RETENTION', 'SIGNATURE'))");
+            }
+            if (!columnExists(conn, "destruction_batch_items", "signature_id")) {
+                st.execute("ALTER TABLE destruction_batch_items ADD COLUMN signature_id "
+                        + "INTEGER REFERENCES user_signatures(id)");
+            }
+            if (!columnExists(conn, "destruction_batch_items", "signature_username")) {
+                st.execute("ALTER TABLE destruction_batch_items "
+                        + "ADD COLUMN signature_username TEXT");
+            }
+            if (!columnExists(conn, "destruction_batch_items", "signature_version")) {
+                st.execute("ALTER TABLE destruction_batch_items "
+                        + "ADD COLUMN signature_version INTEGER");
+            }
+            String itemsSql = null;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                            + "AND name = 'destruction_batch_items'");
+                 ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    itemsSql = rs.getString(1);
+                }
+            }
+            if (itemsSql == null || !itemsSql.contains("SIGNATURE")) {
+                // item_type CHECK 擴充 SIGNATURE：表重建逐欄保留既有列
+                //（與 MIGRATION-v15 區段 3 等價；本表不被其他表參照）。
+                st.execute("DROP TABLE IF EXISTS destruction_batch_items_new_l5");
+                st.execute("CREATE TABLE destruction_batch_items_new_l5 ("
+                        + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        + "batch_id TEXT NOT NULL REFERENCES destruction_batches(id), "
+                        + "item_key TEXT NOT NULL, "
+                        + "item_type TEXT NOT NULL CHECK (item_type IN "
+                        + "('ATTACHMENT', 'CUSTODY', 'SIGNATURE')), "
+                        + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
+                        + "custody_id INTEGER REFERENCES custody_records(id), "
+                        + "voucher_id INTEGER REFERENCES vouchers(id), "
+                        + "voucher_date TEXT, custody_no TEXT, file_name TEXT, "
+                        + "stored_path TEXT, sha256_hex TEXT, "
+                        + "signature_id INTEGER REFERENCES user_signatures(id), "
+                        + "signature_username TEXT, signature_version INTEGER, "
+                        + "status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN "
+                        + "('PENDING', 'DESTROYED', 'FAILED', 'CANCELLED')), "
+                        + "error_message TEXT, destroyed_at TEXT, "
+                        + "UNIQUE (batch_id, item_key))");
+                st.execute("INSERT INTO destruction_batch_items_new_l5 (id, batch_id, "
+                        + "item_key, item_type, attachment_id, custody_id, voucher_id, "
+                        + "voucher_date, custody_no, file_name, stored_path, sha256_hex, "
+                        + "signature_id, signature_username, signature_version, status, "
+                        + "error_message, destroyed_at) "
+                        + "SELECT id, batch_id, item_key, item_type, attachment_id, "
+                        + "custody_id, voucher_id, voucher_date, custody_no, file_name, "
+                        + "stored_path, sha256_hex, signature_id, signature_username, "
+                        + "signature_version, status, error_message, destroyed_at "
+                        + "FROM destruction_batch_items");
+                st.execute("DROP TABLE destruction_batch_items");
+                st.execute("ALTER TABLE destruction_batch_items_new_l5 "
+                        + "RENAME TO destruction_batch_items");
+            }
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_attachment_open "
+                    + "ON destruction_batch_items(attachment_id) "
+                    + "WHERE item_type = 'ATTACHMENT' AND attachment_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_custody_open "
+                    + "ON destruction_batch_items(custody_id) "
+                    + "WHERE item_type = 'CUSTODY' AND custody_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_signature_open "
+                    + "ON destruction_batch_items(signature_id) "
+                    + "WHERE item_type = 'SIGNATURE' AND signature_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+        }
+    }
+
+    /**
+     * 簽名版本不可變 trigger（L5 調整版，與 schema.sql／MIGRATION-v15
+     * 區段 3 相同定義）：僅允許一次性銷毀標記（destroyed_* 三欄由全
+     * NULL 轉全非 NULL 且其餘欄位逐字不變），其餘 UPDATE 一律拒絕。
+     */
+    private static final String SIGNATURE_NO_UPDATE_TRIGGER_SQL =
+            "CREATE TRIGGER trg_user_signatures_no_update "
+            + "BEFORE UPDATE ON user_signatures "
+            + "WHEN NOT ("
+            + "OLD.destroyed_at IS NULL AND OLD.destroyed_by IS NULL "
+            + "AND OLD.destruction_batch_id IS NULL "
+            + "AND NEW.destroyed_at IS NOT NULL AND NEW.destroyed_by IS NOT NULL "
+            + "AND NEW.destruction_batch_id IS NOT NULL "
+            + "AND NEW.id = OLD.id AND NEW.username = OLD.username "
+            + "AND NEW.version = OLD.version AND NEW.file_name = OLD.file_name "
+            + "AND NEW.stored_path = OLD.stored_path "
+            + "AND NEW.content_type = OLD.content_type "
+            + "AND NEW.file_size = OLD.file_size AND NEW.width = OLD.width "
+            + "AND NEW.height = OLD.height AND NEW.sha256_hex = OLD.sha256_hex "
+            + "AND NEW.hmac_signature = OLD.hmac_signature "
+            + "AND NEW.key_version = OLD.key_version "
+            + "AND NEW.uploaded_at = OLD.uploaded_at) "
+            + "BEGIN SELECT RAISE(ABORT, "
+            + "'簽名圖檔版本紀錄不可修改（僅允許一次性銷毀標記），更換簽名請上傳新版本'); END";
+
     /** v13 附件表：缺失時以 v13 定義建表；存在時冪等補銷毀標記欄位。 */
     private static void ensureAttachmentTableV13(Connection conn) throws SQLException {
         if (!tableExists(conn, "voucher_attachments")) {
@@ -2719,6 +2954,8 @@ public final class DbManager {
             }
             st.execute("CREATE TABLE IF NOT EXISTS destruction_batches ("
                     + "id TEXT PRIMARY KEY, "
+                    + "batch_type TEXT NOT NULL DEFAULT 'RETENTION' "
+                    + "CHECK (batch_type IN ('RETENTION', 'SIGNATURE')), "
                     + "fiscal_year INTEGER NOT NULL, "
                     + "reason TEXT NOT NULL, "
                     + "requested_by TEXT NOT NULL, "
@@ -2735,7 +2972,8 @@ public final class DbManager {
                     + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                     + "batch_id TEXT NOT NULL REFERENCES destruction_batches(id), "
                     + "item_key TEXT NOT NULL, "
-                    + "item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY')), "
+                    + "item_type TEXT NOT NULL CHECK (item_type IN "
+                    + "('ATTACHMENT', 'CUSTODY', 'SIGNATURE')), "
                     + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
                     + "custody_id INTEGER REFERENCES custody_records(id), "
                     + "voucher_id INTEGER REFERENCES vouchers(id), "
@@ -2744,6 +2982,9 @@ public final class DbManager {
                     + "file_name TEXT, "
                     + "stored_path TEXT, "
                     + "sha256_hex TEXT, "
+                    + "signature_id INTEGER REFERENCES user_signatures(id), "
+                    + "signature_username TEXT, "
+                    + "signature_version INTEGER, "
                     + "status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN "
                     + "('PENDING', 'DESTROYED', 'FAILED', 'CANCELLED')), "
                     + "error_message TEXT, "
@@ -2761,6 +3002,10 @@ public final class DbManager {
             st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_custody_open "
                     + "ON destruction_batch_items(custody_id) "
                     + "WHERE item_type = 'CUSTODY' AND custody_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_signature_open "
+                    + "ON destruction_batch_items(signature_id) "
+                    + "WHERE item_type = 'SIGNATURE' AND signature_id IS NOT NULL "
                     + "AND status IN ('PENDING', 'FAILED')");
             st.execute("CREATE TABLE IF NOT EXISTS destruction_certificates ("
                     + "id INTEGER PRIMARY KEY AUTOINCREMENT, "

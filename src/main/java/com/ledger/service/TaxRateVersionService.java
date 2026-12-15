@@ -1,12 +1,19 @@
 package com.ledger.service;
 
+import com.ledger.config.DbManager;
+import com.ledger.config.SessionContext;
+import com.ledger.dao.AuditDao;
 import com.ledger.dao.TaxRateVersionDao;
 import com.ledger.dao.TaxRateVersionDao.TaxRateVersion;
 import com.ledger.exception.BusinessException;
+import com.ledger.model.OperatorRole;
 import com.ledger.policy.TaxPolicy;
 import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -17,7 +24,17 @@ import java.util.Optional;
  * {@link #rateFor(String, LocalDate, BigDecimal)} 回傳呼叫端給定的
  * fallback 稅率（現行法定值，見 {@link TaxPolicy#VAT_RATE}），絕不自行
  * 猜測稅率；嚴格版 {@link #rateForOrThrow(String, LocalDate)} 則拋錯。
- * 舊版本紀錄保留，版本表只新增、不刪除、不覆寫。</p>
+ * 舊版本紀錄保留，版本表只新增、不刪除、不覆寫。登記新版本僅限
+ * CHECKER（職責分離白名單，正式環境以 Session 為準、不信任前端操作者），
+ * 且與審計紀錄（{@code TAX_RATE_REGISTER}）同一交易寫入。</p>
+ *
+ * <p>L4（schema v15 區段 2）：各類所得扣繳率（居住者與非居住者，股利
+ * 居住者 0% 除外）全面版本化，稅別代碼 {@code WH_<所得類別>_RES／
+ * _NONRES}。種子版本值沿用改版前程式寫死值（薪資 5%／18%、租金等
+ * 10%／20%、退職 6%／18%），生效日 2010-01-01 為種子基準日（比照
+ * DIV_NONRES 種子）、非法規施行日主張；實際申報前須核對現行法規，
+ * 試算結果仍為 {@code INTERNAL_ESTIMATE_ONLY}。查無適用版本時退回
+ * 同值 fallback，故種子未入庫（如已先升 v15 的帳套）時試算結果不變。</p>
  */
 public class TaxRateVersionService {
 
@@ -27,6 +44,37 @@ public class TaxRateVersionService {
     public static final String TAX_CIT = "CIT";
     /** 非居住者股利扣繳率。 */
     public static final String TAX_DIVIDEND_NONRESIDENT = "DIV_NONRES";
+
+    /**
+     * 扣繳率版本規格（L4）：所得類別 → 居住者／非居住者稅別代碼與
+     * fallback 費率。fallback 即改版前程式寫死值，亦為 v15 區段 2
+     * 種子版本值；查無適用版本時退回此值，試算結果與改版前一致。
+     * 股利不在此表：非居住者沿用 {@link #TAX_DIVIDEND_NONRESIDENT}
+     * 既有版本（2018 前 20%／2018 起 21%），居住者 0% 不扣繳、
+     * 版本表費率須大於 0 故不登記（維持寫死 0，見
+     * {@link #withholdingRate(String, boolean, LocalDate)}）。
+     */
+    private record WithholdingSpec(String residentTaxType, String nonResidentTaxType,
+                                   BigDecimal residentFallback, BigDecimal nonResidentFallback) {
+    }
+
+    private static final Map<String, WithholdingSpec> WITHHOLDING_SPECS = Map.of(
+            "SALARY", new WithholdingSpec("WH_SALARY_RES", "WH_SALARY_NONRES",
+                    new BigDecimal("0.05"), new BigDecimal("0.18")),
+            "RENT", new WithholdingSpec("WH_RENT_RES", "WH_RENT_NONRES",
+                    new BigDecimal("0.10"), new BigDecimal("0.20")),
+            "PROFESSIONAL", new WithholdingSpec("WH_PROFESSIONAL_RES", "WH_PROFESSIONAL_NONRES",
+                    new BigDecimal("0.10"), new BigDecimal("0.20")),
+            "ROYALTY", new WithholdingSpec("WH_ROYALTY_RES", "WH_ROYALTY_NONRES",
+                    new BigDecimal("0.10"), new BigDecimal("0.20")),
+            "COMMISSION", new WithholdingSpec("WH_COMMISSION_RES", "WH_COMMISSION_NONRES",
+                    new BigDecimal("0.10"), new BigDecimal("0.20")),
+            "INTEREST", new WithholdingSpec("WH_INTEREST_RES", "WH_INTEREST_NONRES",
+                    new BigDecimal("0.10"), new BigDecimal("0.20")),
+            "COMPETITION_PRIZE", new WithholdingSpec("WH_COMPETITION_PRIZE_RES", "WH_COMPETITION_PRIZE_NONRES",
+                    new BigDecimal("0.10"), new BigDecimal("0.20")),
+            "RETIREMENT_SEVERANCE", new WithholdingSpec("WH_RETIREMENT_SEVERANCE_RES", "WH_RETIREMENT_SEVERANCE_NONRES",
+                    new BigDecimal("0.06"), new BigDecimal("0.18")));
 
     private final TaxRateVersionDao dao;
 
@@ -95,6 +143,31 @@ public class TaxRateVersionService {
         return rateFor(TAX_DIVIDEND_NONRESIDENT, paymentDate, fallback);
     }
 
+    /**
+     * 各類所得扣繳率（L4 版本化）：依所得類別、居住者身分與給付日取
+     * 適用版本（{@code WH_<類別>_RES／_NONRES}）；查無適用版本時退回
+     * 改版前寫死值（即種子值），結果與改版前一致。股利：非居住者沿用
+     * {@link #dividendNonResidentRate(LocalDate)} 既有版本；居住者 0%
+     * 不扣繳（版本表費率須大於 0，不登記、維持 0）。不支援的所得類別
+     * 拋錯（與改版前 {@code calculateWithholding} 訊息相同）。
+     */
+    public BigDecimal withholdingRate(String incomeCategory, boolean isResident, LocalDate paymentDate) {
+        if (paymentDate == null) {
+            throw new BusinessException("給付日期不可為空");
+        }
+        String cat = incomeCategory == null ? "" : incomeCategory.trim().toUpperCase();
+        if ("DIVIDEND".equals(cat)) {
+            return isResident ? BigDecimal.ZERO : dividendNonResidentRate(paymentDate);
+        }
+        WithholdingSpec spec = WITHHOLDING_SPECS.get(cat);
+        if (spec == null) {
+            throw new BusinessException("不支援的扣繳所得類別: " + incomeCategory);
+        }
+        return isResident
+                ? rateFor(spec.residentTaxType(), paymentDate, spec.residentFallback())
+                : rateFor(spec.nonResidentTaxType(), paymentDate, spec.nonResidentFallback());
+    }
+
     /** 列出某稅別全部版本（生效日升冪，舊版保留）。 */
     public List<TaxRateVersion> listVersions(String taxType) {
         return dao.findByType(taxType);
@@ -105,9 +178,43 @@ public class TaxRateVersionService {
         return dao.findAll();
     }
 
-    /** 新增一筆稅率版本（只新增；重複登記拒絕，舊版保留）。 */
+    /**
+     * 登記一筆稅率版本（只新增；重複登記拒絕，舊版保留）。
+     *
+     * <p>僅 CHECKER 可登記（職責分離白名單；MAKER／ADMIN／AUDITOR 皆
+     * 拒絕），操作者以 Session 為準（正式環境不信任前端傳入名稱，
+     * 本方法不接受操作者參數）。登記與審計紀錄
+     * （{@code TAX_RATE_REGISTER}，含稅別／費率／生效日／備註）同一
+     * 交易寫入，任一失敗整體回滾。</p>
+     */
     public TaxRateVersion registerRate(String taxType, BigDecimal rate, LocalDate effectiveDate,
                                        Integer fiscalYear, String note) {
-        return dao.insert(taxType, rate, effectiveDate, fiscalYear, note);
+        String operator = SessionContext.resolveOperator(null);
+        if (OperatorRole.resolve(operator) != OperatorRole.CHECKER) {
+            throw new BusinessException("權限不足：僅會計師（CHECKER）可登記稅率版本");
+        }
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                TaxRateVersion inserted = dao.insert(conn, taxType, rate, effectiveDate, fiscalYear, note);
+                new AuditDao().log(conn, "TAX_RATE_REGISTER", "tax_rate_versions", inserted.id(), operator,
+                        null, taxType + " rate=" + rate + " effective=" + effectiveDate
+                                + (fiscalYear != null ? " fiscalYear=" + fiscalYear : "")
+                                + (note != null && !note.isBlank() ? " note=" + note.trim() : ""));
+                conn.commit();
+                return inserted;
+            } catch (RuntimeException | SQLException e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("登記稅率版本失敗（" + taxType + "）: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("登記稅率版本失敗（" + taxType + "）: " + e.getMessage(), e);
+        }
     }
 }

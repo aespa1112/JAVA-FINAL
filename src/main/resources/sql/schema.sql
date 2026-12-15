@@ -64,10 +64,13 @@ CREATE TABLE IF NOT EXISTS fiscal_periods (
     UNIQUE (year, month)
 );
 
--- ========== 2b. 使用者簽名圖檔（v14，K 批；與 MIGRATION-v14 相同定義） ==========
+-- ========== 2b. 使用者簽名圖檔（v14，K 批；v15 區段 3 L5 銷毀標記） ==========
 -- 每位使用者一張簽名圖（PNG/JPEG，服務層驗證 magic bytes／大小／尺寸）；
 -- 更換保留舊版本（version 遞增、UNIQUE(username, version)），列不可
--- UPDATE／DELETE。圖檔存於 attachments/<帳套>/signatures/<使用者>/，
+-- UPDATE／DELETE——唯一例外為 L5 一次性銷毀標記（destroyed_at／
+-- destroyed_by／destruction_batch_id 由 NULL 轉為已銷毀，其餘欄位
+-- 必須逐字不變，trigger 強制；版本列不物理刪除，比照附件／保管）。
+-- 圖檔存於 attachments/<帳套>/signatures/<使用者>/，
 -- 以 SHA-256＋HMAC-SHA256（外部 keystore，沿用附件機制）防竄改。
 -- 內部簽核圖檔，不是政府 CA 電子簽章、不具電子簽章法效力。
 CREATE TABLE IF NOT EXISTS user_signatures (
@@ -84,14 +87,34 @@ CREATE TABLE IF NOT EXISTS user_signatures (
     hmac_signature TEXT NOT NULL,
     key_version TEXT NOT NULL DEFAULT 'v1',
     uploaded_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    -- v15 區段 3（L5）：銷毀標記（未被傳票引用之版本經雙人批次銷毀後
+    -- 標記，圖檔覆寫刪除、版本列保留追溯；三欄皆 NULL＝未銷毀）
+    destroyed_at TEXT,
+    destroyed_by TEXT,
+    destruction_batch_id TEXT,
     UNIQUE (username, version)
 );
 CREATE INDEX IF NOT EXISTS idx_user_signatures_username ON user_signatures(username);
 
 CREATE TRIGGER IF NOT EXISTS trg_user_signatures_no_update
 BEFORE UPDATE ON user_signatures
+WHEN NOT (
+    OLD.destroyed_at IS NULL AND OLD.destroyed_by IS NULL
+    AND OLD.destruction_batch_id IS NULL
+    AND NEW.destroyed_at IS NOT NULL AND NEW.destroyed_by IS NOT NULL
+    AND NEW.destruction_batch_id IS NOT NULL
+    AND NEW.id = OLD.id AND NEW.username = OLD.username
+    AND NEW.version = OLD.version AND NEW.file_name = OLD.file_name
+    AND NEW.stored_path = OLD.stored_path
+    AND NEW.content_type = OLD.content_type
+    AND NEW.file_size = OLD.file_size AND NEW.width = OLD.width
+    AND NEW.height = OLD.height AND NEW.sha256_hex = OLD.sha256_hex
+    AND NEW.hmac_signature = OLD.hmac_signature
+    AND NEW.key_version = OLD.key_version
+    AND NEW.uploaded_at = OLD.uploaded_at
+)
 BEGIN
-    SELECT RAISE(ABORT, '簽名圖檔版本紀錄不可修改，更換簽名請上傳新版本');
+    SELECT RAISE(ABORT, '簽名圖檔版本紀錄不可修改（僅允許一次性銷毀標記），更換簽名請上傳新版本');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_user_signatures_no_delete
@@ -439,10 +462,14 @@ CREATE TABLE IF NOT EXISTS restore_drill_records (
     notes TEXT
 );
 
--- ========== 7d. v13 保存屆滿實際銷毀（J 批，與 MIGRATION-v13 相同定義） ==========
+-- ========== 7d. v13 保存屆滿實際銷毀（J 批；v15 區段 3 L5 簽名批次） ==========
 -- 銷毀範圍僅附件檔案與保管索引對應；傳票／分錄列保留。附件與保管紀錄列
--- 不物理刪除，標記 DESTROYED 留痕；批次雙人核准（申請≠核准），執行前
--- 自動加密備份，證明紀錄不可變並以雜湊鏈串接。
+-- 不物理刪除，標記 DESTROYED 留痕；批次雙人核准（申請≠核准、執行人
+-- ≠申請人 L6），執行前自動加密備份，證明紀錄不可變並以雜湊鏈串接。
+-- L5：batch_type 區分 RETENTION（年度保存屆滿，fiscal_year 為會計
+-- 年度）與 SIGNATURE（未被傳票引用之簽名版本，獨立批次不與年度項目
+-- 混合，fiscal_year 固定 0 表示無會計年度、不受憑證保存年限閘門
+-- 約束，雙人流程／備份／證明不減）；項目類型新增 SIGNATURE。
 CREATE TABLE IF NOT EXISTS destruction_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     data_type TEXT NOT NULL,
@@ -462,6 +489,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_unique_target
 
 CREATE TABLE IF NOT EXISTS destruction_batches (
     id TEXT PRIMARY KEY,
+    batch_type TEXT NOT NULL DEFAULT 'RETENTION'
+        CHECK (batch_type IN ('RETENTION', 'SIGNATURE')),
     fiscal_year INTEGER NOT NULL,
     reason TEXT NOT NULL,
     requested_by TEXT NOT NULL,
@@ -480,7 +509,7 @@ CREATE TABLE IF NOT EXISTS destruction_batch_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id TEXT NOT NULL REFERENCES destruction_batches(id),
     item_key TEXT NOT NULL,
-    item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY')),
+    item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY', 'SIGNATURE')),
     attachment_id INTEGER REFERENCES voucher_attachments(id),
     custody_id INTEGER REFERENCES custody_records(id),
     voucher_id INTEGER REFERENCES vouchers(id),
@@ -489,6 +518,11 @@ CREATE TABLE IF NOT EXISTS destruction_batch_items (
     file_name TEXT,
     stored_path TEXT,
     sha256_hex TEXT,
+    -- v15 區段 3（L5）：SIGNATURE 項目快照（簽名版本識別；銷毀前
+    -- SHA-256 存 sha256_hex、圖檔路徑存 stored_path、檔名存 file_name）
+    signature_id INTEGER REFERENCES user_signatures(id),
+    signature_username TEXT,
+    signature_version INTEGER,
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN
         ('PENDING', 'DESTROYED', 'FAILED', 'CANCELLED')),
     error_message TEXT,
@@ -502,6 +536,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_attachment_open
 CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_custody_open
     ON destruction_batch_items(custody_id)
     WHERE item_type = 'CUSTODY' AND custody_id IS NOT NULL
+    AND status IN ('PENDING', 'FAILED');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_signature_open
+    ON destruction_batch_items(signature_id)
+    WHERE item_type = 'SIGNATURE' AND signature_id IS NOT NULL
     AND status IN ('PENDING', 'FAILED');
 
 CREATE TABLE IF NOT EXISTS destruction_certificates (
@@ -550,7 +588,8 @@ CREATE TABLE IF NOT EXISTS depreciation_method_history (
     created_at TEXT NOT NULL
 );
 
--- 財務報表附註
+-- 財務報表附註（content 為「說明」欄位值，舊自由文字零改寫對應；
+-- note_type 含 L 批新增 OTHER_COMPREHENSIVE_INCOME 其他綜合損益）
 CREATE TABLE IF NOT EXISTS report_notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     fiscal_year INTEGER NOT NULL,
@@ -562,6 +601,35 @@ CREATE TABLE IF NOT EXISTS report_notes (
     updated_at TEXT NOT NULL,
     UNIQUE(fiscal_year, note_type, version)
 );
+
+-- 附註結構化欄位值（v15，L 批；與 MIGRATION-v15-batch-l.sql 區段 1 相同定義）。
+-- 非「說明」欄位值存此子表：金額 value_minor（分）、其餘 value_text（正規化文字）；
+-- 列不可 UPDATE／DELETE，與附註版本同為不可變紀錄。欄位定義為系統欄位設計，
+-- 參考 EAS 附註揭露常見項目，不宣稱為法規要求。
+CREATE TABLE IF NOT EXISTS report_note_fields (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id INTEGER NOT NULL REFERENCES report_notes(id),
+    field_key TEXT NOT NULL,
+    field_type TEXT NOT NULL CHECK (field_type IN ('TEXT','LONG_TEXT','AMOUNT','DATE','RATIO','INTEGER')),
+    value_text TEXT,
+    value_minor INTEGER,
+    UNIQUE(note_id, field_key),
+    CHECK ((field_type = 'AMOUNT' AND value_minor IS NOT NULL AND value_text IS NULL)
+        OR (field_type <> 'AMOUNT' AND value_text IS NOT NULL AND value_minor IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_report_note_fields_note ON report_note_fields(note_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_report_note_fields_no_update
+BEFORE UPDATE ON report_note_fields
+BEGIN
+    SELECT RAISE(ABORT, '附註欄位值不可修改，編輯請儲存新版本');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_report_note_fields_no_delete
+BEFORE DELETE ON report_note_fields
+BEGIN
+    SELECT RAISE(ABORT, '附註欄位值不可刪除，舊版本須保留備查');
+END;
 
 -- 版本化稅率
 CREATE TABLE IF NOT EXISTS tax_rate_versions (
@@ -680,6 +748,75 @@ WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'DIV_NONRES' 
 INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
 SELECT 'DIV_NONRES', 0.21, '2018-01-01', NULL, '非居住者股利扣繳 21%'
 WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'DIV_NONRES' AND rate = 0.21 AND effective_date = '2018-01-01');
+
+-- L4 種子資料（schema v15 區段 2）：各類所得扣繳率版本化（居住者與非居住者；
+-- 股利居住者 0% 不登記、非居住者沿用上方 DIV_NONRES）。值沿用改版前程式
+-- 寫死值，生效日 2010-01-01 為種子基準日（比照 DIV_NONRES 種子）、非法規
+-- 施行日主張；實際申報前須核對現行法規（INTERNAL_ESTIMATE_ONLY）。
+-- INSERT ... WHERE NOT EXISTS，冪等。
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_SALARY_RES', 0.05, '2010-01-01', NULL, '薪資所得居住者扣繳 5%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_SALARY_RES' AND rate = 0.05 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_SALARY_NONRES', 0.18, '2010-01-01', NULL, '薪資所得非居住者扣繳 18%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_SALARY_NONRES' AND rate = 0.18 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_RENT_RES', 0.10, '2010-01-01', NULL, '租金所得居住者扣繳 10%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_RENT_RES' AND rate = 0.10 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_RENT_NONRES', 0.20, '2010-01-01', NULL, '租金所得非居住者扣繳 20%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_RENT_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_PROFESSIONAL_RES', 0.10, '2010-01-01', NULL, '執行業務所得居住者扣繳 10%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_PROFESSIONAL_RES' AND rate = 0.10 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_PROFESSIONAL_NONRES', 0.20, '2010-01-01', NULL, '執行業務所得非居住者扣繳 20%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_PROFESSIONAL_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_ROYALTY_RES', 0.10, '2010-01-01', NULL, '權利金所得居住者扣繳 10%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_ROYALTY_RES' AND rate = 0.10 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_ROYALTY_NONRES', 0.20, '2010-01-01', NULL, '權利金所得非居住者扣繳 20%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_ROYALTY_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_COMMISSION_RES', 0.10, '2010-01-01', NULL, '佣金所得居住者扣繳 10%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_COMMISSION_RES' AND rate = 0.10 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_COMMISSION_NONRES', 0.20, '2010-01-01', NULL, '佣金所得非居住者扣繳 20%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_COMMISSION_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_INTEREST_RES', 0.10, '2010-01-01', NULL, '利息所得居住者扣繳 10%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_INTEREST_RES' AND rate = 0.10 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_INTEREST_NONRES', 0.20, '2010-01-01', NULL, '利息所得非居住者扣繳 20%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_INTEREST_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_COMPETITION_PRIZE_RES', 0.10, '2010-01-01', NULL, '競技競賽獎金居住者扣繳 10%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_COMPETITION_PRIZE_RES' AND rate = 0.10 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_COMPETITION_PRIZE_NONRES', 0.20, '2010-01-01', NULL, '競技競賽獎金非居住者扣繳 20%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_COMPETITION_PRIZE_NONRES' AND rate = 0.20 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_RETIREMENT_SEVERANCE_RES', 0.06, '2010-01-01', NULL, '退職所得居住者扣繳 6%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_RETIREMENT_SEVERANCE_RES' AND rate = 0.06 AND effective_date = '2010-01-01');
+
+INSERT INTO tax_rate_versions (tax_type, rate, effective_date, fiscal_year, note)
+SELECT 'WH_RETIREMENT_SEVERANCE_NONRES', 0.18, '2010-01-01', NULL, '退職所得非居住者扣繳 18%（L4 種子：值沿用既有程式寫死值，生效日為種子基準日、非法規施行日主張；實際申報前須核對現行法規，INTERNAL_ESTIMATE_ONLY）'
+WHERE NOT EXISTS (SELECT 1 FROM tax_rate_versions WHERE tax_type = 'WH_RETIREMENT_SEVERANCE_NONRES' AND rate = 0.18 AND effective_date = '2010-01-01');
 
 -- v9 種子資料：法規版本登記（INSERT OR IGNORE，UNIQUE(regulation_name, version)）
 INSERT OR IGNORE INTO regulation_versions (regulation_name, version, effective_date, applicable_year, policy_version, transition_note) VALUES

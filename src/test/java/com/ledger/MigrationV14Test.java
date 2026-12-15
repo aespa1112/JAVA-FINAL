@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * <p>v13 基準庫以 {@code git show 2abce9fc29e1d4aadf9bbe88baa563490c3698c4:src/main/resources/sql/schema.sql}
  * 取得 v13 版 schema.sql 建出（非工作目錄的 v14 版），寫入已過帳
  * 傳票與附件樣本後以 {@code DbManager.switchDatabase} 觸發遷移，
- * 再斷言版本 14、user_signatures 表與不可變 trigger、傳票簽名
+ * 再斷言版本 15（經 v14）、user_signatures 表與不可變 trigger、傳票簽名
  * 快照欄位、既有列保留且舊傳票快照為 NULL、遷移稽核與冪等。
  * 基準必須釘選在最後一個 v13 版 main 提交 2abce9f（PR #17 合併），
  * 不可取 origin/main——本批合併後 origin/main 將是 v14。</p>
@@ -54,13 +54,13 @@ public class MigrationV14Test {
     }
 
     @Test
-    @DisplayName("v14-01: v13 資料庫升級至 v14，既有傳票／附件保留、快照為 NULL，簽名表與 trigger 生效")
+    @DisplayName("v14-01: v13 資料庫升級至 v15（經 v14），既有傳票／附件保留、快照為 NULL，簽名表與 trigger 生效")
     void v13DatabaseUpgradesToV14PreservingData() throws Exception {
         buildV13Database(Paths.get(UPGRADE_DB_PATH).toAbsolutePath().normalize());
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn), "升級後版本應為 14");
+            assertEquals(15, DbManager.getSchemaVersion(conn), "升級後版本應為 15");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'user_signatures'"));
@@ -102,9 +102,9 @@ public class MigrationV14Test {
                     "DELETE FROM user_signatures"),
                     "簽名版本列 DELETE 應被 trigger 拒絕");
 
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 14 AND old_data = 'v13' AND new_data = 'v14'"));
+                    + "AND target = 'schema' AND record_id = 15 AND old_data = 'v13' AND new_data = 'v15'"));
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
             assertTrue(verification.valid(), "審計雜湊鏈應有效，問題：" + verification.problems());
         }
@@ -117,7 +117,7 @@ public class MigrationV14Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
             st.execute("INSERT INTO user_signatures (username, version, file_name, "
                     + "stored_path, content_type, file_size, width, height, sha256_hex, "
                     + "hmac_signature, key_version) VALUES ('Bob', 1, 'bob.png', "
@@ -135,19 +135,19 @@ public class MigrationV14Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(15, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 14"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 15"));
         }
     }
 
     @Test
-    @DisplayName("v14-03: 全新資料庫直接就是完整 v14（含簽名表、快照欄位與不可變 trigger）")
+    @DisplayName("v14-03: 全新資料庫直接就是完整 v15（含 v14 簽名表，含簽名表、快照欄位與不可變 trigger）")
     void freshDatabaseIsCompleteV14() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(14, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 14");
+            assertEquals(15, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 15");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'user_signatures'"));
             for (String column : new String[]{"preparer_signature_id",
@@ -159,9 +159,9 @@ public class MigrationV14Test {
                     + "WHERE type = 'trigger' AND name = 'trg_user_signatures_no_update'"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_user_signatures_no_delete'"));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 14"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 15"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 14 AND old_data = 'v0' AND new_data = 'v14'"));
+                    + "AND target = 'schema' AND record_id = 15 AND old_data = 'v0' AND new_data = 'v15'"));
         }
     }
 

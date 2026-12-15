@@ -24,8 +24,11 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -78,7 +81,7 @@ public class ReportNotesTest {
     /** 附註工作表是否有一列的文字儲存格包含指定文字。 */
     private static boolean notesSheetContains(Sheet sheet, String text) {
         for (Row row : sheet) {
-            for (int c = 0; c <= 6; c++) {
+            for (int c = 0; c <= 7; c++) {
                 var cell = row.getCell(c);
                 if (cell != null
                         && cell.getCellType() == org.apache.poi.ss.usermodel.CellType.STRING
@@ -260,5 +263,178 @@ public class ReportNotesTest {
         String content = Files.readString(csv);
         assertTrue(content.contains("資產負債表日後董事會決議辦理現金增資。"));
         assertTrue(content.contains("依公司章程，盈餘分配須先提列法定盈餘公積。"));
+    }
+
+    @Test
+    @DisplayName("N08: OCI 附註類別（L1）——可儲存／版本化／匯出，欄位定義含金額與說明")
+    void testN08_OciNoteCategory() throws Exception {
+        ReportNote v1 = noteService.saveNoteFields(2026, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("oci_component", "3403 確定福利計畫再衡量數",
+                        "oci_amount", "300000.00",
+                        "tax_effect_amount", "-60000.00",
+                        "description", "本期再衡量利益主要來自精算假設變動，人工登錄。"),
+                "Amy");
+        assertEquals(1, v1.version());
+        assertEquals("其他綜合損益", v1.title(), "標題為空時以類型名稱補預設標題");
+        assertEquals("300000.00", v1.fieldValue("oci_amount"));
+        assertEquals("-60000.00", v1.fieldValue("tax_effect_amount"));
+        assertEquals("本期再衡量利益主要來自精算假設變動，人工登錄。", v1.content(),
+                "content 為說明欄位值");
+
+        ReportNote v2 = noteService.saveNote(2026, "OTHER_COMPREHENSIVE_INCOME", "其他綜合損益",
+                "第二版說明（舊自由文字 API）。", "Bob");
+        assertEquals(2, v2.version());
+        assertEquals("第二版說明（舊自由文字 API）。",
+                noteService.getLatest(2026, "OTHER_COMPREHENSIVE_INCOME").orElseThrow().content());
+        assertEquals("300000.00",
+                noteService.getVersion(2026, "OTHER_COMPREHENSIVE_INCOME", 1).orElseThrow()
+                        .fieldValue("oci_amount"),
+                "舊版結構化欄位保留可查");
+
+        Path csv = tempDir.resolve("notes_oci.csv");
+        reportService.exportNotesCsv(2026, csv);
+        String content = Files.readString(csv);
+        assertTrue(content.contains("其他綜合損益"), "匯出應含 OCI 附註類型");
+        assertTrue(content.contains("第二版說明（舊自由文字 API）。"), "匯出應為最新版說明");
+    }
+
+    @Test
+    @DisplayName("N09: 結構化欄位儲存／讀回／匯出欄位明細——金額 minor units、日期／比率／正整數正規化")
+    void testN09_StructuredFieldsSaveReadExport() throws Exception {
+        ReportNote saved = noteService.saveNoteFields(2026, "CONTINGENT_LIABILITY", "重大或有負債",
+                Map.of("contingency_type", "未決訴訟",
+                        "estimated_amount", "1,234,567.89",
+                        "probability", "30.50",
+                        "expected_resolution_date", "2027-06-30",
+                        "description", "專利訴訟繫屬中，估計金額人工登錄。"),
+                "Amy");
+        assertEquals("1234567.89", saved.fieldValue("estimated_amount"),
+                "金額正規化為元字串（儲存為 minor units）");
+        assertEquals("30.5", saved.fieldValue("probability"), "比率正規化");
+        assertEquals("2027-06-30", saved.fieldValue("expected_resolution_date"));
+
+        // 子表金額以 minor units 儲存
+        try (Connection conn = DbManager.get(); Statement st = conn.createStatement();
+             var rs = st.executeQuery("SELECT value_minor, value_text FROM report_note_fields "
+                     + "WHERE note_id = " + saved.id() + " AND field_key = 'estimated_amount'")) {
+            assertTrue(rs.next());
+            assertEquals(123_456_789L, rs.getLong(1), "金額須以分（minor units）儲存");
+            assertNull(rs.getString(2), "金額欄位 value_text 為 NULL");
+        }
+
+        ReportNote latest = noteService.getLatest(2026, "CONTINGENT_LIABILITY").orElseThrow();
+        assertEquals(saved.fields(), latest.fields(), "讀回欄位值應與儲存一致");
+        assertTrue(latest.fieldDetailText().contains("估計金額=1234567.89"));
+        assertTrue(latest.fieldDetailText().contains("發生可能性=30.5"));
+
+        // 分類標準結構化欄位（正整數）＋說明仍為分類揭露文字
+        noteService.saveNoteFields(2026, "CLASSIFICATION_STANDARD", "",
+                Map.of("operating_cycle_months", "12",
+                        "current_asset_criteria", "一年內變現",
+                        "description", "本公司以營業週期一年區分流動與非流動。"),
+                "Bob");
+        assertEquals("12", noteService.getLatest(2026, "CLASSIFICATION_STANDARD")
+                .orElseThrow().fieldValue("operating_cycle_months"));
+        assertEquals("本公司以營業週期一年區分流動與非流動。",
+                noteService.getClassificationDisclosure(2026),
+                "分類揭露取說明欄位，不受結構化欄位影響");
+
+        Path csv = tempDir.resolve("notes_fields.csv");
+        reportService.exportNotesCsv(2026, csv);
+        String content = Files.readString(csv);
+        assertTrue(content.contains("欄位明細"), "附註 CSV 應有欄位明細欄");
+        assertTrue(content.contains("估計金額=1234567.89"), "CSV 欄位明細應含金額欄位");
+        assertTrue(content.contains("營業週期（月）=12"), "CSV 欄位明細應含正整數欄位");
+
+        Path xlsx = tempDir.resolve("notes_fields.xlsx");
+        reportService.exportNotesXlsx(2026, xlsx);
+        try (Workbook wb = openXlsx(xlsx)) {
+            Sheet sheet = wb.getSheet("附註");
+            assertNotNull(sheet);
+            assertTrue(notesSheetContains(sheet, "欄位明細"), "xlsx 應有欄位明細欄");
+            assertTrue(notesSheetContains(sheet, "估計金額=1234567.89"),
+                    "xlsx 欄位明細應含金額欄位");
+        }
+
+        // 報表 CSV 附註區段同樣含欄位明細
+        Path bsCsv = tempDir.resolve("bs_fields.csv");
+        reportService.exportBalanceSheetCsv("2026-12-31", bsCsv);
+        assertTrue(Files.readString(bsCsv).contains("估計金額=1234567.89"),
+                "資產負債表 CSV 附註區段應含欄位明細");
+    }
+
+    @Test
+    @DisplayName("N10: 結構化欄位驗證——未知欄位／必填缺漏／格式不合／AUDITOR 寫入皆拒絕")
+    void testN10_StructuredFieldValidation() {
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "GENERAL", "", Map.of("no_such_field", "x", "description", "說明"), "Amy"),
+                "未知欄位拒絕");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "GENERAL", "", Map.of("basis_of_preparation", "權責發生制"), "Amy"),
+                "必填說明缺漏拒絕");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "CONTINGENT_LIABILITY", "",
+                Map.of("estimated_amount", "不是金額", "description", "說明"), "Amy"),
+                "金額格式不合拒絕");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "CONTINGENT_LIABILITY", "",
+                Map.of("estimated_amount", "100.001", "description", "說明"), "Amy"),
+                "金額小數超過分拒絕（不捨入假裝精確）");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "SUBSEQUENT_EVENT", "",
+                Map.of("event_date", "2027-13-40", "description", "說明"), "Amy"),
+                "日期格式不合拒絕");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "PROFIT_DISTRIBUTION", "",
+                Map.of("legal_reserve_ratio", "101", "description", "說明"), "Amy"),
+                "比率超過 100 拒絕");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "CLASSIFICATION_STANDARD", "",
+                Map.of("operating_cycle_months", "0", "description", "說明"), "Amy"),
+                "正整數欄位為 0 拒絕");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("description", "說明"), "Charlie"),
+                "AUDITOR 全系統唯讀，不可寫入結構化附註");
+        assertThrows(BusinessException.class, () -> noteService.saveNoteFields(
+                2026, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("description", "說明"), "Admin"),
+                "ADMIN 不在附註寫入白名單內");
+
+        // 每類欄位定義皆含必填說明欄位（承接舊資料），共八類
+        assertEquals(8, NoteType.values().length, "附註共八類（含 OCI）");
+        for (NoteType type : NoteType.values()) {
+            var defs = noteService.fieldDefinitions(type.code());
+            assertTrue(defs.stream().anyMatch(d -> d.key().equals("description") && d.required()),
+                    type.label() + " 須含必填說明欄位");
+        }
+    }
+
+    @Test
+    @DisplayName("N11: 舊自由文字資料遷移保留——無子表列的舊版讀回為說明欄位，新版編輯不影響舊版")
+    void testN11_LegacyFreeTextMapsToDescription() throws Exception {
+        // 模擬 v14 以前資料：直接寫入 report_notes（無 report_note_fields 列）
+        try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
+            st.execute("INSERT INTO report_notes (fiscal_year, note_type, title, content, version, created_by, updated_at) "
+                    + "VALUES (2025, 'CONTINGENT_LIABILITY', '重大或有負債', '舊版自由文字：無未決訴訟。', 1, 'Amy', '2025-12-31 10:00:00')");
+        }
+        ReportNote legacy = noteService.getLatest(2025, "CONTINGENT_LIABILITY").orElseThrow();
+        assertEquals("舊版自由文字：無未決訴訟。", legacy.content());
+        assertEquals(Map.of("description", "舊版自由文字：無未決訴訟。"), legacy.fields(),
+                "舊資料 fields 僅含說明欄位（零改寫對應）");
+        assertEquals("", legacy.fieldDetailText(), "舊版無欄位明細");
+
+        ReportNote v2 = noteService.saveNoteFields(2025, "CONTINGENT_LIABILITY", "重大或有負債",
+                Map.of("estimated_amount", "50000", "description", "新版說明。"), "Bob");
+        assertEquals(2, v2.version());
+        ReportNote old = noteService.getVersion(2025, "CONTINGENT_LIABILITY", 1).orElseThrow();
+        assertEquals("舊版自由文字：無未決訴訟。", old.content(), "舊版保留可查");
+        assertEquals(Map.of("description", "舊版自由文字：無未決訴訟。"), old.fields());
+
+        Path csv = tempDir.resolve("notes_legacy.csv");
+        reportService.exportNotesCsv(2025, csv);
+        String content = Files.readString(csv);
+        assertTrue(content.contains("新版說明。"));
+        assertTrue(content.contains("估計金額=50000.00"), "金額匯出正規化為元（兩位小數）");
     }
 }

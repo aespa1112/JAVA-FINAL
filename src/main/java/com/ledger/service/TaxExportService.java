@@ -36,6 +36,16 @@ import java.util.regex.Pattern;
  *       自訂對照欄位，實際媒體申報前須依當期財政部公布格式核對。</li>
  * </ul>
  *
+ * <p>扣繳多筆（L3）：CSV 與固定格式皆接受多筆清單，逐筆驗證
+ * （{@link #validateWithholdingRows(List)}：必填、統編格式、金額
+ * minor units 不可為負且扣繳稅額不得大於給付總額、給付日期、所得
+ * 類別非空），任一筆不合法整批拒絕並指出第幾筆。總額核對：CSV 末列
+ * 「合計（N 筆）」、固定格式末列 {@code # 合計} 說明列，皆含給付總額／
+ * 扣繳稅額／給付淨額合計（{@link #summarizeWithholding(List)}，溢位
+ * 拒絕）；固定格式欄寬不足（姓名／身分證字號／所得類別／金額超寬）
+ * 亦逐筆拒絕，不靜默截斷。多筆輸入組裝見
+ * {@code TaxExportAssemblyService.assembleWithholding}。</p>
+ *
  * <p>CSV 安全：欄位值沿用 {@code ReportService#escapeCsv} 規則（去除前導
  * 空白後若以 =、+、-、@ 開頭，加 tab 前綴中和公式注入），並以雙引號包覆；
  * 檔案以 UTF-8（含 BOM，Excel 可直接開啟中文）寫出。</p>
@@ -64,6 +74,10 @@ public class TaxExportService {
         public long netMinor() {
             return grossMinor - withheldMinor;
         }
+    }
+
+    /** 扣繳多筆合計（總額核對用，金額皆以「分」計）。 */
+    public record WithholdingTotals(int rowCount, long grossMinor, long withheldMinor, long netMinor) {
     }
 
     /** 營所稅結算申報資料（一年度，金額皆以「分」計，匯出時轉為元）。 */
@@ -128,21 +142,17 @@ public class TaxExportService {
         sb.append(String.join(",", "扣繳單位統一編號", "扣繳單位名稱", "所得人姓名",
                 "所得人身分證字號／統一編號", "所得類別", "給付日期",
                 "給付總額（元）", "扣繳稅額（元）", "給付淨額（元）")).append("\n");
-        long totalGross = 0L;
-        long totalWithheld = 0L;
-        long totalNet = 0L;
         for (WithholdingRow r : rows) {
             sb.append(String.join(",", escapeCsv(r.payerGui()), escapeCsv(r.payerName()),
                     escapeCsv(r.payeeName()), escapeCsv(r.payeeIdNo()), escapeCsv(r.incomeCategory()),
                     r.paymentDate().toString(),
                     formatMoney(r.grossMinor()), formatMoney(r.withheldMinor()),
                     formatMoney(r.netMinor()))).append("\n");
-            totalGross += r.grossMinor();
-            totalWithheld += r.withheldMinor();
-            totalNet += r.netMinor();
         }
-        sb.append(String.join(",", escapeCsv("合計"), "", "", "", "", "",
-                formatMoney(totalGross), formatMoney(totalWithheld), formatMoney(totalNet))).append("\n");
+        WithholdingTotals totals = summarizeWithholding(rows);
+        sb.append(String.join(",", escapeCsv("合計（" + totals.rowCount() + " 筆）"), "", "", "", "", "",
+                formatMoney(totals.grossMinor()), formatMoney(totals.withheldMinor()),
+                formatMoney(totals.netMinor()))).append("\n");
         return sb.toString();
     }
 
@@ -161,10 +171,32 @@ public class TaxExportService {
      *  79–90   扣繳稅額（元，靠右補空白至 12 字元）
      *  91–102  給付淨額（元，靠右補空白至 12 字元）
      * </pre>
-     * 首列為定位文字（以 # 開頭之說明列，不計入資料列）。
+     * 首列為定位文字（以 # 開頭之說明列，不計入資料列）；末列為
+     * {@code # 合計} 說明列（筆數與給付總額／扣繳稅額／給付淨額合計，
+     * 元），供總額核對，亦不計入資料列。欄寬不足者（姓名逾 20 字元、
+     * 身分證字號／統編逾 10 字元、所得類別逾 20 字元、金額逾 12 字元）
+     * 逐筆拒絕並指出第幾筆，不靜默截斷。
      */
     public String exportWithholdingFixedWidth(List<WithholdingRow> rows) {
         requireWithholding(rows);
+        for (int i = 0; i < rows.size(); i++) {
+            WithholdingRow r = rows.get(i);
+            String prefix = "第 " + (i + 1) + " 筆：";
+            if (r.payeeName().length() > 20) {
+                throw new BusinessException(prefix + "所得人姓名逾固定格式欄寬（20 字元），拒絕截斷匯出");
+            }
+            if (r.payeeIdNo().length() > 10) {
+                throw new BusinessException(prefix + "所得人身分證字號／統一編號逾固定格式欄寬（10 字元），拒絕截斷匯出");
+            }
+            if (r.incomeCategory().length() > 20) {
+                throw new BusinessException(prefix + "所得類別逾固定格式欄寬（20 字元），拒絕截斷匯出");
+            }
+            if (formatMoney(r.grossMinor()).length() > 12
+                    || formatMoney(r.withheldMinor()).length() > 12
+                    || formatMoney(r.netMinor()).length() > 12) {
+                throw new BusinessException(prefix + "金額逾固定格式欄寬（12 字元），拒絕截斷匯出");
+            }
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("# 資料檔定位：").append(EXPORT_POSITIONING).append("\n");
         for (WithholdingRow r : rows) {
@@ -178,6 +210,12 @@ public class TaxExportService {
                     .append(padLeft(formatMoney(r.netMinor()), 12))
                     .append("\n");
         }
+        WithholdingTotals totals = summarizeWithholding(rows);
+        sb.append("# 合計：筆數=").append(totals.rowCount())
+                .append(" 給付總額=").append(formatMoney(totals.grossMinor()))
+                .append(" 扣繳稅額=").append(formatMoney(totals.withheldMinor()))
+                .append(" 給付淨額=").append(formatMoney(totals.netMinor()))
+                .append("（元，INTERNAL_ESTIMATE_ONLY）\n");
         return sb.toString();
     }
 
@@ -255,30 +293,67 @@ public class TaxExportService {
     }
 
     private void requireWithholding(List<WithholdingRow> rows) {
+        validateWithholdingRows(rows);
+    }
+
+    /**
+     * 扣繳多筆逐筆驗證（L3）：清單不可為空；每筆必填（所得人姓名、
+     * 身分證字號／統編、所得類別、給付日期）、扣繳單位統編 8 碼、
+     * 金額（minor units）不可為負且扣繳稅額不得大於給付總額。
+     * 任一筆不合法整批拒絕，訊息指出第幾筆。所得類別維持既有單筆
+     * 驗證（非空自由文字，如 RENT），不另設類別白名單。
+     */
+    public void validateWithholdingRows(List<WithholdingRow> rows) {
         if (rows == null || rows.isEmpty()) {
             throw new BusinessException("扣繳憑單申報資料不可為空");
         }
-        for (WithholdingRow r : rows) {
+        for (int i = 0; i < rows.size(); i++) {
+            WithholdingRow r = rows.get(i);
+            String prefix = "第 " + (i + 1) + " 筆：";
             if (r == null) {
-                throw new BusinessException("扣繳憑單申報資料列不可為空");
+                throw new BusinessException(prefix + "扣繳憑單申報資料列不可為空");
             }
-            requireGui(r.payerGui(), "扣繳單位統一編號");
+            if (r.payerGui() == null || !GUI_PATTERN.matcher(r.payerGui().trim()).matches()) {
+                throw new BusinessException(prefix + "扣繳單位統一編號格式無效（須為 8 碼數字）: " + r.payerGui());
+            }
             if (r.payeeName() == null || r.payeeName().isBlank()) {
-                throw new BusinessException("所得人姓名不可為空");
+                throw new BusinessException(prefix + "所得人姓名不可為空");
             }
             if (r.payeeIdNo() == null || r.payeeIdNo().isBlank()) {
-                throw new BusinessException("所得人身分證字號／統一編號不可為空");
+                throw new BusinessException(prefix + "所得人身分證字號／統一編號不可為空");
             }
             if (r.incomeCategory() == null || r.incomeCategory().isBlank()) {
-                throw new BusinessException("所得類別不可為空");
+                throw new BusinessException(prefix + "所得類別不可為空");
             }
             if (r.paymentDate() == null) {
-                throw new BusinessException("給付日期不可為空");
+                throw new BusinessException(prefix + "給付日期不可為空");
             }
             if (r.grossMinor() < 0 || r.withheldMinor() < 0 || r.withheldMinor() > r.grossMinor()) {
-                throw new BusinessException("扣繳憑單金額無效（給付總額／扣繳稅額不可為負，扣繳稅額不得大於給付總額）");
+                throw new BusinessException(prefix
+                        + "扣繳憑單金額無效（給付總額／扣繳稅額不可為負，扣繳稅額不得大於給付總額）");
             }
         }
+    }
+
+    /**
+     * 扣繳多筆合計（總額核對）：先逐筆驗證，再以 minor units 加總
+     * 給付總額／扣繳稅額／給付淨額；合計溢位整批拒絕。
+     */
+    public WithholdingTotals summarizeWithholding(List<WithholdingRow> rows) {
+        validateWithholdingRows(rows);
+        long gross = 0L;
+        long withheld = 0L;
+        long net = 0L;
+        try {
+            for (WithholdingRow r : rows) {
+                gross = Math.addExact(gross, r.grossMinor());
+                withheld = Math.addExact(withheld, r.withheldMinor());
+                net = Math.addExact(net, r.netMinor());
+            }
+        } catch (ArithmeticException e) {
+            throw new BusinessException("扣繳多筆合計金額溢位，整批拒絕匯出", e);
+        }
+        return new WithholdingTotals(rows.size(), gross, withheld, net);
     }
 
     private void requireGui(String gui, String label) {
