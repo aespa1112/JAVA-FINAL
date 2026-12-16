@@ -26,7 +26,7 @@
     <Separator/>
     <Label text="法規版本登記簿" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <Label wrapText="true"
-           text="只新增、不覆寫、不刪除：登記新版本時舊版保留為歷史。登記僅限會計師（CHECKER），由服務層強制，理由必填。2026-07-03 商業會計處理準則修正內容待官方公告本文後登記，本頁不預填任何推測內容。"/>
+           text="只新增、不覆寫、不刪除：登記新版本時舊版保留為歷史。登記僅限會計師（CHECKER），由服務層強制；適用年度、異動類型、官方來源／公告文號與理由必填（異動類型為系統登記分類，非法規列舉）。2026-07-03 商業會計處理準則修正內容待官方公告本文後登記，本頁不預填任何推測內容。"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="現行版本（每法規一列）:"/>
         <Button text="重新整理" onAction="#onRefreshRegulations" styleClass="button"/>
@@ -43,10 +43,17 @@
         <TextField fx:id="regulationVersionField" promptText="如 v2" prefWidth="90"/>
         <Label text="生效日:"/>
         <DatePicker fx:id="regulationEffectiveDatePicker" prefWidth="140"/>
-        <Label text="適用年度（可空）:"/>
+        <Label text="適用年度（必填）:"/>
         <TextField fx:id="regulationApplicableYearField" prefWidth="80"/>
         <Label text="對應政策版本（可空）:"/>
         <TextField fx:id="regulationPolicyVersionField" prefWidth="110"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="異動類型（必填，系統登記分類）:"/>
+        <ComboBox fx:id="regulationChangeTypeCombo" promptText="請選擇" prefWidth="160"/>
+        <Label text="官方來源／公告文號（必填）:"/>
+        <TextField fx:id="regulationSourceRefField" prefWidth="300"
+                   promptText="如公告字號；須以官方公告本文為準"/>
     </HBox>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="登記理由（必填，須以官方公告本文為準）:"/>

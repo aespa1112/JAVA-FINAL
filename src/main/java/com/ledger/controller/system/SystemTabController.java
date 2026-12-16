@@ -4,6 +4,7 @@ import com.ledger.config.SessionContext;
 import com.ledger.model.FixedAsset;
 import com.ledger.model.OperatorRole;
 import com.ledger.model.Voucher;
+import com.ledger.dao.RegulationVersionDao.RegulationChangeType;
 import com.ledger.dao.RegulationVersionDao.RegulationVersion;
 import com.ledger.dao.TaxRateVersionDao.TaxRateVersion;
 import com.ledger.service.AdjustmentService;
@@ -51,6 +52,9 @@ import java.util.Map;
  * <p>C3：同分頁另含法規版本登記簿（現行版本列表、歷史查詢、新版本登記）。
  * 登記僅限 CHECKER，由 {@link RegulationVersionService} 服務層強制；UI 只傳
  * 目前登入操作者、不做自己的角色判斷，權限不足時顯示服務層訊息。
+ * P4：登記表單含結構化過渡欄位（適用年度必填、異動類型下拉、官方
+ * 來源／公告文號必填；異動類型選項來自服務層列舉、為系統登記分類
+ * 而非法規列舉，不預選）；舊紀錄原文顯示。
  * 2026-07-03 修正內容待官方公告本文後登記，UI 不預填推測內容。</p>
  *
  * <p>C2：同分頁另含固定資產折舊方法與用量區塊（方法屬會計政策，故置於
@@ -109,6 +113,8 @@ public class SystemTabController {
     @FXML private DatePicker regulationEffectiveDatePicker;
     @FXML private TextField regulationApplicableYearField;
     @FXML private TextField regulationPolicyVersionField;
+    @FXML private ComboBox<String> regulationChangeTypeCombo;
+    @FXML private TextField regulationSourceRefField;
     @FXML private TextField regulationNoteField;
     @FXML private Button registerRegulationButton;
     @FXML private Label regulationHint;
@@ -294,6 +300,13 @@ public class SystemTabController {
     private void initRegulationRegistry() {
         regulationNameCombo.setItems(
                 FXCollections.observableArrayList(RegulationVersionService.KNOWN_REGULATIONS));
+        // P4：異動類型選項來自列舉標籤（系統登記分類），不預選，
+        // 未選由服務層拒絕並顯示訊息。
+        if (regulationChangeTypeCombo != null) {
+            regulationChangeTypeCombo.setItems(FXCollections.observableArrayList(
+                    java.util.Arrays.stream(RegulationChangeType.values())
+                            .map(RegulationChangeType::label).toList()));
+        }
         if (!RegulationVersionService.KNOWN_REGULATIONS.isEmpty()) {
             regulationNameCombo.setValue(RegulationVersionService.KNOWN_REGULATIONS.get(0));
         }
@@ -311,7 +324,12 @@ public class SystemTabController {
                 + (v.applicableYear() != null ? "，適用年度 " + v.applicableYear() : "")
                 + (v.policyVersion() != null && !v.policyVersion().isBlank()
                         ? "，政策版本 " + v.policyVersion() : "")
-                + "）" + (v.transitionNote() != null ? " — " + v.transitionNote() : "");
+                + (v.structuredTransition()
+                        ? "，異動類型 " + v.changeType().label()
+                                + "，官方來源 " + v.sourceReference()
+                        : "，舊紀錄（無結構化過渡欄位）")
+                + "）" + (v.transitionNoteText() != null
+                        ? " — " + v.transitionNoteText() : "");
     }
 
     /** 重新整理現行版本列表（每法規一列；未登記法規不在列內）。 */
@@ -353,7 +371,8 @@ public class SystemTabController {
     }
 
     /**
-     * 登記新版本：傳目前登入操作者，CHECKER 強制與理由必填皆在服務層；
+     * 登記新版本：傳目前登入操作者，CHECKER 強制、結構化過渡欄位
+     * （適用年度／異動類型／官方來源）驗證與理由必填皆在服務層；
      * UI 不做自己的角色判斷、不預填修正內容。
      */
     @FXML
@@ -370,14 +389,20 @@ public class SystemTabController {
                     regulationNameCombo.getValue(),
                     regulationVersionField.getText(),
                     regulationEffectiveDatePicker.getValue(),
-                    applicableYear,
+                    new RegulationVersionService.TransitionDetails(
+                            applicableYear,
+                            RegulationChangeType.fromLabel(
+                                    regulationChangeTypeCombo == null
+                                            ? null : regulationChangeTypeCombo.getValue()),
+                            regulationSourceRefField == null
+                                    ? null : regulationSourceRefField.getText()),
                     policyVersion == null || policyVersion.isBlank() ? null : policyVersion.trim(),
                     regulationNoteField.getText());
             onRefreshRegulations();
             onLoadRegulationHistory();
             regulationHint.setText("已登記：" + describe(saved) + "（舊版保留為歷史）");
         } catch (NumberFormatException e) {
-            regulationHint.setText("適用年度格式錯誤，請輸入西元年（如 2026）或留空。");
+            regulationHint.setText("適用年度格式錯誤，請輸入西元年（如 2026）。");
         } catch (Exception e) {
             regulationHint.setText("登記失敗：" + e.getMessage());
         }

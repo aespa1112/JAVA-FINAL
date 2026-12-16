@@ -790,14 +790,18 @@ host.showError("期初失敗", ex.getMessage());
                 return;
             }
             StringBuilder sb = new StringBuilder();
-            sb.append("銷毀前備份豁免排程份數修剪；銷毀執行滿 90 天且銷毀後")
-                    .append("已有一份成功備份時自動清理。到期前提前刪除僅 CHECKER、")
+            sb.append("銷毀前備份豁免排程份數修剪；已執行者自銷毀執行、未實際")
+                    .append("執行者（中止／取消）自備份時間起算滿 90 天，且起算點後")
+                    .append("已有一份經解密抽驗通過的成功加密備份時自動清理。")
+                    .append("到期前提前刪除僅 CHECKER、")
                     .append("須填理由並寫審計；刪除含 sidecar 與異地副本，")
                     .append("銷毀證明不變。備份只含資料庫，不含附件／簽名圖檔本身。\n\n");
             for (var info : active) {
-                sb.append(String.format("批次 %s 執行時間 %s%n    備份：%s%n",
+                sb.append(String.format("批次 %s 備份時間 %s 執行時間 %s 清理依據 %s%n    備份：%s%n",
                         info.batchId(),
-                        info.executedAt() == null ? "（尚未執行完成）" : info.executedAt(),
+                        info.backupAt() == null ? "（無紀錄）" : info.backupAt(),
+                        info.executedAt() == null ? "（未實際執行）" : info.executedAt(),
+                        info.cleanupBasis() == null ? "（待判定）" : info.cleanupBasis(),
                         info.backupPath()));
             }
             TextInputDialog batchDlg = new TextInputDialog(active.get(0).batchId());

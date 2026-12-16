@@ -3,6 +3,7 @@ package com.ledger;
 import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
 import com.ledger.dao.AccountDao;
+import com.ledger.dao.CustodyDao;
 import com.ledger.dao.AuditDao;
 import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.dao.VoucherDao;
@@ -196,6 +197,40 @@ public class PreDestructionBackupTest {
         assertEquals(1, certs.size());
         return new ExecutedFixture(batch.id(), result.backupPath(),
                 executed.executedAt(), certs.get(0));
+    }
+
+    private record PreparedFixture(String batchId, long voucherId,
+                                   List<Path> attachmentPaths) {}
+
+    /** 2020 年度屆滿、已申請（Bob）並核准（David）但尚未執行的批次。 */
+    private PreparedFixture prepareApproved2020(int attachmentCount) throws Exception {
+        Voucher draft = voucherService.createDraft("2020-06-01", "屆滿銷毀測試", "Amy", List.of(
+                entry("1101", "1000.00", "0"),
+                entry("4101", "0", "1000.00")));
+        voucherService.post(draft.id(), "Bob");
+        try (Connection conn = DbManager.get()) {
+            for (int m = 1; m <= 12; m++) {
+                periodDao.getOrCreate(conn, 2020, m);
+            }
+        }
+        for (int m = 1; m <= 12; m++) {
+            closingService.closePeriod(2020, m, "Bob");
+        }
+        retentionService.recordAnnualClosingCompletion(2020, LocalDate.of(2021, 5, 1), "Bob");
+        List<Path> attachmentPaths = new java.util.ArrayList<>();
+        for (int i = 0; i < attachmentCount; i++) {
+            Path src = Files.createTempFile("pre-destruction-test-", ".pdf");
+            Files.write(src, ("原始憑證內容" + i).getBytes(StandardCharsets.UTF_8));
+            try {
+                var attachment = attachmentService.addAttachment(draft.id(), src, null, "Amy");
+                attachmentPaths.add(Paths.get(attachment.storedPath()));
+            } finally {
+                Files.deleteIfExists(src);
+            }
+        }
+        var batch = destructionService.requestDestruction(2020, "保存年限屆滿，依規定銷毀", "Bob");
+        destructionService.approveDestruction(batch.id(), "David");
+        return new PreparedFixture(batch.id(), draft.id(), attachmentPaths);
     }
 
     /** 間隔 1.1 秒建立一般備份（備份檔名為秒級時間戳，避免同名覆寫）。 */
@@ -437,6 +472,200 @@ public class PreDestructionBackupTest {
         assertFalse(Files.exists(f.preBackup()));
         assertEquals(BackupService.PRE_DESTRUCTION_DELETED_AUTO,
                 markerOf(f.batchId()).status(), "legacy 刪除事實補建標記紀錄");
+        assertCertificateUnchanged(f);
+    }
+
+    // ---------- P 批 P1／P2 ----------
+
+    @Test
+    @DisplayName("P01: 備份後重驗失敗中止標記 EXECUTION_ABORTED、取消標記 BATCH_CANCELLED，未執行備份自備份時間起算 90 天到期清理")
+    void abortedThenCancelledBackupExpiresFromBackupTime() throws Exception {
+        PreparedFixture f = prepareApproved2020(1);
+        // 備份完成後新增附件使清單變動：備份後重驗失敗、該次執行中止。
+        BackupService mutatingBackup = new BackupService() {
+            @Override
+            public Path backup(Path dbFile, Path backupDir, String operator) throws IOException {
+                Path result = super.backup(dbFile, backupDir, operator);
+                Path src = Files.createTempFile("pre-destruction-mutate-", ".pdf");
+                Files.write(src, "備份後新增附件".getBytes(StandardCharsets.UTF_8));
+                try {
+                    attachmentService.addAttachment(f.voucherId(), src, null, "Amy");
+                } finally {
+                    Files.deleteIfExists(src);
+                }
+                return result;
+            }
+        };
+        DestructionExecutionService abortingService = new DestructionExecutionService(
+                new AuditDao(), retentionService, mutatingBackup, new CustodyDao());
+        BusinessException aborted = assertThrows(BusinessException.class, () ->
+                abortingService.executeDestruction(f.batchId(), "David",
+                        Paths.get(DbManager.getCurrentDbPath()), backupDir));
+        assertTrue(aborted.getMessage().contains("清單已變動"), aborted.getMessage());
+        assertEquals(DestructionExecutionService.STATUS_APPROVED,
+                destructionService.getBatch(f.batchId()).status(),
+                "重驗失敗批次維持 APPROVED、未銷毀任何項目");
+        assertTrue(Files.exists(f.attachmentPaths().get(0)), "附件未被銷毀");
+
+        var marker = markerOf(f.batchId());
+        assertNull(marker.executedAt(), "未實際執行無執行時間");
+        assertNotNull(marker.backupAt(), "標記含備份時間（P1 起算點）");
+        assertEquals(BackupService.PRE_DESTRUCTION_BASIS_EXECUTION_ABORTED,
+                marker.cleanupBasis());
+        assertEquals(1, countAuditAction("PRE_DESTRUCTION_BACKUP_NOT_EXECUTED"));
+        Path preBackup = marker.backupPath();
+        assertTrue(Files.exists(preBackup));
+        LocalDateTime backupAt = LocalDateTime.parse(marker.backupAt(), TS);
+
+        // 未滿 90 天不刪；滿 90 天但尚無後續備份亦不刪
+        assertEquals(0, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", backupAt.plusDays(89)));
+        assertEquals(0, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", backupAt.plusDays(90)), "無後續成功備份不刪");
+        assertTrue(Files.exists(preBackup));
+
+        // 取消批次：標記改為 BATCH_CANCELLED（同交易、審計含標記份數）
+        destructionService.cancelDestruction(f.batchId(), "清單變動，取消重申請", "Bob");
+        marker = markerOf(f.batchId());
+        assertEquals(BackupService.PRE_DESTRUCTION_BASIS_BATCH_CANCELLED,
+                marker.cleanupBasis());
+        assertTrue(auditDetail("DESTROY_BATCH_CANCEL")
+                .contains("preDestructionBackupsMarkedCleanable=1"));
+
+        // 後續成功備份（解密抽驗通過）後，滿 90 天到期清理
+        Path postBackup = ordinaryBackup();
+        assertEquals(1, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", backupAt.plusDays(90)), "未執行備份自備份時間起算到期清理");
+        assertFalse(Files.exists(preBackup));
+        assertTrue(Files.exists(postBackup));
+        assertEquals(BackupService.PRE_DESTRUCTION_DELETED_AUTO,
+                markerOf(f.batchId()).status());
+        assertTrue(auditDetail("PRE_DESTRUCTION_BACKUP_EXPIRED_DELETED")
+                .contains("BATCH_CANCELLED"), "刪除審計含清理依據");
+    }
+
+    @Test
+    @DisplayName("P02: 部分執行後取消剩餘項目，已執行備份依據與起算點不變（仍自銷毀執行起算）")
+    void partialExecutionThenCancelKeepsExecutedBasis() throws Exception {
+        PreparedFixture f = prepareApproved2020(2);
+        Files.write(f.attachmentPaths().get(1),
+                "竄改內容".getBytes(StandardCharsets.UTF_8));
+        var result = destructionService.executeDestruction(f.batchId(), "David",
+                Paths.get(DbManager.getCurrentDbPath()), backupDir);
+        assertEquals(DestructionExecutionService.STATUS_PARTIALLY_EXECUTED, result.status());
+        var marker = markerOf(f.batchId());
+        assertNotNull(marker.executedAt());
+        assertEquals(BackupService.PRE_DESTRUCTION_BASIS_EXECUTED, marker.cleanupBasis());
+        String executedAt = marker.executedAt();
+        Path preBackup = result.backupPath();
+
+        destructionService.cancelDestruction(f.batchId(), "剩餘項目取消，另行處理", "Bob");
+        marker = markerOf(f.batchId());
+        assertEquals(BackupService.PRE_DESTRUCTION_BASIS_EXECUTED, marker.cleanupBasis(),
+                "部分執行後取消不得改為未執行依據");
+        assertEquals(executedAt, marker.executedAt(), "起算點仍為銷毀執行時間");
+        assertTrue(auditDetail("DESTROY_BATCH_CANCEL")
+                .contains("preDestructionBackupsMarkedCleanable=0"));
+
+        ordinaryBackup();
+        LocalDateTime executed = LocalDateTime.parse(executedAt, TS);
+        assertEquals(0, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", executed.plusDays(89)), "未滿 90 天不刪");
+        assertTrue(Files.exists(preBackup));
+        assertEquals(1, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", executed.plusDays(90)), "滿 90 天且後續備份抽驗通過才刪");
+        assertFalse(Files.exists(preBackup));
+    }
+
+    @Test
+    @DisplayName("P03: 到期條件解密抽驗——明文後續備份不計、竄改後續備份驗不過不刪並警告，新有效備份後才清理")
+    void postBackupMustPassDecryptVerification() throws Exception {
+        ExecutedFixture f = executeDestruction2020();
+        LocalDateTime executedAt = LocalDateTime.parse(f.executedAt(), TS);
+
+        // 舊明文備份紀錄（encrypted=0）不作為後續狀態憑據
+        Path plain = backupDir.resolve("legacy_plain.db");
+        Files.write(plain, "not-a-database".getBytes(StandardCharsets.UTF_8));
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "INSERT INTO backup_records (created_at, operator, file_path, "
+                             + "sha256_hex, encrypted) VALUES (?, 'Bob', ?, ?, 0)")) {
+            ps.setString(1, executedAt.plusDays(1).format(TS));
+            ps.setString(2, plain.toAbsolutePath().toString());
+            ps.setString(3, "0".repeat(64));
+            ps.executeUpdate();
+        }
+        assertEquals(0, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", executedAt.plusDays(90)), "明文後續備份不滿足到期條件");
+        assertTrue(Files.exists(f.preBackup()));
+        assertEquals(0, countAuditAction("PRE_DESTRUCTION_BACKUP_DECRYPT_VERIFY_FAILED"),
+                "無加密候選時不寫抽驗失敗警告");
+
+        // 加密後續備份遭竄改：抽驗不過、不刪、記錄警告
+        Path postBackup = ordinaryBackup();
+        Files.write(postBackup, new byte[]{0x01},
+                java.nio.file.StandardOpenOption.APPEND);
+        assertEquals(0, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", executedAt.plusDays(90)), "後續備份驗不過不刪銷毀前備份");
+        assertTrue(Files.exists(f.preBackup()), "fail-safe：驗不過保留銷毀前備份");
+        assertEquals(1, countAuditAction("PRE_DESTRUCTION_BACKUP_DECRYPT_VERIFY_FAILED"));
+        assertTrue(auditDetail("PRE_DESTRUCTION_BACKUP_DECRYPT_VERIFY_FAILED")
+                .contains("checksum"), "警告審計含驗證失敗原因");
+
+        // 新的有效加密備份抽驗通過後才清理
+        Path validPost = ordinaryBackup();
+        assertEquals(1, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", executedAt.plusDays(90)));
+        assertFalse(Files.exists(f.preBackup()));
+        assertTrue(Files.exists(validPost));
+        assertCertificateUnchanged(f);
+    }
+
+    @Test
+    @DisplayName("P04: 金鑰遺失時後續備份解密抽驗不過、不刪並警告、不留明文暫存；金鑰恢復後清理")
+    void lostKeyBlocksExpiryCleanup() throws Exception {
+        ExecutedFixture f = executeDestruction2020();
+        LocalDateTime executedAt = LocalDateTime.parse(f.executedAt(), TS);
+        ordinaryBackup();
+
+        Path tmpDir = Paths.get(System.getProperty("java.io.tmpdir"));
+        long tempBefore;
+        try (var stream = Files.list(tmpDir)) {
+            tempBefore = stream.filter(p -> p.getFileName().toString()
+                    .startsWith("ledger_backup_decrypt_")).count();
+        }
+        Path emptyKeystoreDir = keystoreDir.resolveSibling(
+                keystoreDir.getFileName() + "-empty");
+        Files.createDirectories(emptyKeystoreDir);
+        System.setProperty("ledger.backup.keystore.path",
+                emptyKeystoreDir.resolve("backup_keys.properties")
+                        .toAbsolutePath().toString());
+        BackupService.clearInMemoryKeyCacheForTest();
+        try {
+            assertEquals(0, backupService.cleanupExpiredPreDestructionBackups(
+                    "Bob", executedAt.plusDays(90)), "金鑰遺失驗不過不刪");
+            assertTrue(Files.exists(f.preBackup()));
+            assertEquals(1, countAuditAction(
+                    "PRE_DESTRUCTION_BACKUP_DECRYPT_VERIFY_FAILED"));
+            assertTrue(auditDetail("PRE_DESTRUCTION_BACKUP_DECRYPT_VERIFY_FAILED")
+                    .contains("金鑰"), "警告審計指出金鑰問題");
+        } finally {
+            System.setProperty("ledger.backup.keystore.path",
+                    keystoreDir.resolve("backup_keys.properties")
+                            .toAbsolutePath().toString());
+            BackupService.clearInMemoryKeyCacheForTest();
+            deleteTree(emptyKeystoreDir);
+        }
+        long tempAfter;
+        try (var stream = Files.list(tmpDir)) {
+            tempAfter = stream.filter(p -> p.getFileName().toString()
+                    .startsWith("ledger_backup_decrypt_")).count();
+        }
+        assertEquals(tempBefore, tempAfter, "解密抽驗不留明文暫存檔");
+
+        assertEquals(1, backupService.cleanupExpiredPreDestructionBackups(
+                "Bob", executedAt.plusDays(90)), "金鑰恢復、抽驗通過後清理");
+        assertFalse(Files.exists(f.preBackup()));
         assertCertificateUnchanged(f);
     }
 }
