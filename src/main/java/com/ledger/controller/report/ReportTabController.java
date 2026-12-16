@@ -758,12 +758,16 @@ host.showError("匯出失敗", e.getMessage());
                 "第4期（7-8月）", "第5期（9-10月）", "第6期（11-12月）"));
         vatPeriodCombo.setValue(vatPeriodCombo.getItems().get((today.getMonthValue() - 1) / 2));
         citYearField.setText(String.valueOf(today.getYear()));
-        // 公司名稱預填 system_meta company_name（可能為空，使用者可修改）；
-        // 統一編號帳上無設定，維持人工輸入。讀取失敗不阻擋分頁開啟。
+        // 公司名稱預填 system_meta company_name、統一編號預填
+        // company_tax_id（N1；皆可能為空，使用者可修改，未設定統編
+        // 維持人工輸入）。讀取失敗不阻擋分頁開啟。
         try {
-            taxCompanyField.setText(new VoucherService().getCompanyName());
+            VoucherService voucherService = new VoucherService();
+            taxCompanyField.setText(voucherService.getCompanyName());
+            taxGuiField.setText(voucherService.getCompanyTaxId());
         } catch (Exception ignored) {
             taxCompanyField.setText("");
+            taxGuiField.setText("");
         }
     }
 
@@ -823,7 +827,11 @@ host.showError("匯出失敗", e.getMessage());
                     + MoneyUtil.format(data.deductibleInputVatMinor()) + "、上期留抵 "
                     + MoneyUtil.format(data.priorCreditMinor()) + "、應納 "
                     + MoneyUtil.format(data.taxPayableMinor()) + "、留抵 "
-                    + MoneyUtil.format(data.carryforwardMinor()) + "（元）";
+                    + MoneyUtil.format(data.carryforwardMinor()) + "（元）"
+                    // N4：組裝警告（疑似結轉拆分）同步顯示於匯出摘要，
+                    // 提示人工核對；匯出檔定位文字亦含同一警告。
+                    + (data.warnings().isEmpty() ? ""
+                            : "；⚠ " + String.join("；⚠ ", data.warnings()));
             exportTaxFile("匯出 401 營業稅資料檔 CSV",
                     "vat401-" + rocYear + "0" + period + ".csv", "CSV 檔案 (*.csv)", "*.csv",
                     summary, target -> taxExportService.exportVat401CsvToFile(data, target));

@@ -94,13 +94,14 @@ public class TaxExportAssemblyTest {
     void assembleVat401Payable() throws Exception {
         postSale("2026-03-10", "1000000", "50000");
         postPurchase("2026-04-15", "600000", "30000");
-        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
         assertEquals(MoneyUtil.toMinor("1000000"), data.salesMinor());
         assertEquals(MoneyUtil.toMinor("50000"), data.outputVatMinor());
         assertEquals(MoneyUtil.toMinor("30000"), data.deductibleInputVatMinor());
         assertEquals(0L, data.priorCreditMinor());
         assertEquals(MoneyUtil.toMinor("20000"), data.taxPayableMinor());
         assertEquals(0L, data.carryforwardMinor());
+        assertTrue(data.warnings().isEmpty(), "正常期間不應有結轉拆分警告：" + data.warnings());
     }
 
     @Test
@@ -112,7 +113,7 @@ public class TaxExportAssemblyTest {
         // 未過帳草稿（期間內）不計
         voucherService.createDraft("2026-03-20", "C1 草稿", "Amy", List.of(
                 entry("1122", "525000", "0"), entry("4101", "0", "500000"), entry("2126", "0", "25000")));
-        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
         assertEquals(MoneyUtil.toMinor("1000000"), data.salesMinor());
         assertEquals(MoneyUtil.toMinor("50000"), data.outputVatMinor());
         assertEquals(0L, data.deductibleInputVatMinor());
@@ -129,7 +130,7 @@ public class TaxExportAssemblyTest {
         postSale("2026-02-10", "200000", "10000");
         // 第2期：銷項 5,000、進項 0 → 應納 max(0, 5,000−0−20,000)=0，留抵 15,000
         postSale("2026-03-10", "100000", "5000");
-        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
         assertEquals(MoneyUtil.toMinor("100000"), data.salesMinor());
         assertEquals(MoneyUtil.toMinor("5000"), data.outputVatMinor());
         assertEquals(0L, data.deductibleInputVatMinor());
@@ -147,7 +148,7 @@ public class TaxExportAssemblyTest {
         post("2026-02-28", entry("2126", "10000", "0"), entry("1143", "20000", "0"),
                 entry("1142", "0", "30000"));
         postSale("2026-03-10", "100000", "5000");
-        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
         assertEquals(MoneyUtil.toMinor("20000"), data.priorCreditMinor());
         assertEquals(0L, data.taxPayableMinor());
         assertEquals(MoneyUtil.toMinor("15000"), data.carryforwardMinor());
@@ -159,11 +160,19 @@ public class TaxExportAssemblyTest {
         assertThrows(BusinessException.class,
                 () -> assembly.assembleVat401("123", "測試商行", 115, 2));
         assertThrows(BusinessException.class,
-                () -> assembly.assembleVat401("12345678", " ", 115, 2));
+                () -> assembly.assembleVat401("22099131", " ", 115, 2));
         assertThrows(BusinessException.class,
-                () -> assembly.assembleVat401("12345678", "測試商行", 99, 2));
+                () -> assembly.assembleVat401("22099131", "測試商行", 99, 2));
         assertThrows(BusinessException.class,
-                () -> assembly.assembleVat401("12345678", "測試商行", 115, 7));
+                () -> assembly.assembleVat401("22099131", "測試商行", 115, 7));
+        // N1：8 碼格式正確但檢查碼不通過，逐項拒絕並指出是哪一個統編
+        BusinessException guiEx = assertThrows(BusinessException.class,
+                () -> assembly.assembleVat401("12345678", "測試商行", 115, 2));
+        assertTrue(guiEx.getMessage().contains("營業人統一編號未通過檢查碼"), guiEx.getMessage());
+        assertTrue(guiEx.getMessage().contains("12345678"), guiEx.getMessage());
+        guiEx = assertThrows(BusinessException.class, () -> assembly.assembleCit(
+                "12345678", "測試公司", 2026, 0L, 0L, 0L));
+        assertTrue(guiEx.getMessage().contains("營利事業統一編號未通過檢查碼"), guiEx.getMessage());
         // 雙月期邊界：第1期=1/1 起、第6期迄（不含）次年1/1
         assertEquals(java.time.LocalDate.of(2026, 1, 1),
                 TaxExportAssemblyService.biMonthlyPeriodStart(115, 1));
@@ -183,7 +192,7 @@ public class TaxExportAssemblyTest {
                 entry("5201", "111000", "0"), entry("1101", "0", "111000")));
         // 帳面淨利 400,000；加不可扣抵 20,000、減免稅 50,000、減虧損 70,000
         // → 課稅所得 300,000；稅率 20% → 應納 60,000
-        var data = assembly.assembleCit("12345678", "測試公司", 2026,
+        var data = assembly.assembleCit("22099131", "測試公司", 2026,
                 MoneyUtil.toMinor("20000"), MoneyUtil.toMinor("50000"), MoneyUtil.toMinor("70000"));
         assertEquals(MoneyUtil.toMinor("400000"), data.bookNetIncomeMinor());
         assertEquals(MoneyUtil.toMinor("300000"), data.taxableIncomeMinor());
@@ -195,10 +204,10 @@ public class TaxExportAssemblyTest {
     @DisplayName("C1: 營所稅組裝驗證（負調整項拒絕；帳面虧損拒絕並提示）")
     void assembleCitValidation() throws Exception {
         assertThrows(BusinessException.class, () -> assembly.assembleCit(
-                "12345678", "測試公司", 2026, -1L, 0L, 0L));
+                "22099131", "測試公司", 2026, -1L, 0L, 0L));
         post("2026-04-10", entry("5201", "600000", "0"), entry("1101", "0", "600000"));
         BusinessException e = assertThrows(BusinessException.class, () -> assembly.assembleCit(
-                "12345678", "測試公司", 2026, 0L, 0L, 0L));
+                "22099131", "測試公司", 2026, 0L, 0L, 0L));
         assertTrue(e.getMessage().contains("INTERNAL_ESTIMATE_ONLY"));
     }
 
@@ -206,7 +215,7 @@ public class TaxExportAssemblyTest {
     @DisplayName("C1: 組裝後匯出檔含 INTERNAL_ESTIMATE_ONLY 與非申報本身警語")
     void exportedFileContainsPositioning(@TempDir Path tempDir) throws Exception {
         postSale("2026-03-10", "1000000", "50000");
-        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
         Path target = tempDir.resolve("vat401-11502.csv");
         exportService.exportVat401CsvToFile(data, target);
         String content = Files.readString(target, StandardCharsets.UTF_8);
@@ -216,7 +225,7 @@ public class TaxExportAssemblyTest {
         assertFalse(content.contains("直接申報"));
         // 扣繳／營所稅匯出同樣帶警語（檔頭定位文字共用）
         assertTrue(exportService.exportCitCsv(assembly.assembleCit(
-                "12345678", "測試公司", 2026, 0L, 0L, 0L)).contains("INTERNAL_ESTIMATE_ONLY"));
+                "22099131", "測試公司", 2026, 0L, 0L, 0L)).contains("INTERNAL_ESTIMATE_ONLY"));
     }
 
     @Test
@@ -228,17 +237,67 @@ public class TaxExportAssemblyTest {
         post("2026-04-30", entry("2126", "50000", "0"), entry("1142", "0", "30000"),
                 entry("2127", "0", "20000"));
         BusinessException be = assertThrows(BusinessException.class,
-                () -> assembly.assembleVat401("12345678", "測試商行", 115, 2));
+                () -> assembly.assembleVat401("22099131", "測試商行", 115, 2));
         assertTrue(be.getMessage().contains("已偵測到營業稅結轉分錄"), be.getMessage());
         assertTrue(be.getMessage().contains("結轉前匯出"), be.getMessage());
 
         // 紅字沖銷結轉（反向分錄）後淨結轉額歸零，可正常組裝且數字正確
         post("2026-04-30", entry("1142", "30000", "0"), entry("2127", "20000", "0"),
                 entry("2126", "0", "50000"));
-        var data = assembly.assembleVat401("12345678", "測試商行", 115, 2);
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
         assertEquals(MoneyUtil.toMinor("50000"), data.outputVatMinor());
         assertEquals(MoneyUtil.toMinor("30000"), data.deductibleInputVatMinor());
         assertEquals(MoneyUtil.toMinor("20000"), data.taxPayableMinor());
+        assertTrue(data.warnings().isEmpty(),
+                "逐張偵測到結轉但已沖銷歸零者不附彙總警告：" + data.warnings());
+    }
+
+    @Test
+    @DisplayName("N4: 結轉拆多張登打逐張偵測不到時，期間彙總附警告不拒絕，匯出檔同步提示")
+    void assembleVat401SplitSettlementWarning() throws Exception {
+        postSale("2026-03-10", "1000000", "50000");
+        postPurchase("2026-04-15", "600000", "30000");
+        // 結轉拆三張經 2121 中轉，每張都不含完整結轉組合：
+        // 借2126／貸2121、借2121／貸1142、借2121／貸2127
+        post("2026-04-30", entry("2126", "50000", "0"), entry("2121", "0", "50000"));
+        post("2026-04-30", entry("2121", "30000", "0"), entry("1142", "0", "30000"));
+        post("2026-04-30", entry("2121", "20000", "0"), entry("2127", "0", "20000"));
+
+        // 不拒絕組裝，但附警告；數字已反映結轉（銷項／進項淨額歸零）
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
+        assertEquals(0L, data.outputVatMinor());
+        assertEquals(0L, data.deductibleInputVatMinor());
+        assertEquals(1, data.warnings().size(), data.warnings().toString());
+        String warning = data.warnings().get(0);
+        assertTrue(warning.contains("疑似營業稅結轉已拆分登打"), warning);
+        assertTrue(warning.contains("人工核對"), warning);
+        assertTrue(warning.contains("2126"), warning);
+        assertTrue(warning.contains("1142"), warning);
+        assertTrue(warning.contains("2127"), warning);
+        // 匯出檔定位文字同步含警告
+        String csv = exportService.exportVat401Csv(data);
+        assertTrue(csv.contains("警告："), csv);
+        assertTrue(csv.contains("疑似營業稅結轉已拆分登打"), csv);
+        assertTrue(csv.contains("INTERNAL_ESTIMATE_ONLY"), csv);
+    }
+
+    @Test
+    @DisplayName("N4: 同期間銷貨退回＋進貨退回屬彙總誤判面，附警告但不拒絕組裝")
+    void assembleVat401ReturnsTriggerAggregateWarningOnly() throws Exception {
+        postSale("2026-03-10", "1000000", "50000");
+        postPurchase("2026-04-15", "600000", "30000");
+        // 銷貨退回：借4101、借2126、貸1122；進貨退回：借2121、貸1201、貸1142
+        post("2026-04-20", entry("4101", "100000", "0"), entry("2126", "5000", "0"),
+                entry("1122", "0", "105000"));
+        post("2026-04-21", entry("2121", "33000", "0"), entry("1201", "0", "30000"),
+                entry("1142", "0", "3000"));
+
+        var data = assembly.assembleVat401("22099131", "測試商行", 115, 2);
+        assertEquals(MoneyUtil.toMinor("45000"), data.outputVatMinor());
+        assertEquals(MoneyUtil.toMinor("27000"), data.deductibleInputVatMinor());
+        assertEquals(1, data.warnings().size(),
+                "退回並存為已知誤判面，應附警告供人工核對：" + data.warnings());
+        assertTrue(data.warnings().get(0).contains("人工核對"), data.warnings().get(0));
     }
 
     @Test
@@ -249,7 +308,7 @@ public class TaxExportAssemblyTest {
                 + "\n"
                 + "陳大華|B223456789|PROFESSIONAL|2026-03-15|50000|5000\n"
                 + "林小美|C323456789|SALARY|2026-03-31|40000|2000\n";
-        var rows = assembly.assembleWithholding("12345678", "測試商行", input);
+        var rows = assembly.assembleWithholding("22099131", "測試商行", input);
         assertEquals(3, rows.size());
         assertEquals("RENT", rows.get(0).incomeCategory());
         assertEquals(MoneyUtil.toMinor("30000"), rows.get(0).grossMinor());
@@ -262,7 +321,7 @@ public class TaxExportAssemblyTest {
         assertTrue(csv.contains("合計（3 筆）"));
         assertTrue(csv.contains("INTERNAL_ESTIMATE_ONLY"));
         // 單行輸入即單筆（相容既有單筆人工輸入）
-        assertEquals(1, assembly.assembleWithholding("12345678", "測試商行",
+        assertEquals(1, assembly.assembleWithholding("22099131", "測試商行",
                 "王小明|A123456789|RENT|2026-03-01|30000|3000").size());
     }
 
@@ -272,34 +331,48 @@ public class TaxExportAssemblyTest {
         String okLine = "王小明|A123456789|RENT|2026-03-01|30000|3000";
         // 第 2 行日期格式錯誤
         BusinessException ex = assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行",
+                assembly.assembleWithholding("22099131", "測試商行",
                         okLine + "\n陳大華|B223456789|RENT|2026/03/15|50000|5000"));
         assertTrue(ex.getMessage().contains("第 2 行"), ex.getMessage());
         // 第 2 行欄位數不符
         ex = assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行", okLine + "\n陳大華|B223456789|RENT"));
+                assembly.assembleWithholding("22099131", "測試商行", okLine + "\n陳大華|B223456789|RENT"));
         assertTrue(ex.getMessage().contains("第 2 行"), ex.getMessage());
         // 金額空白不視為 0
         ex = assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行",
+                assembly.assembleWithholding("22099131", "測試商行",
                         "王小明|A123456789|RENT|2026-03-01||3000"));
         assertTrue(ex.getMessage().contains("第 1 行"), ex.getMessage());
         // 第 3 筆扣繳稅額大於給付總額（逐筆驗證）
         ex = assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行",
+                assembly.assembleWithholding("22099131", "測試商行",
                         okLine + "\n陳大華|B223456789|RENT|2026-03-15|50000|5000"
                                 + "\n林小美|C323456789|RENT|2026-03-31|3000|3001"));
         assertTrue(ex.getMessage().contains("第 3 筆"), ex.getMessage());
         // 表頭統編格式錯誤、空輸入、僅說明行
         assertThrows(BusinessException.class, () ->
                 assembly.assembleWithholding("123", "測試商行", okLine));
+        // N1：扣繳單位統編檢查碼不通過，拒絕並指出該統編
+        ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行", okLine));
+        assertTrue(ex.getMessage().contains("扣繳單位統一編號未通過檢查碼"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("12345678"), ex.getMessage());
+        // N1：所得人欄位為 8 碼統編且檢查碼不通過，逐筆拒絕指出第幾筆
+        ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("22099131", "測試商行",
+                        okLine + "\n某公司|12345678|RENT|2026-03-15|50000|5000"));
+        assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("所得人統一編號未通過檢查碼"), ex.getMessage());
+        // 所得人統編檢查碼通過者可組裝
+        assertEquals(1, assembly.assembleWithholding("22099131", "測試商行",
+                "某公司|04595257|RENT|2026-03-15|50000|5000").size());
         assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行", "  "));
+                assembly.assembleWithholding("22099131", "測試商行", "  "));
         assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行", "# 僅說明\n"));
+                assembly.assembleWithholding("22099131", "測試商行", "# 僅說明\n"));
         // M2：未知所得類別（白名單外）整批拒絕並指出第幾筆
         ex = assertThrows(BusinessException.class, () ->
-                assembly.assembleWithholding("12345678", "測試商行",
+                assembly.assembleWithholding("22099131", "測試商行",
                         okLine + "\n陳大華|B223456789|LOTTERY|2026-03-15|50000|5000"));
         assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
         assertTrue(ex.getMessage().contains("白名單"), ex.getMessage());

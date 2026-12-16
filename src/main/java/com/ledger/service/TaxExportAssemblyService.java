@@ -50,6 +50,21 @@ import java.util.regex.Pattern;
  * 明確提示（應於結轉前匯出或先沖銷結轉），不靜默給偏低數字。
  * 期間淨額為負（沖銷大於原額等）時亦拒絕組裝並提示核對，不靜默截斷為 0。</p>
  *
+ * <p>結轉拆分彙總偵測（N4）：結轉拆成多張、每張都不含完整組合時逐張
+ * 偵測不到，故另以期間彙總判斷——期間內已過帳分錄中結轉方向變動
+ * （2126 借方、1142 貸方、2127 貸方；正常銷貨／進貨／繳納應付營業稅
+ * 為反方向：2126 貸方、1142 借方、2127 借方）出現兩項以上，且逐張
+ * 偵測未觸發拒絕、亦非逐張偵測到結轉但已被紅字沖銷淨額歸零者，
+ * 視為疑似已結轉拆分登打，組裝結果附警告（{@code Vat401Data.warnings}，
+ * 含三科目結轉方向變動與期間淨額）提示人工核對，<b>不直接拒絕</b>
+ * （避免正常分錄誤判阻擋）；UI 匯出摘要與匯出檔定位文字同步提示。
+ * 誤判面：同期間同時有銷貨退回（借 2126）與進貨退回（貸 1142）、或
+ * 更正分錄與應付營業稅提列並存者會附警告，人工核對確認非結轉即可
+ * 照常使用組裝數字。漏判面：結轉僅一腿落在期間內（其餘腿在期間外
+ * 或經其他科目且方向不屬上述三項）、或結轉方向變動僅一項者偵測
+ * 不到，仍須人工核對；1143 留抵結轉腿不在彙總三科目內，僅靠
+ * 2126／1142 兩腿判斷。</p>
+ *
  * <p>扣繳多筆（L3）：所得人資料帳上無來源，維持人工輸入，改為多筆
  * 清單組裝（{@link #assembleWithholding(String, String, String)}：
  * 文字區逐行、{@code |} 分隔六欄），逐行解析、逐筆驗證，任一行／
@@ -58,6 +73,12 @@ import java.util.regex.Pattern;
  * {@link TaxExportService#validateWithholdingRows} 強制；匯出與總額核對見
  * {@link TaxExportService}。格式自訂、{@code INTERNAL_ESTIMATE_ONLY}，
  * 不發明財政部格式。</p>
+ *
+ * <p>統一編號（N1）：帳上設定存 system_meta {@code company_tax_id}
+ * （CHECKER 於系統設定維護並寫審計，見 VoucherService），UI 預填至
+ * 稅務匯出欄位且可修改；未設定維持人工輸入，不發明統編值。組裝共同
+ * 路徑（401／營所稅／扣繳表頭）驗 8 碼格式＋檢查碼，未通過逐項拒絕
+ * 並指出是哪一個統編。</p>
  *
  * <p>營所稅結算欄位對應：帳面淨利＝課稅年度內 REVENUE 貸方淨額 −
  * EXPENSE 借方淨額（排除年結結轉）；不可扣抵費用／免稅所得／虧損扣抵
@@ -101,7 +122,7 @@ public class TaxExportAssemblyService {
     /**
      * 組裝一期 401 資料（唯讀彙總已過帳傳票）。
      *
-     * @param gui             營業人統一編號（8 碼數字；帳上無此設定，人工輸入）
+     * @param gui             營業人統一編號（8 碼數字且檢查碼須通過；UI 預填 system_meta company_tax_id，可修改，未設定時人工輸入）
      * @param companyName     營業人名稱（UI 預填 system_meta company_name，可修改）
      * @param rocYear         申報民國年
      * @param biMonthlyPeriod 申報期別（雙月，1–6）
@@ -111,7 +132,7 @@ public class TaxExportAssemblyService {
         LocalDate start = biMonthlyPeriodStart(rocYear, biMonthlyPeriod);
         LocalDate end = biMonthlyPeriodEndExclusive(rocYear, biMonthlyPeriod);
         try (Connection conn = DbManager.get()) {
-            requireNoVatSettlementInPeriod(conn, start, end);
+            SettlementCheck settlement = checkVatSettlementInPeriod(conn, start, end);
             long sales = netCredit(conn,
                     "a.type = 'REVENUE' AND (a.code LIKE '41%' OR a.code LIKE '42%')", start, end);
             long outputVat = netCredit(conn, "a.code = '2126'", start, end);
@@ -126,9 +147,12 @@ public class TaxExportAssemblyService {
             requireNonNegative(inputVat, "可扣抵進項稅額（1142 借方淨額）");
 
             var period = complianceService.calculatePeriodVatPayable(outputVat, inputVat, priorCredit);
+            // N4：逐張偵測未拒絕時，再做期間彙總拆分偵測，疑似者附警告不拒絕
+            List<String> warnings = splitSettlementWarning(conn, start, end, settlement)
+                    .map(List::of).orElse(List.of());
             return new Vat401Data(gui.trim(), companyName.trim(), rocYear, biMonthlyPeriod,
                     sales, outputVat, inputVat, priorCredit,
-                    period.taxPayableMinor(), period.nextCarryforwardCreditMinor());
+                    period.taxPayableMinor(), period.nextCarryforwardCreditMinor(), warnings);
         } catch (SQLException e) {
             throw new BusinessException("組裝 401 資料失敗: " + e.getMessage(), e);
         }
@@ -137,7 +161,7 @@ public class TaxExportAssemblyService {
     /**
      * 組裝一年度營所稅結算資料（帳面淨利唯讀彙總，調整項人工輸入）。
      *
-     * @param gui                        營利事業統一編號（8 碼數字；人工輸入）
+     * @param gui                        營利事業統一編號（8 碼數字且檢查碼須通過；UI 預填 company_tax_id，可修改）
      * @param companyName                營利事業名稱
      * @param taxYear                    課稅年度（西元）
      * @param nonDeductibleExpenseMinor  加：不可扣抵費用（分，人工輸入，≥0）
@@ -196,7 +220,7 @@ public class TaxExportAssemblyService {
      * 逐筆驗證（必填、金額不可為負、扣繳稅額不得大於給付總額等），
      * 指出第幾筆。任一錯誤整批拒絕，不產生部分清單。</p>
      *
-     * @param payerGui   扣繳單位統一編號（8 碼數字，人工輸入）
+     * @param payerGui   扣繳單位統一編號（8 碼數字且檢查碼須通過；UI 預填 company_tax_id，可修改）
      * @param payerName  扣繳單位名稱
      * @param multiLineInput 多行文字（每行一筆，格式如上）
      */
@@ -261,10 +285,15 @@ public class TaxExportAssemblyService {
      *
      * <p>誤判面：同一張傳票同時含結轉型組合但實際為互不相關分錄合併登打者，
      * 會被誤判為結轉而拒絕（fail-closed，拆分傳票即可）；結轉拆成多張、
-     * 每張都不含完整組合者偵測不到，仍須人工核對。僅偵測期間內傳票：
+     * 每張都不含完整組合者逐張偵測不到，另由 N4 期間彙總偵測附警告
+     * 提示人工核對（不拒絕）。僅偵測期間內傳票：
      * 前期結轉（期初以前）不影響本期組裝，上期留抵公式本就涵蓋。</p>
      */
-    private void requireNoVatSettlementInPeriod(Connection conn, LocalDate start, LocalDate end)
+    /** 逐張結轉偵測結果（淨結轉額、結轉／沖銷總額、結轉傳票編號）。 */
+    private record SettlementCheck(long netSettlement, long settleGross, long reversalGross,
+                                   List<String> settlementVouchers) {}
+
+    private SettlementCheck checkVatSettlementInPeriod(Connection conn, LocalDate start, LocalDate end)
             throws SQLException {
         String sql = "SELECT v.voucher_no, a.code, "
                 + "SUM(e.debit_minor) AS dr, SUM(e.credit_minor) AS cr "
@@ -294,6 +323,8 @@ public class TaxExportAssemblyService {
             }
         }
         long netSettlement = 0;
+        long settleGross = 0;
+        long reversalGross = 0;
         java.util.List<String> settlementVouchers = new java.util.ArrayList<>();
         for (var entry : byVoucher.entrySet()) {
             long[] x = entry.getValue();
@@ -306,6 +337,8 @@ public class TaxExportAssemblyService {
             if (settle > 0) {
                 settlementVouchers.add(entry.getKey());
             }
+            settleGross += settle;
+            reversalGross += reversal;
             netSettlement += settle - reversal;
         }
         if (netSettlement > 0) {
@@ -314,6 +347,65 @@ public class TaxExportAssemblyService {
                     + " 分），結轉已反映於 2126／1142 期間淨額，組裝數字將偏低；"
                     + "請於結轉前匯出，或先紅字沖銷結轉分錄後再組裝（INTERNAL_ESTIMATE_ONLY）");
         }
+        return new SettlementCheck(netSettlement, settleGross, reversalGross,
+                List.copyOf(settlementVouchers));
+    }
+
+    /**
+     * 結轉拆分期間彙總偵測（N4）：逐張偵測未觸發拒絕時，以期間內
+     * 2126／1142／2127 已過帳分錄的借貸總額與淨變動判斷疑似已結轉。
+     *
+     * <p>判定口徑：結轉方向變動三項——2126 借方總額、1142 貸方總額、
+     * 2127 貸方總額（正常銷貨為 2126 貸方、進貨為 1142 借方、繳納
+     * 應付營業稅為 2127 借方，皆為反方向）——出現兩項以上（金額
+     * 大於 0）即視為彙總型態成立，附警告提示人工核對，不拒絕組裝。
+     * 逐張偵測已發現結轉但紅字沖銷後淨額歸零（settleGross 大於 0 且
+     * netSettlement 不大於 0）者為已知結轉已沖銷，不再附警告，避免
+     * 沖銷後正常組裝被噪音警告干擾。警告訊息含三科目結轉方向變動與
+     * 期間淨額（2126 貸方淨額、1142 借方淨額、2127 貸方淨額，分），
+     * 供人工核對。誤判／漏判面見類別說明。</p>
+     */
+    private java.util.Optional<String> splitSettlementWarning(
+            Connection conn, LocalDate start, LocalDate end, SettlementCheck settlement)
+            throws SQLException {
+        if (settlement.settleGross() > 0 && settlement.netSettlement() <= 0) {
+            return java.util.Optional.empty();
+        }
+        String sql = "SELECT a.code, SUM(e.debit_minor) AS dr, SUM(e.credit_minor) AS cr "
+                + "FROM voucher_entries e "
+                + "JOIN vouchers v ON v.id = e.voucher_id "
+                + "JOIN accounts a ON a.id = e.account_id "
+                + "WHERE " + POSTED_FILTER
+                + "AND a.code IN ('1142', '2126', '2127') "
+                + "AND v.voucher_date >= ? AND v.voucher_date < ? "
+                + "GROUP BY a.code";
+        long dr1142 = 0, cr1142 = 0, dr2126 = 0, cr2126 = 0, dr2127 = 0, cr2127 = 0;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, start.toString());
+            ps.setString(2, end.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    switch (rs.getString(1)) {
+                        case "1142" -> { dr1142 = rs.getLong("dr"); cr1142 = rs.getLong("cr"); }
+                        case "2126" -> { dr2126 = rs.getLong("dr"); cr2126 = rs.getLong("cr"); }
+                        default -> { dr2127 = rs.getLong("dr"); cr2127 = rs.getLong("cr"); }
+                    }
+                }
+            }
+        }
+        int legs = (dr2126 > 0 ? 1 : 0) + (cr1142 > 0 ? 1 : 0) + (cr2127 > 0 ? 1 : 0);
+        if (legs < 2) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(
+                "期間彙總偵測疑似營業稅結轉已拆分登打（逐張偵測未觸發）：期間內結轉方向變動 "
+                + "2126 借方 " + dr2126 + " 分、1142 貸方 " + cr1142 + " 分、2127 貸方 "
+                + cr2127 + " 分；期間淨額 2126 貸方淨額 " + (cr2126 - dr2126)
+                + " 分、1142 借方淨額 " + (dr1142 - cr1142) + " 分、2127 貸方淨額 "
+                + (cr2127 - dr2127) + " 分。組裝數字可能因已結轉而偏低，請人工核對"
+                + "是否已做營業稅結轉；如已結轉請於結轉前匯出，或先紅字沖銷結轉分錄後"
+                + "再組裝；確認非結轉（如銷貨／進貨退回）者可照常使用"
+                + "（INTERNAL_ESTIMATE_ONLY）");
     }
 
     /**
@@ -351,9 +443,20 @@ public class TaxExportAssemblyService {
         }
     }
 
-    private static void requireGuiAndName(String gui, String companyName, String label) {
+    /**
+     * 組裝共同路徑的統編／名稱驗證（N1）：401／營所稅／扣繳表頭共用。
+     * 統編除 8 碼數字格式外，另以
+     * {@link TaiwanTaxComplianceService#isValidGuiNumber} 驗檢查碼；
+     * 未通過逐項拒絕，訊息指出是哪一個統編（label＋原值）。扣繳所得人
+     * 統編（8 碼數字者）另於 {@link TaxExportService#validateWithholdingRows}
+     * 逐筆驗檢查碼。
+     */
+    private void requireGuiAndName(String gui, String companyName, String label) {
         if (gui == null || !GUI_PATTERN.matcher(gui.trim()).matches()) {
             throw new BusinessException(label + "統一編號格式無效（須為 8 碼數字）: " + gui);
+        }
+        if (!complianceService.isValidGuiNumber(gui.trim())) {
+            throw new BusinessException(label + "統一編號未通過檢查碼驗證: " + gui.trim());
         }
         if (companyName == null || companyName.isBlank()) {
             throw new BusinessException(label + "名稱不可為空（請先於系統設定填寫商業名稱，或於匯出欄位輸入）");

@@ -643,9 +643,17 @@ public class BackupService {
     /**
      * 復原演練：將備份還原到暫存資料庫、執行 {@code PRAGMA integrity_check}、
      * 記錄結果到 {@code restore_drill_records}，刪除暫存庫。絕不動現行庫。
-     * 僅 CHECKER 可執行。驗證失敗（checksum 不符、解密失敗、完整性未通過）
-     * 時回傳 {@code passed=false} 的結果並寫入 FAIL 紀錄，不拋例外；
-     * 僅前置條件不成立（檔案不存在、權限不足）時拋例外。
+     * 僅 CHECKER 可執行。驗證失敗（checksum 不符、解密失敗、完整性未通過、
+     * N3 業務內容檢查不符）時回傳 {@code passed=false} 的結果並寫入
+     * FAIL 紀錄，不拋例外；僅前置條件不成立（檔案不存在、權限不足）
+     * 時拋例外。
+     *
+     * <p>業務內容檢查（N3，暫存庫連線上唯讀執行，不動現行帳套）：
+     * 已過帳傳票逐張借貸平衡（借方合計＝貸方合計且分錄筆數大於 0）、
+     * 審計雜湊鏈驗證（{@link AuditDao#verifyAuditChain(Connection)}
+     * 連線版；舊庫缺雜湊欄位時該方法僅對暫存副本補欄）、傳票／已過帳
+     * 傳票／分錄筆數記入演練 notes。任一不符演練記 FAIL 並在 notes
+     * 指出原因（不平衡傳票編號、雜湊鏈損壞列），不拋例外給呼叫端。</p>
      */
     public RestoreDrillResult runRestoreDrill(Path backupFile, String operator) throws IOException {
         String normOp = SessionContext.resolveOperator(operator);
@@ -688,8 +696,14 @@ public class BackupService {
                 }
                 String schemaVer = readMetaValue(conn, "schema_version");
                 String clientId = readClientIdFromDbFile(drillDb);
+                // N3：業務內容唯讀檢查（暫存庫連線，不動現行帳套）：
+                // 已過帳傳票借貸平衡、審計雜湊鏈、傳票／分錄筆數。
+                // 任一不符拋 IOException 帶完整 detail，外層記 FAIL
+                // 並於 notes 指出原因（維持現行回傳慣例，不另拋例外）。
+                String businessDetail = drillBusinessCheck(conn);
                 detail = "integrity_check=ok; schema_version=" + (schemaVer == null ? "?" : schemaVer)
-                        + "; client_id=" + (clientId == null ? "?" : clientId);
+                        + "; client_id=" + (clientId == null ? "?" : clientId)
+                        + "; " + businessDetail;
             }
             passed = true;
             notes = (encrypted ? "encrypted=AES-256-GCM" : "encrypted=false(legacy plaintext)")
@@ -711,6 +725,78 @@ public class BackupService {
                 "File: " + backupFile.getFileName(),
                 (passed ? "PASS" : "FAIL") + "; " + notes);
         return new RestoreDrillResult(passed, backupId, notes);
+    }
+
+    /**
+     * 演練業務內容檢查（N3）：於暫存庫連線上唯讀查詢（不寫入暫存庫、
+     * 不動現行帳套；{@link AuditDao#verifyAuditChain(Connection)} 對
+     * 缺雜湊欄位的舊庫僅在暫存副本補欄）。回傳記入 notes 的 detail；
+     * 任一不符拋 {@link IOException}，訊息含完整 detail 與原因，
+     * 由 {@link #runRestoreDrill} 外層記 FAIL（維持現行回傳慣例）。
+     */
+    private String drillBusinessCheck(Connection conn) throws SQLException, IOException {
+        long voucherCount = queryCount(conn, "SELECT COUNT(*) FROM vouchers");
+        long postedCount = queryCount(conn,
+                "SELECT COUNT(*) FROM vouchers WHERE status = 'POSTED'");
+        long entryCount = queryCount(conn, "SELECT COUNT(*) FROM voucher_entries");
+
+        // 已過帳傳票逐張借貸平衡（分錄筆數須大於 0，借貸合計須相等）
+        List<String> unbalanced = new ArrayList<>();
+        String balanceSql = "SELECT v.voucher_no, COUNT(e.id) AS entry_cnt, "
+                + "COALESCE(SUM(e.debit_minor), 0) AS debit_sum, "
+                + "COALESCE(SUM(e.credit_minor), 0) AS credit_sum "
+                + "FROM vouchers v LEFT JOIN voucher_entries e ON e.voucher_id = v.id "
+                + "WHERE v.status = 'POSTED' GROUP BY v.id, v.voucher_no ORDER BY v.id";
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(balanceSql)) {
+            while (rs.next()) {
+                long cnt = rs.getLong("entry_cnt");
+                long debit = rs.getLong("debit_sum");
+                long credit = rs.getLong("credit_sum");
+                if (cnt == 0 || debit != credit) {
+                    unbalanced.add(rs.getString("voucher_no")
+                            + "(entries=" + cnt + ",debit=" + debit + ",credit=" + credit + ")");
+                }
+            }
+        }
+
+        AuditDao.ChainVerification chain = auditDao.verifyAuditChain(conn);
+
+        List<String> problems = new ArrayList<>();
+        if (!unbalanced.isEmpty()) {
+            problems.add("posted_balance=FAIL unbalanced_posted_vouchers="
+                    + unbalanced.size() + " " + truncateList(unbalanced, 10));
+        }
+        if (!chain.valid()) {
+            problems.add("audit_chain=FAIL broken_ids=" + truncateList(
+                    chain.brokenIds().stream().map(String::valueOf).toList(), 10)
+                    + " " + truncateList(chain.problems(), 5));
+        }
+        String detail = "vouchers=" + voucherCount
+                + "; posted_vouchers=" + postedCount
+                + "; entries=" + entryCount
+                + "; posted_balance=" + (unbalanced.isEmpty() ? "ok" : "FAIL")
+                + "; audit_chain=" + (chain.valid() ? "ok" : "FAIL");
+        if (!problems.isEmpty()) {
+            throw new IOException(detail + "; business_check=FAIL: "
+                    + String.join("; ", problems));
+        }
+        return detail + "; business_check=ok";
+    }
+
+    private static long queryCount(Connection conn, String sql) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            return rs.next() ? rs.getLong(1) : 0L;
+        }
+    }
+
+    /** notes 清單截斷（避免損壞列過多時 notes 無界膨脹；總數另行記載）。 */
+    private static String truncateList(List<String> items, int max) {
+        if (items.size() <= max) {
+            return items.toString();
+        }
+        return items.subList(0, max) + "…(共 " + items.size() + " 項)";
     }
 
     private void recordDrill(String operator, Long backupId, boolean passed, String notes) {

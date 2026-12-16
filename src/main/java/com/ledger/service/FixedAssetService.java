@@ -1023,9 +1023,17 @@ throw new BusinessException("查詢用量歷史失敗: " + e.getMessage(), e);
  * 重建新草稿，呼叫端依新用量重新提列。連結傳票已非草稿時不重複
  * 處理：已作廢（VOID）跳過；已過帳且未沖銷維持上述拒絕（須先紅字
  * 沖銷），已過帳且已被已過帳紅字沖銷沖銷者跳過。連結傳票不存在或
- * 狀態異常視為資料不一致，fail-closed 拒絕更正、整體回滾。未連結
- * 原用量列的其他草稿不在連動範圍（見文件已知限制）。
- * 審計寫入 USAGE_VOID_CORRECT 一筆，並記載連結傳票與連動作廢結果。</p>
+ * 狀態異常視為資料不一致，fail-closed 拒絕更正、整體回滾。</p>
+ *
+ * <p>連動範圍補齊（Batch N2）：未連結原用量列、但同資產同月、摘要含
+ * 完整資產編號標籤「（資產編號：&lt;code&gt;）」且含「折舊」的未過帳
+ * （DRAFT）折舊草稿（每月折舊與追補／迴轉折舊皆然；完整標籤比對
+ * 避免 FA-001 誤傷 FA-0010，摘要含「攤銷」者不含「折舊」故不誤傷），
+ * 同交易一併作廢，逐張走既有作廢路徑寫 VOID 審計並註明用量更正
+ * 連動；已過帳者不動（維持先紅字沖銷；同月每月折舊已過帳時上方已
+ * 拒絕更正），已作廢者不重複處理，不自動重建。審計寫入
+ * USAGE_VOID_CORRECT 一筆，並記載連結傳票、連動作廢結果與額外
+ * 連動作廢草稿 ID 清單。</p>
  *
  * @return 更正後的新用量列（ACTIVE）
  */
@@ -1127,6 +1135,43 @@ voucherService.voidDraft(conn, linkedVoucherId,
 normOp);
 linkedDraftVoided = true;
 }
+// N2：同資產同月、摘要含完整資產編號標籤且含「折舊」的其他未過帳
+// 折舊草稿（未連結原用量列者，如第二次提列／通用調整路徑草稿），
+// 同交易逐張一併作廢並寫 VOID 審計註明用量更正連動；已過帳／已作廢
+// 者不在查詢範圍（不動、不重複處理），不自動重建。完整標籤比對
+// （（資產編號：<code>））避免 FA-001 誤傷 FA-0010。
+java.util.List<Long> additionalVoidedDraftIds = new java.util.ArrayList<>();
+String labelPattern = "%" + AdjustmentService.ASSET_CODE_LABEL_PREFIX
++ escapeLike(code) + AdjustmentService.ASSET_CODE_LABEL_SUFFIX + "%";
+try (PreparedStatement ps = conn.prepareStatement(
+"SELECT id FROM vouchers WHERE status = 'DRAFT' "
++ "AND substr(voucher_date, 1, 7) = ? "
++ "AND summary LIKE ? ESCAPE '\\' "
++ "AND summary LIKE '%折舊%' "
++ (linkedVoucherId != null ? "AND id <> ? " : "")
++ "ORDER BY id")) {
+int idx = 1;
+ps.setString(idx++, period);
+ps.setString(idx++, labelPattern);
+if (linkedVoucherId != null) {
+ps.setLong(idx, linkedVoucherId);
+}
+try (ResultSet rs = ps.executeQuery()) {
+while (rs.next()) {
+additionalVoidedDraftIds.add(rs.getLong(1));
+}
+}
+}
+for (Long draftId : additionalVoidedDraftIds) {
+voucherService.voidDraft(conn, draftId,
+"用量作廢更正連動：資產 " + code + " " + period + " 用量由 "
++ original.usage().stripTrailingZeros().toPlainString()
++ " 更正為 " + newUsage.stripTrailingZeros().toPlainString()
++ "（更正理由：" + reason.trim()
++ "），同資產同月未連結原用量列的折舊草稿金額可能按舊用量，"
++ "一併作廢；不自動重建新草稿，請依新用量重新提列",
+normOp);
+}
 auditDao.log(conn, "USAGE_VOID_CORRECT", "depreciation_usage_history", newId, normOp,
 "assetCode=" + code + "; period=" + period
 + "; usage=" + original.usage().stripTrailingZeros().toPlainString(),
@@ -1136,7 +1181,9 @@ auditDao.log(conn, "USAGE_VOID_CORRECT", "depreciation_usage_history", newId, no
 + "; linkedVoucherId=" + (linkedVoucherId == null ? "" : linkedVoucherId)
 + "; linkedVoucherStatusBefore="
 + (linkedStatusBefore == null ? "" : linkedStatusBefore)
-+ "; linkedDraftVoided=" + linkedDraftVoided);
++ "; linkedDraftVoided=" + linkedDraftVoided
++ "; additionalVoidedDraftCount=" + additionalVoidedDraftIds.size()
++ "; additionalVoidedDraftIds=" + additionalVoidedDraftIds);
 AdjustmentService.DepreciationUsage created =
 AdjustmentService.findDepreciationUsage(conn, code, period);
 conn.commit();
@@ -1165,6 +1212,11 @@ try (ResultSet rs = ps.executeQuery()) {
 return rs.next() ? rs.getString(1) : null;
 }
 }
+}
+
+/** 將 LIKE 萬用字元（%／_）與跳脫字元本身跳脫（ESCAPE '\'），供摘要完整標籤比對使用（N2）。 */
+private static String escapeLike(String value) {
+return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
 }
 
 /** 該傳票是否已被已過帳的紅字沖銷傳票沖銷（reversed_id 連結）。 */

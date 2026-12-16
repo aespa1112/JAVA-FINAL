@@ -153,10 +153,10 @@
         <Tab text="稅務匯出">
             <VBox spacing="8" style="-fx-padding: 8px;">
                 <Label wrapText="true"
-                       text="定位：本頁產生供外部官方申報系統使用的資料檔，非申報本身；格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY），不宣稱可直接申報。401 與營所稅帳面數字由已過帳傳票自動組裝；統一編號帳上無設定、扣繳所得人資料與營所稅調整項無帳上來源，須人工輸入。"/>
+                       text="定位：本頁產生供外部官方申報系統使用的資料檔，非申報本身；格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY），不宣稱可直接申報。401 與營所稅帳面數字由已過帳傳票自動組裝；統一編號預填系統設定（company_tax_id，可修改，未設定維持人工輸入）且須通過檢查碼驗證，扣繳所得人資料與營所稅調整項無帳上來源，須人工輸入。401 組裝另做結轉偵測：逐張結轉組合拒絕組裝，拆分登打疑似者附警告提示人工核對（不拒絕）。"/>
                 <HBox spacing="10" alignment="CENTER_LEFT">
                     <Label text="統一編號:"/>
-                    <TextField fx:id="taxGuiField" promptText="8 碼數字（人工輸入）" prefWidth="160"/>
+                    <TextField fx:id="taxGuiField" promptText="8 碼數字（預填系統設定，可修改）" prefWidth="160"/>
                     <Label text="營業人／公司名稱:"/>
                     <TextField fx:id="taxCompanyField" promptText="預填系統設定商業名稱" prefWidth="260"/>
                 </HBox>
