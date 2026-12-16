@@ -90,6 +90,18 @@ import javax.crypto.spec.SecretKeySpec;
  *       保留最近 {@link #SAFETY_PRE_RESTORE_RETENTION_COUNT} 份，逾此
  *       覆寫（fsync）刪除並寫審計；清理失敗不中斷還原、僅記錄警告。
  *       只清理符合命名模式的一般檔案，符號連結不跟隨、不刪除目標。</li>
+ *   <li><b>銷毀前備份保存政策（O 批，不升 schema）</b>：銷毀執行前備份
+ *       於 {@code system_meta} 標記與銷毀批次的關聯（批次、備份路徑與
+ *       SHA-256、執行時間、刪除狀態），排程份數修剪跳過標記者且不計入
+ *       保留份數；O 批前既有批次／證明所指備份亦視為標記者（legacy
+ *       推導）。銷毀執行滿 {@link #PRE_DESTRUCTION_BACKUP_RETENTION_DAYS}
+ *       天且其後已有一份成功備份（銷毀後狀態）時，於排程備份成功後或
+ *       銷毀執行後自動覆寫（fsync）刪除（含 sidecar 與異地副本）並寫
+ *       審計；到期前 CHECKER 可填理由提前刪除。備份只含資料庫
+ *       （VACUUM INTO 快照），不含附件／簽名圖檔本身；刪除事實記於
+ *       標記紀錄與審計，不改不可變銷毀證明。見
+ *       {@code docs/backup-security-note.md} 與
+ *       {@code docs/retention-gate-note.md}。</li>
  * </ul>
  */
 public class BackupService {
@@ -946,11 +958,27 @@ public class BackupService {
         try {
             Path target = backup(dbFile, backupDir, normOp);
             int pruned = pruneOldBackups(backupDir, settings.retentionCount(), normOp);
+            // O 批到期清理觸發時機之一：排程備份成功後（本次備份即可能
+            // 滿足「銷毀後已有一份成功備份」條件）。不新增背景執行緒、
+            // 沿用 CHECKER 登入 session；清理失敗不中斷排程備份結果。
+            int expiredCleaned = 0;
+            try {
+                expiredCleaned = cleanupExpiredPreDestructionBackups(normOp, now);
+            } catch (Exception e) {
+                LOG.warning("銷毀前備份到期清理失敗（排程備份本身已成功，不中斷）: "
+                        + e.getMessage());
+                auditBestEffort("PRE_DESTRUCTION_BACKUP_CLEANUP_FAILED",
+                        "destruction_batches", null, normOp, null,
+                        "排程備份後到期清理失敗: " + e.getMessage());
+            }
             recordScheduleOutcome(now, true, null);
             auditBestEffort("BACKUP_SCHEDULED", "database", null, normOp, null,
-                    "File: " + target.getFileName() + "; pruned=" + pruned);
+                    "File: " + target.getFileName() + "; pruned=" + pruned
+                            + "; preDestructionExpiredCleaned=" + expiredCleaned);
             return new ScheduledBackupResult(ScheduledBackupStatus.SUCCESS, target,
-                    "排程備份完成，修剪舊備份 " + pruned + " 份");
+                    "排程備份完成，修剪舊備份 " + pruned + " 份"
+                            + (expiredCleaned > 0
+                                    ? "，到期銷毀前備份清理 " + expiredCleaned + " 份" : ""));
         } catch (Exception e) {
             recordScheduleOutcome(now, false, e.getMessage());
             auditBestEffort("BACKUP_SCHEDULED_FAILED", "database", null, normOp, null,
@@ -997,6 +1025,12 @@ public class BackupService {
      * 且最新紀錄永不刪）；未知檔案不刪。備份為副本、修剪不牴觸
      * 5／10 年保存（正本在帳套），見 docs/backup-security-note.md。
      *
+     * <p>O 批：銷毀前備份（system_meta 標記者，及 O 批前批次／證明
+     * 所指者）豁免修剪——份數超限也不刪，且不計入保留份數（保留
+     * 份數只計一般備份）；其保存改依 90 天到期清理／CHECKER 提前
+     * 刪除政策。標記清單讀取失敗時 fail-safe 不修剪任何備份，避免
+     * 豁免失效下悄悄刪除。</p>
+     *
      * @return 刪除的備份份數
      */
     public int pruneOldBackups(Path backupDir, int retentionCount, String operator) {
@@ -1005,16 +1039,28 @@ public class BackupService {
         int keep = Math.max(1, retentionCount);
         Path absDir = backupDir.toAbsolutePath().normalize();
         java.util.LinkedHashMap<Path, String> recorded = new java.util.LinkedHashMap<>();
+        java.util.Map<Path, String> recordedSha = new java.util.HashMap<>();
+        Set<Path> exemptPaths = new LinkedHashSet<>();
+        Set<String> exemptShas = new LinkedHashSet<>();
         try (Connection conn = DbManager.get()) {
             ensureBackupTables(conn);
+            for (PreDestructionMarker marker : loadPreDestructionMarkers(conn)) {
+                if (PRE_DESTRUCTION_ACTIVE.equals(marker.status())) {
+                    exemptPaths.add(normalizePath(marker.backupPath()));
+                    if (marker.sha256Hex() != null) {
+                        exemptShas.add(marker.sha256Hex().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT file_path, offsite_path FROM backup_records "
+                    "SELECT file_path, offsite_path, sha256_hex FROM backup_records "
                             + "WHERE encrypted = 1 ORDER BY id DESC");
                  ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     Path file = Paths.get(rs.getString(1)).toAbsolutePath().normalize();
                     if (file.startsWith(absDir) && file.getFileName().toString().endsWith(".db.enc")) {
                         recorded.putIfAbsent(file, rs.getString(2));
+                        recordedSha.putIfAbsent(file, rs.getString(3));
                     }
                 }
             }
@@ -1023,10 +1069,16 @@ public class BackupService {
             return 0;
         }
         int pruned = 0;
-        int index = 0;
+        int ordinaryIndex = 0;
         for (var entry : recorded.entrySet()) {
-            index++;
-            if (index <= keep) {
+            Path candidate = entry.getKey();
+            String sha = recordedSha.get(candidate);
+            if (exemptPaths.contains(candidate)
+                    || (sha != null && exemptShas.contains(sha.toLowerCase(Locale.ROOT)))) {
+                continue;
+            }
+            ordinaryIndex++;
+            if (ordinaryIndex <= keep) {
                 continue;
             }
             Path file = entry.getKey();
@@ -1049,6 +1101,560 @@ public class BackupService {
             }
         }
         return pruned;
+    }
+
+    // ---------- 銷毀前備份保存政策（O 批，不升 schema） ----------
+
+    /**
+     * 銷毀前備份到期保留天數（O 批）：自銷毀執行時間起算滿此天數，
+     * 且銷毀後已有一份成功備份（銷毀後狀態）時，自動清理該銷毀前
+     * 備份。常數明示於文件，可依內部政策調整後重新部署；不提供
+     * 執行期設定，避免未經審計的保存政策變更。
+     */
+    public static final int PRE_DESTRUCTION_BACKUP_RETENTION_DAYS = 90;
+
+    /** 銷毀前備份標記狀態：保存中（修剪豁免）。 */
+    public static final String PRE_DESTRUCTION_ACTIVE = "ACTIVE";
+    /** 銷毀前備份標記狀態：到期自動清理刪除。 */
+    public static final String PRE_DESTRUCTION_DELETED_AUTO = "DELETED_AUTO";
+    /** 銷毀前備份標記狀態：CHECKER 填理由提前刪除。 */
+    public static final String PRE_DESTRUCTION_DELETED_EARLY = "DELETED_EARLY";
+
+    private static final String PRE_DESTRUCTION_META_PREFIX = "destruction_pre_backup:";
+
+    /**
+     * 銷毀前備份一列（O 批）：關聯銷毀批次、備份路徑與 SHA-256、
+     * 銷毀執行時間（尚未執行完成時為 null）、保存狀態與刪除事實
+     * （刪除時間／刪除者／理由；未刪除時為 null）。刪除事實記於
+     * 此標記紀錄與審計，不改不可變銷毀證明，批次列的
+     * backup_path／backup_sha256 亦保留為歷史參照不清除。
+     */
+    public record PreDestructionBackupInfo(String batchId, Path backupPath, String sha256Hex,
+                                           String executedAt, String status,
+                                           String deletedAt, String deletedBy,
+                                           String deletionReason) {}
+
+    private record PreDestructionMarker(String batchId, Path backupPath, String sha256Hex,
+                                        String executedAt, String status, String deletedAt,
+                                        String deletedBy, String deletionReason,
+                                        Long backupRecordId, boolean legacy) {
+        PreDestructionBackupInfo info() {
+            return new PreDestructionBackupInfo(batchId, backupPath, sha256Hex, executedAt,
+                    status, deletedAt, deletedBy, deletionReason);
+        }
+
+        PreDestructionMarker withStatus(String newStatus, String at, String by, String reason) {
+            return new PreDestructionMarker(batchId, backupPath, sha256Hex, executedAt,
+                    newStatus, at, by, reason, backupRecordId, legacy);
+        }
+    }
+
+    private static Path normalizePath(Path path) {
+        return path == null ? null : path.toAbsolutePath().normalize();
+    }
+
+    private static Path normalizePath(String path) {
+        return path == null || path.isBlank() ? null
+                : Paths.get(path.trim()).toAbsolutePath().normalize();
+    }
+
+    private static String encodeField(String value) {
+        return value == null ? "" : Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String decodeField(String value) {
+        if (value == null || value.isEmpty()) {
+            return null;
+        }
+        return new String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8);
+    }
+
+    private static String preDestructionMetaKey(PreDestructionMarker marker) {
+        if (marker.sha256Hex() != null && !marker.sha256Hex().isBlank()) {
+            return PRE_DESTRUCTION_META_PREFIX
+                    + marker.sha256Hex().trim().toLowerCase(Locale.ROOT);
+        }
+        // legacy 批次／證明缺雜湊時的退路：以路徑雜湊為鍵（標記值內
+        // 仍保存實際欄位，sha256Hex 維持 null 不假裝有雜湊）。
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(
+                    normalizePath(marker.backupPath()).toString()
+                            .getBytes(StandardCharsets.UTF_8));
+            return PRE_DESTRUCTION_META_PREFIX + "path-" + HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 演算法不可用", e);
+        }
+    }
+
+    private static String encodeMarker(PreDestructionMarker marker) {
+        return String.join("|", "v1",
+                encodeField(marker.batchId()),
+                encodeField(normalizePath(marker.backupPath()).toString()),
+                encodeField(marker.sha256Hex()),
+                encodeField(marker.executedAt()),
+                marker.status(),
+                encodeField(marker.deletedAt()),
+                encodeField(marker.deletedBy()),
+                encodeField(marker.deletionReason()),
+                marker.backupRecordId() == null ? "" : marker.backupRecordId().toString());
+    }
+
+    private static PreDestructionMarker decodeMarker(String value) {
+        String[] parts = value == null ? new String[0] : value.split("\\|", -1);
+        if (parts.length != 10 || !"v1".equals(parts[0])) {
+            throw new IllegalArgumentException("銷毀前備份標記格式不符");
+        }
+        String recordId = parts[9];
+        return new PreDestructionMarker(decodeField(parts[1]),
+                Paths.get(decodeField(parts[2])), decodeField(parts[3]),
+                decodeField(parts[4]), parts[5], decodeField(parts[6]),
+                decodeField(parts[7]), decodeField(parts[8]),
+                recordId == null || recordId.isBlank() ? null : Long.valueOf(recordId),
+                false);
+    }
+
+    private static boolean tableExists(Connection conn, String table) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /**
+     * 載入全部銷毀前備份標記：system_meta 明確標記者優先；O 批前
+     * 既有銷毀證明／批次所指備份（無標記者）以 legacy 推導納入，
+     * 使其同受修剪豁免、到期清理與提前刪除政策，不因政策上線
+     * 時間而被悄悄修剪或無限期保留。已刪除標記所指路徑不再以
+     * legacy 形式復活。
+     */
+    private List<PreDestructionMarker> loadPreDestructionMarkers(Connection conn)
+            throws SQLException {
+        List<PreDestructionMarker> markers = new ArrayList<>();
+        Set<Path> markedPaths = new LinkedHashSet<>();
+        if (tableExists(conn, "system_meta")) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT meta_value FROM system_meta WHERE meta_key LIKE ?")) {
+                ps.setString(1, PRE_DESTRUCTION_META_PREFIX + "%");
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        try {
+                            PreDestructionMarker marker = decodeMarker(rs.getString(1));
+                            markers.add(marker);
+                            markedPaths.add(normalizePath(marker.backupPath()));
+                        } catch (RuntimeException e) {
+                            // 單筆標記損壞不使整批政策失效；該備份仍可由
+                            // 下方批次／證明 legacy 推導保護（路徑參照）。
+                            LOG.warning("銷毀前備份標記解析失敗，改以批次／證明參照保護: "
+                                    + e.getMessage());
+                        }
+                    }
+                }
+            }
+        }
+        Set<String> legacySeen = new LinkedHashSet<>();
+        if (tableExists(conn, "destruction_certificates")) {
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT batch_id, backup_path, backup_sha256, executed_at "
+                                 + "FROM destruction_certificates "
+                                 + "WHERE backup_path IS NOT NULL ORDER BY id")) {
+                while (rs.next()) {
+                    addLegacyMarker(markers, markedPaths, legacySeen, rs.getString(1),
+                            rs.getString(2), rs.getString(3), rs.getString(4));
+                }
+            }
+        }
+        if (tableExists(conn, "destruction_batches")) {
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT id, backup_path, backup_sha256, executed_at "
+                                 + "FROM destruction_batches "
+                                 + "WHERE backup_path IS NOT NULL ORDER BY requested_at, id")) {
+                while (rs.next()) {
+                    addLegacyMarker(markers, markedPaths, legacySeen, rs.getString(1),
+                            rs.getString(2), rs.getString(3), rs.getString(4));
+                }
+            }
+        }
+        return markers;
+    }
+
+    private static void addLegacyMarker(List<PreDestructionMarker> markers,
+                                        Set<Path> markedPaths, Set<String> legacySeen,
+                                        String batchId, String backupPath,
+                                        String sha256Hex, String executedAt) {
+        Path path = normalizePath(backupPath);
+        if (path == null || markedPaths.contains(path)) {
+            return;
+        }
+        String dedupeKey = path + "|"
+                + (sha256Hex == null ? "" : sha256Hex.toLowerCase(Locale.ROOT));
+        if (!legacySeen.add(dedupeKey)) {
+            return;
+        }
+        markers.add(new PreDestructionMarker(batchId, path, sha256Hex, executedAt,
+                PRE_DESTRUCTION_ACTIVE, null, null, null, null, true));
+    }
+
+    private static Long lookupBackupRecordId(Connection conn, Path backupPath, String sha256Hex)
+            throws SQLException {
+        if (!tableExists(conn, "backup_records")) {
+            return null;
+        }
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id FROM backup_records WHERE file_path = ? "
+                        + "AND (? IS NULL OR sha256_hex = ?) ORDER BY id DESC LIMIT 1")) {
+            ps.setString(1, normalizePath(backupPath).toString());
+            ps.setString(2, sha256Hex);
+            ps.setString(3, sha256Hex);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : null;
+            }
+        }
+    }
+
+    /**
+     * 標記銷毀前備份與批次的關聯（O 批）：由銷毀執行流程於記錄
+     * 批次 backup_path 的同一交易內呼叫（本方法不 commit，隨呼叫端
+     * 交易原子寫入）；標記失敗即隨交易回滾、銷毀中止，不在無
+     * 修剪豁免保護下銷毀。執行時間於執行完成時另行回填
+     * （{@link #recordPreDestructionBackupExecuted}）。
+     */
+    void markPreDestructionBackup(Connection conn, String batchId, Path backupPath,
+                                  String sha256Hex) throws SQLException {
+        PreDestructionMarker fresh = new PreDestructionMarker(batchId,
+                normalizePath(backupPath), sha256Hex, null, PRE_DESTRUCTION_ACTIVE,
+                null, null, null, lookupBackupRecordId(conn, backupPath, sha256Hex), false);
+        String key = preDestructionMetaKey(fresh);
+        String existing = readMetaValue(conn, key);
+        if (existing != null) {
+            try {
+                PreDestructionMarker old = decodeMarker(existing);
+                if (!PRE_DESTRUCTION_ACTIVE.equals(old.status())) {
+                    // 同雜湊備份曾被刪除：不覆寫刪除事實；本次備份仍由
+                    // 批次／證明參照（legacy 推導）受修剪豁免保護。
+                    return;
+                }
+                fresh = new PreDestructionMarker(batchId, fresh.backupPath(), sha256Hex,
+                        old.executedAt(), PRE_DESTRUCTION_ACTIVE, null, null, null,
+                        fresh.backupRecordId() != null
+                                ? fresh.backupRecordId() : old.backupRecordId(), false);
+            } catch (RuntimeException ignored) {
+                // 損壞標記以新標記覆寫修復。
+            }
+        }
+        writeMeta(conn, key, encodeMarker(fresh));
+    }
+
+    /**
+     * 回填銷毀執行時間到標記（O 批）：由銷毀執行流程於寫入批次
+     * executed_at 與銷毀證明的同一交易內呼叫（不 commit）。標記
+     * 不存在時（例如標記寫入前流程中斷後重跑）於此補建；已刪除
+     * 標記不覆寫刪除事實。
+     */
+    void recordPreDestructionBackupExecuted(Connection conn, String batchId, Path backupPath,
+                                            String sha256Hex, String executedAt)
+            throws SQLException {
+        PreDestructionMarker fresh = new PreDestructionMarker(batchId,
+                normalizePath(backupPath), sha256Hex, executedAt, PRE_DESTRUCTION_ACTIVE,
+                null, null, null, lookupBackupRecordId(conn, backupPath, sha256Hex), false);
+        String key = preDestructionMetaKey(fresh);
+        String existing = readMetaValue(conn, key);
+        if (existing != null) {
+            try {
+                PreDestructionMarker old = decodeMarker(existing);
+                if (!PRE_DESTRUCTION_ACTIVE.equals(old.status())) {
+                    return;
+                }
+                fresh = new PreDestructionMarker(batchId, fresh.backupPath(), sha256Hex,
+                        executedAt, PRE_DESTRUCTION_ACTIVE, null, null, null,
+                        fresh.backupRecordId() != null
+                                ? fresh.backupRecordId() : old.backupRecordId(), false);
+            } catch (RuntimeException ignored) {
+                // 損壞標記以新標記覆寫修復。
+            }
+        }
+        writeMeta(conn, key, encodeMarker(fresh));
+    }
+
+    /** 列出銷毀前備份標記（含已刪除事實；僅 CHECKER）。 */
+    public List<PreDestructionBackupInfo> listPreDestructionBackups(String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        try (Connection conn = DbManager.get()) {
+            List<PreDestructionBackupInfo> list = loadPreDestructionMarkers(conn).stream()
+                    .map(PreDestructionMarker::info)
+                    .sorted(Comparator
+                            .comparing(PreDestructionBackupInfo::executedAt,
+                                    Comparator.nullsLast(Comparator.naturalOrder()))
+                            .thenComparing(PreDestructionBackupInfo::batchId))
+                    .toList();
+            return list;
+        } catch (SQLException e) {
+            throw new BusinessException("查詢銷毀前備份標記失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 銷毀後成功備份是否存在（O 批到期條件之一）：backup_records
+     * 有加密備份紀錄，其建立時間晚於銷毀執行時間（嚴格大於，同秒
+     * 備份不計、fail-safe 等下一份）、紀錄序晚於銷毀前備份本身，
+     * 且檔案仍存在為一般檔案（非符號連結）。後續銷毀批次的執行前
+     * 備份亦屬銷毀後狀態備份，可滿足本條件。
+     */
+    private boolean hasPostDestructionBackup(PreDestructionMarker marker) {
+        try (Connection conn = DbManager.get()) {
+            if (!tableExists(conn, "backup_records")) {
+                return false;
+            }
+            String sql = "SELECT file_path FROM backup_records WHERE encrypted = 1 "
+                    + "AND created_at > ?"
+                    + (marker.backupRecordId() != null ? " AND id > ?" : "")
+                    + " ORDER BY id";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, marker.executedAt());
+                if (marker.backupRecordId() != null) {
+                    ps.setLong(2, marker.backupRecordId());
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    Path own = normalizePath(marker.backupPath());
+                    while (rs.next()) {
+                        Path candidate = normalizePath(rs.getString(1));
+                        if (candidate == null || candidate.equals(own)) {
+                            continue;
+                        }
+                        if (!Files.isSymbolicLink(candidate)
+                                && Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            LOG.warning("查詢銷毀後備份失敗（視為條件未滿、不清理）: " + e.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * 到期自動清理銷毀前備份（O 批）：兩條件皆滿才刪除——銷毀執行
+     * 滿 {@link #PRE_DESTRUCTION_BACKUP_RETENTION_DAYS} 天，且銷毀後
+     * 已有一份成功備份。刪除含 sidecar 與異地副本，覆寫（fsync）
+     * 後刪除並寫審計（{@code PRE_DESTRUCTION_BACKUP_EXPIRED_DELETED}）；
+     * 單份清理失敗記錄警告與審計
+     * （{@code PRE_DESTRUCTION_BACKUP_CLEANUP_FAILED}）、不中斷其餘
+     * 清理與呼叫端主流程。觸發時機為排程備份成功後與銷毀執行後
+     * （既有時機，不新增背景執行緒、不破壞 session 規則：兩者皆
+     * CHECKER 登入情境）；兩時機皆未發生時備份保留更久（fail-safe
+     * 方向）。僅 CHECKER 可呼叫。
+     *
+     * <p>{@code now} 為判定基準時間（排程傳入其檢查時間）；正式
+     * 環境傳入未來時間不生效（一律以實際現在判定，防止繞過提前
+     * 刪除的理由要求），僅測試模式可傳入未來時間模擬到期，比照
+     * {@code VoucherService.todayOverrideForTest} 慣例。</p>
+     *
+     * @return 本次自動清理刪除的份數
+     */
+    public int cleanupExpiredPreDestructionBackups(String operator, LocalDateTime now) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        LocalDateTime effectiveNow = effectiveCleanupNow(now);
+        List<PreDestructionMarker> markers;
+        try (Connection conn = DbManager.get()) {
+            markers = loadPreDestructionMarkers(conn);
+        } catch (SQLException e) {
+            LOG.warning("讀取銷毀前備份標記失敗（本次不清理）: " + e.getMessage());
+            auditBestEffort("PRE_DESTRUCTION_BACKUP_CLEANUP_FAILED",
+                    "destruction_batches", null, normOp, null,
+                    "讀取銷毀前備份標記失敗: " + e.getMessage());
+            return 0;
+        }
+        int cleaned = 0;
+        for (PreDestructionMarker marker : markers) {
+            if (!PRE_DESTRUCTION_ACTIVE.equals(marker.status())
+                    || marker.executedAt() == null) {
+                continue;
+            }
+            LocalDateTime executedAt = parseScheduleTs(marker.executedAt());
+            if (executedAt == null
+                    || effectiveNow.isBefore(
+                            executedAt.plusDays(PRE_DESTRUCTION_BACKUP_RETENTION_DAYS))) {
+                continue;
+            }
+            if (!hasPostDestructionBackup(marker)) {
+                continue;
+            }
+            try {
+                deletePreDestructionBackup(marker, normOp, PRE_DESTRUCTION_DELETED_AUTO,
+                        "到期自動清理：銷毀執行滿 " + PRE_DESTRUCTION_BACKUP_RETENTION_DAYS
+                                + " 天且銷毀後已有成功備份",
+                        effectiveNow.format(SCHEDULE_TS));
+                cleaned++;
+            } catch (Exception e) {
+                LOG.warning("銷毀前備份到期清理失敗（保留標記、下次再試）: batchId="
+                        + marker.batchId() + " backup=" + marker.backupPath()
+                        + " - " + e.getMessage());
+                auditBestEffort("PRE_DESTRUCTION_BACKUP_CLEANUP_FAILED",
+                        "destruction_batches", null, normOp, null,
+                        "batchId=" + marker.batchId() + "; backup=" + marker.backupPath()
+                                + "; 到期清理失敗: " + e.getMessage());
+            }
+        }
+        return cleaned;
+    }
+
+    private static LocalDateTime effectiveCleanupNow(LocalDateTime now) {
+        LocalDateTime realNow = LocalDateTime.now();
+        if (now == null) {
+            return realNow;
+        }
+        if (now.isAfter(realNow.plusMinutes(5)) && !SessionContext.isTestMode()) {
+            LOG.warning("銷毀前備份到期清理收到未來時間（正式環境忽略，改以實際現在判定）: "
+                    + now);
+            return realNow;
+        }
+        return now;
+    }
+
+    /**
+     * 到期前提前刪除某批次全部保存中的銷毀前備份（O 批）：僅
+     * CHECKER、理由必填（服務層強制），覆寫（fsync）刪除含
+     * sidecar 與異地副本，逐份寫審計
+     * （{@code PRE_DESTRUCTION_BACKUP_EARLY_DELETED}）並更新標記
+     * 刪除事實；銷毀證明不變。由 DestructionExecutionService 於
+     * 銷毀鎖內呼叫（避免與執行中銷毀競態刪除其執行前備份），
+     * 故為 package-private，不直接對外開放。
+     *
+     * @return 刪除的份數
+     */
+    int deletePreDestructionBackupsEarly(String batchId, String reason, String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        if (batchId == null || batchId.isBlank()) {
+            throw new BusinessException("提前刪除銷毀前備份須指定銷毀批次編號");
+        }
+        if (reason == null || reason.isBlank()) {
+            throw new BusinessException("提前刪除銷毀前備份必須填寫理由（將寫入審計）");
+        }
+        List<PreDestructionMarker> targets;
+        try (Connection conn = DbManager.get()) {
+            targets = loadPreDestructionMarkers(conn).stream()
+                    .filter(m -> batchId.trim().equals(m.batchId())
+                            && PRE_DESTRUCTION_ACTIVE.equals(m.status()))
+                    .toList();
+        } catch (SQLException e) {
+            throw new BusinessException("查詢銷毀前備份標記失敗: " + e.getMessage(), e);
+        }
+        if (targets.isEmpty()) {
+            throw new BusinessException("銷毀批次 [" + batchId.trim()
+                    + "] 無保存中的銷毀前備份（不存在或已刪除）");
+        }
+        int deleted = 0;
+        List<String> failures = new ArrayList<>();
+        String deletedAt = LocalDateTime.now().format(SCHEDULE_TS);
+        for (PreDestructionMarker marker : targets) {
+            try {
+                deletePreDestructionBackup(marker, normOp,
+                        PRE_DESTRUCTION_DELETED_EARLY, reason.trim(), deletedAt);
+                deleted++;
+            } catch (Exception e) {
+                failures.add(marker.backupPath() + ": " + e.getMessage());
+            }
+        }
+        if (!failures.isEmpty()) {
+            throw new BusinessException("提前刪除銷毀前備份部分失敗（成功 " + deleted
+                    + " 份、失敗 " + failures.size() + " 份，失敗者標記保留）: " + failures);
+        }
+        return deleted;
+    }
+
+    /**
+     * 刪除單份銷毀前備份並記錄刪除事實：主檔、sidecar、異地副本與
+     * 其 sidecar 一併覆寫（fsync）刪除（比照既有修剪範圍、覆寫
+     * 方式比照 M3）。任一目標為符號連結或非一般檔案時整份中止
+     * 不刪（不跟隨連結覆寫目標）；主檔已不存在時仍清理 sidecar／
+     * 異地副本並記錄刪除事實（審計註記 fileAlreadyMissing），使
+     * 標記可結案。標記更新與審計同一交易；檔案已刪但紀錄寫入
+     * 失敗時拋出，下次清理／提前刪除見檔案不存在即可補記。
+     */
+    private void deletePreDestructionBackup(PreDestructionMarker marker, String operator,
+                                            String newStatus, String reason, String deletedAt)
+            throws IOException, SQLException {
+        Path main = normalizePath(marker.backupPath());
+        List<Path> targets = new ArrayList<>();
+        targets.add(main);
+        targets.add(checksumSidecarPath(main));
+        String offsite = lookupOffsitePath(main);
+        if (offsite != null && !offsite.isBlank()) {
+            Path offsiteFile = normalizePath(offsite);
+            if (!offsiteFile.equals(main)) {
+                targets.add(offsiteFile);
+                targets.add(checksumSidecarPath(offsiteFile));
+            }
+        }
+        for (Path target : targets) {
+            if (Files.isSymbolicLink(target)
+                    || (Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                            && !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))) {
+                throw new IOException("銷毀前備份目標非一般檔案或為符號連結，拒絕刪除: "
+                        + target);
+            }
+        }
+        boolean fileAlreadyMissing = !Files.exists(main, LinkOption.NOFOLLOW_LINKS);
+        for (Path target : targets) {
+            secureDelete(target);
+        }
+        PreDestructionMarker deleted = marker.withStatus(newStatus, deletedAt, operator, reason);
+        String action = PRE_DESTRUCTION_DELETED_EARLY.equals(newStatus)
+                ? "PRE_DESTRUCTION_BACKUP_EARLY_DELETED"
+                : "PRE_DESTRUCTION_BACKUP_EXPIRED_DELETED";
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                writeMeta(conn, preDestructionMetaKey(deleted), encodeMarker(deleted));
+                auditDao.log(conn, action, "destruction_batches", null, operator,
+                        "batchId=" + marker.batchId() + "; backup=" + main
+                                + "; sha256=" + marker.sha256Hex()
+                                + "; executedAt=" + marker.executedAt(),
+                        "status=" + newStatus + "; deletedAt=" + deletedAt
+                                + "; reason=" + reason
+                                + "; fileAlreadyMissing=" + fileAlreadyMissing
+                                + "; certificateUnchanged=true");
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof SQLException se) {
+                    throw se;
+                }
+                throw new SQLException("記錄銷毀前備份刪除事實失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    private String lookupOffsitePath(Path backupPath) {
+        try (Connection conn = DbManager.get()) {
+            if (!tableExists(conn, "backup_records")) {
+                return null;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT offsite_path FROM backup_records WHERE file_path = ? "
+                            + "AND offsite_path IS NOT NULL ORDER BY id DESC LIMIT 1")) {
+                ps.setString(1, normalizePath(backupPath).toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getString(1) : null;
+                }
+            }
+        } catch (SQLException e) {
+            LOG.warning("查詢銷毀前備份異地副本失敗: " + e.getMessage());
+            return null;
+        }
     }
 
     private void recordScheduleOutcome(LocalDateTime now, boolean success, String failureMessage) {

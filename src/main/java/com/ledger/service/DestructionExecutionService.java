@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.logging.Logger;
 
 /**
  * 保存期限屆滿後實際銷毀（J 批，schema v13）。
@@ -82,6 +83,16 @@ import java.util.TreeSet;
  * 舊版，UI 明示警告。使用者離職／停用不自動刪除簽名，無自動
  * 刪除路徑。簽名為內部簽核圖檔，不是政府 CA 電子簽章。</p>
  *
+ * <p><b>銷毀前備份保存政策（O 批，不升 schema）</b>：執行前備份
+ * （只含資料庫 VACUUM INTO 快照，不含附件／簽名圖檔本身）於記錄
+ * 批次備份路徑的同一交易內在 {@code system_meta} 標記與批次的
+ * 關聯，執行完成回填執行時間；標記者豁免排程份數修剪。銷毀執行
+ * 滿 90 天且銷毀後已有一份成功備份時，於排程備份成功後或銷毀
+ * 執行後自動覆寫（fsync）刪除（含 sidecar 與異地副本）並寫審計；
+ * 到期前 CHECKER 可填理由提前刪除（{@link #deletePreDestructionBackupsEarly}，
+ * 於銷毀鎖內執行）。刪除事實記於標記紀錄與審計，銷毀證明不可變、
+ * 不因備份刪除而改動。政策細節見 {@link BackupService}。</p>
+ *
  * <p>檔案覆寫刪除降低殘留可讀性，但 SSD 磨損均衡與檔案系統日誌使
  * 覆寫不保證物理抹除（文件已披露）。外部未了結事項（訴訟、稅務
  * 查核等）無系統內狀態可查，須由申請／核准 CHECKER 人工確認。
@@ -102,6 +113,8 @@ public class DestructionExecutionService {
 
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final Logger LOG =
+            Logger.getLogger(DestructionExecutionService.class.getName());
     private static final Object DESTRUCTION_LOCK = new Object();
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -968,9 +981,15 @@ public class DestructionExecutionService {
                         ps.setString(3, batchId);
                         ps.executeUpdate();
                     }
+                    // O 批：同交易標記銷毀前備份與批次關聯（修剪豁免）；
+                    // 標記失敗隨交易回滾、銷毀中止，不在無保護下銷毀。
+                    backupService.markPreDestructionBackup(
+                            conn, batchId, backupPath, backupSha);
                     auditDao.log(conn, "DESTROY_PRE_BACKUP", "destruction_batches", null, norm,
                             null, "batchId=" + batchId + "; backup=" + backupPath
-                                    + "; sha256=" + backupSha);
+                                    + "; sha256=" + backupSha
+                                    + "; preDestructionBackupMarked=true"
+                                    + "; pruneExempt=true");
                     conn.commit();
                 } catch (Exception e) {
                     conn.rollback();
@@ -1000,7 +1019,20 @@ public class DestructionExecutionService {
                 throw new BusinessException("記錄執行前備份失敗: " + e.getMessage(), e);
             }
 
-            return executeItems(batch, norm, backupPath, backupSha);
+            ExecutionResult result = executeItems(batch, norm, backupPath, backupSha);
+            // O 批到期清理觸發時機之二：銷毀執行後檢查（較舊批次的
+            // 銷毀前備份可能已滿 90 天且本次執行前備份即銷毀後狀態
+            // 備份）。既有時機、不新增背景執行緒，執行者為 CHECKER
+            // session；清理失敗不中斷已完成的銷毀、僅記錄警告
+            // （清理本身逐份寫失敗審計）。
+            try {
+                backupService.cleanupExpiredPreDestructionBackups(
+                        norm, LocalDateTime.now());
+            } catch (Exception e) {
+                LOG.warning("銷毀執行後銷毀前備份到期清理失敗（銷毀本身已完成，不中斷）: "
+                        + e.getMessage());
+            }
+            return result;
         }
     }
 
@@ -1077,6 +1109,10 @@ public class DestructionExecutionService {
                 long certificateId = insertCertificate(conn, batch, norm, executedAt,
                         backupPath, backupSha, resultStatus,
                         destroyedThisRun, failed, allItems);
+                // O 批：同交易回填執行時間到銷毀前備份標記（90 天
+                // 到期起算點）；證明內容不因日後備份刪除而改動。
+                backupService.recordPreDestructionBackupExecuted(
+                        conn, batch.id(), backupPath, backupSha, executedAt);
                 auditDao.log(conn,
                         STATUS_EXECUTED.equals(resultStatus) ? "DESTROY_EXECUTE" : "DESTROY_PARTIAL",
                         "destruction_batches", certificateId, norm,
@@ -1533,6 +1569,37 @@ public class DestructionExecutionService {
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getLong(1) : null;
             }
+        }
+    }
+
+    // ---------- 銷毀前備份保存政策（O 批） ----------
+
+    /**
+     * 列出銷毀前備份標記（含批次關聯、執行時間、保存／刪除狀態；
+     * 僅 CHECKER）。供提前刪除前呈現與人工複核。
+     */
+    public List<BackupService.PreDestructionBackupInfo> listPreDestructionBackups(
+            String operator) {
+        return backupService.listPreDestructionBackups(operator);
+    }
+
+    /**
+     * 到期前提前刪除某批次全部保存中的銷毀前備份（O 批）：僅
+     * CHECKER、理由必填（服務層強制），覆寫（fsync）刪除含
+     * sidecar 與異地副本並逐份寫審計；銷毀證明不變。於銷毀鎖內
+     * 執行，避免與執行中銷毀競態刪除其執行前備份；批次尚未執行
+     * 時刪除亦安全（日後執行會重新備份並重新標記）。
+     *
+     * @return 刪除的份數
+     */
+    public int deletePreDestructionBackupsEarly(String batchId, String reason,
+                                                String operator) {
+        String norm = requireChecker(operator, "提前刪除銷毀前備份");
+        if (reason == null || reason.isBlank()) {
+            throw new BusinessException("提前刪除銷毀前備份必須填寫理由（將寫入審計）");
+        }
+        synchronized (DESTRUCTION_LOCK) {
+            return backupService.deletePreDestructionBackupsEarly(batchId, reason, norm);
         }
     }
 
