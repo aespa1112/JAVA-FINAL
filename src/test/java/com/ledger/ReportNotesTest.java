@@ -2,7 +2,15 @@ package com.ledger;
 
 import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
+import com.ledger.dao.AccountDao;
+import com.ledger.dao.AuditDao;
+import com.ledger.dao.FiscalPeriodDao;
 import com.ledger.dao.ReportNoteDao.NoteType;
+import com.ledger.dao.VoucherDao;
+import com.ledger.model.Account;
+import com.ledger.model.Voucher;
+import com.ledger.model.VoucherEntry;
+import com.ledger.service.VoucherService;
 import com.ledger.dao.ReportNoteDao.ReportNote;
 import com.ledger.exception.BusinessException;
 import com.ledger.service.ReportNoteService;
@@ -20,6 +28,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -436,5 +445,97 @@ public class ReportNotesTest {
         String content = Files.readString(csv);
         assertTrue(content.contains("新版說明。"));
         assertTrue(content.contains("估計金額=50000.00"), "金額匯出正規化為元（兩位小數）");
+    }
+
+    /** 過帳一張 OCI 傳票：借現金／貸 3401（Amy 制單、Bob 過帳）。 */
+    private void postOciVoucher(String date, String amount) throws Exception {
+        AccountDao accountDao = new AccountDao();
+        VoucherService voucherService = new VoucherService(
+                new VoucherDao(), new FiscalPeriodDao(), new AuditDao(), accountDao);
+        Account cash = accountDao.findByCode("1101").orElseThrow();
+        Account oci = accountDao.findByCode("3401").orElseThrow();
+        Voucher draft = voucherService.createDraft(date, "OCI 勾稽測試", "Amy", List.of(
+                new VoucherEntry(0, cash.id(), "測試分錄", new BigDecimal(amount), BigDecimal.ZERO),
+                new VoucherEntry(0, oci.id(), "測試分錄", BigDecimal.ZERO, new BigDecimal(amount))));
+        voucherService.post(draft.id(), "Bob");
+    }
+
+    @Test
+    @DisplayName("N12: OCI 附註勾稽警告（M4）——不一致警告不阻擋儲存、匯出加註差異；一致／未填不警告")
+    void testN12_OciNoteReconciliationWarning() throws Exception {
+        // 2044 年度（未來年度避登帳期限）34xx 淨變動 = 500 元
+        postOciVoucher("2044-03-01", "500.00");
+        assertEquals(50_000L, reportService.getOciChange("2044-01-01", "2044-12-31"));
+
+        // 附註本期金額 300,000 元 ≠ 500 元：儲存成功（不阻擋），勾稽差異
+        // = 附註 − 34xx = +299,500 元（minor units）
+        ReportNote saved = noteService.saveNoteFields(2044, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("oci_amount", "300000.00", "description", "人工登錄金額與帳上不一致。"),
+                "Amy");
+        assertEquals(1, saved.version(), "不一致不阻擋儲存");
+        var rec = noteService.checkOciReconciliation(saved).orElseThrow();
+        assertEquals(30_000_000L, rec.noteAmountMinor());
+        assertEquals(50_000L, rec.ledgerOciMinor());
+        assertEquals(29_950_000L, rec.differenceMinor(), "差異＝附註金額 − 34xx 淨變動");
+        assertFalse(rec.matches());
+        assertEquals("+299,500.00", rec.signedDifferenceText());
+        String warning = noteService.ociReconciliationWarning(saved).orElseThrow();
+        assertTrue(warning.contains("差異（附註金額 − 34xx 淨變動）= +299,500.00 元"), warning);
+        assertTrue(warning.contains("不阻擋儲存"), warning);
+        // 不自動改寫任一邊：附註金額與帳上 OCI 皆不變
+        assertEquals("300000.00", noteService.getLatest(2044, "OTHER_COMPREHENSIVE_INCOME")
+                .orElseThrow().fieldValue("oci_amount"));
+        assertEquals(50_000L, reportService.getOciChange("2044-01-01", "2044-12-31"));
+
+        // 匯出加註差異：附註單獨 CSV／xlsx、報表 CSV 附註區段
+        Path csv = tempDir.resolve("notes_oci_warn.csv");
+        reportService.exportNotesCsv(2044, csv);
+        String csvContent = Files.readString(csv);
+        assertTrue(csvContent.contains("OCI勾稽警告"), csvContent);
+        assertTrue(csvContent.contains("差異（附註金額−34xx淨變動）=+299,500.00元"), csvContent);
+        Path xlsx = tempDir.resolve("notes_oci_warn.xlsx");
+        reportService.exportNotesXlsx(2044, xlsx);
+        try (Workbook wb = openXlsx(xlsx)) {
+            assertTrue(notesSheetContains(wb.getSheet("附註"), "OCI勾稽警告"));
+            assertTrue(notesSheetContains(wb.getSheet("附註"), "+299,500.00"));
+        }
+        Path bsCsv = tempDir.resolve("bs_oci_warn.csv");
+        reportService.exportBalanceSheetCsv("2044-12-31", bsCsv);
+        assertTrue(Files.readString(bsCsv).contains("OCI勾稽警告"),
+                "報表 CSV 附註區段亦加註差異");
+
+        // 負差異：附註 100 元 < 34xx 500 元 → 差異 -400 元
+        ReportNote v2 = noteService.saveNoteFields(2044, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("oci_amount", "100.00", "description", "附註金額小於帳上。"), "Bob");
+        var rec2 = noteService.checkOciReconciliation(v2).orElseThrow();
+        assertEquals(-40_000L, rec2.differenceMinor());
+        assertEquals("-400.00", rec2.signedDifferenceText());
+
+        // 一致：附註 500 元 = 34xx 500 元 → 不警告、匯出無加註
+        ReportNote v3 = noteService.saveNoteFields(2044, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("oci_amount", "500.00", "description", "與帳上一致。"), "Amy");
+        assertTrue(noteService.checkOciReconciliation(v3).orElseThrow().matches());
+        assertTrue(noteService.ociReconciliationWarning(v3).isEmpty());
+        Path csvOk = tempDir.resolve("notes_oci_ok.csv");
+        reportService.exportNotesCsv(2044, csvOk);
+        assertFalse(Files.readString(csvOk).contains("OCI勾稽警告"), "一致時匯出不加註");
+
+        // 未填本期金額（選填）：不警告
+        ReportNote v4 = noteService.saveNoteFields(2044, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("description", "未填本期金額。"), "Amy");
+        assertTrue(noteService.checkOciReconciliation(v4).isEmpty(), "未填選填金額不勾稽");
+        assertTrue(noteService.ociReconciliationWarning(v4).isEmpty());
+
+        // 非 OCI 附註與 null：不勾稽
+        ReportNote general = noteService.saveNote(2044, "GENERAL", "", "一般附註。", "Amy");
+        assertTrue(noteService.checkOciReconciliation(general).isEmpty());
+        assertTrue(noteService.checkOciReconciliation(null).isEmpty());
+
+        // 年度判定依附註所屬年度：2043 年度無 34xx 變動，附註 500 元差異 +500 元
+        ReportNote y2043 = noteService.saveNoteFields(2043, "OTHER_COMPREHENSIVE_INCOME", "",
+                Map.of("oci_amount", "500.00", "description", "上年度附註。"), "Amy");
+        var rec2043 = noteService.checkOciReconciliation(y2043).orElseThrow();
+        assertEquals(0L, rec2043.ledgerOciMinor(), "2043 年度 34xx 淨變動為 0");
+        assertEquals(50_000L, rec2043.differenceMinor());
     }
 }

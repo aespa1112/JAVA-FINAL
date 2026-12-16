@@ -38,11 +38,17 @@ import java.util.Base64;
 import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import java.util.logging.Logger;
 import javax.crypto.Cipher;
 import javax.crypto.CipherInputStream;
@@ -79,6 +85,11 @@ import javax.crypto.spec.SecretKeySpec;
  *       （還原到暫存庫、執行 integrity_check、不動現行庫）結果寫入
  *       {@code restore_drill_records}。</li>
  *   <li><b>權限</b>：備份／還原／演練／異地目錄設定皆僅 CHECKER 可執行。</li>
+ *   <li><b>還原前安全快照保留清理（M3）</b>：明文快照
+ *       {@code safety_pre_restore_<時間戳>.db} 於還原成功後自動清理，
+ *       保留最近 {@link #SAFETY_PRE_RESTORE_RETENTION_COUNT} 份，逾此
+ *       覆寫（fsync）刪除並寫審計；清理失敗不中斷還原、僅記錄警告。
+ *       只清理符合命名模式的一般檔案，符號連結不跟隨、不刪除目標。</li>
  * </ul>
  */
 public class BackupService {
@@ -94,6 +105,18 @@ public class BackupService {
     private static final byte[] FILE_MAGIC_BYTES = BACKUP_FILE_MAGIC.getBytes(StandardCharsets.US_ASCII);
     private static final int GCM_IV_BYTES = 12;
     private static final int GCM_TAG_BITS = 128;
+
+    /**
+     * 還原前明文安全快照保留份數（M3）：還原成功後，備份檔所在目錄內
+     * {@code safety_pre_restore_<時間戳>.db} 只保留最近此份數，逾此
+     * 覆寫（fsync）刪除。排序以檔名時間戳（毫秒）為準、新到舊，
+     * 同時間戳時以修改時間、檔名為次序。
+     */
+    public static final int SAFETY_PRE_RESTORE_RETENTION_COUNT = 3;
+
+    /** 安全快照檔名模式（M3 清理範圍）：safety_pre_restore_<毫秒時間戳>.db。 */
+    private static final Pattern SAFETY_PRE_RESTORE_PATTERN =
+            Pattern.compile("^safety_pre_restore_(\\d+)\\.db$");
 
     /** 異地備份目錄設定鍵（system_meta）。 */
     public static final String OFFSITE_DIR_META_KEY = "backup_offsite_dir";
@@ -434,6 +457,10 @@ public class BackupService {
             requireRestoreTenantAuthorization(plainSource, backupFile, targetDbFile, normOp);
 
             // 2. 還原前先合併目標庫 WAL，並建立安全快照
+            // M3：安全快照位於備份檔所在目錄（無父目錄時為 backup/）；
+            // 還原成功後於同一目錄執行保留清理。
+            Path safetyDir = backupFile.getParent() != null
+                    ? backupFile.getParent() : Paths.get("backup");
             Path safetyBackup = null;
             if (Files.exists(targetDbFile)) {
                 try (Connection conn = DbManager.get();
@@ -442,11 +469,10 @@ public class BackupService {
                 } catch (SQLException ignored) {
                 }
 
-                Path backupDir = backupFile.getParent() != null ? backupFile.getParent() : Paths.get("backup");
-                if (!Files.exists(backupDir)) {
-                    Files.createDirectories(backupDir);
+                if (!Files.exists(safetyDir)) {
+                    Files.createDirectories(safetyDir);
                 }
-                safetyBackup = backupDir.resolve("safety_pre_restore_" + System.currentTimeMillis() + ".db");
+                safetyBackup = safetyDir.resolve("safety_pre_restore_" + System.currentTimeMillis() + ".db");
                 try {
                     Files.copy(targetDbFile, safetyBackup, StandardCopyOption.REPLACE_EXISTING);
                     // F5：安全快照為還原失敗救回用，保留明文但限制為擁有者讀寫。
@@ -497,6 +523,11 @@ public class BackupService {
                 } catch (Exception e) {
                     LOG.warning("還原後寫入 backup_records 失敗（還原本身已完成）: " + e.getMessage());
                 }
+                // M3：還原成功後清理逾保留份數的明文安全快照（保留最近
+                // SAFETY_PRE_RESTORE_RETENTION_COUNT 份）。清理在還原成功
+                // 之後觸發且自帶例外隔離：失敗不中斷還原、不觸發下方
+                // 安全快照救回，僅記錄警告（LOG＋審計）。
+                pruneSafetySnapshotsAfterRestore(safetyDir, normOp);
             } catch (Exception e) {
                 // 失敗時由安全快照救回
                 if (safetyBackup != null && Files.exists(safetyBackup)) {
@@ -514,6 +545,94 @@ public class BackupService {
                 secureDeleteQuietly(decryptedTemp);
             }
         }
+    }
+
+    // ---------- 還原前安全快照保留清理（M3） ----------
+
+    /**
+     * 還原成功後的快照保留清理（M3）：保留最近
+     * {@link #SAFETY_PRE_RESTORE_RETENTION_COUNT} 份，逾此覆寫
+     * （fsync）刪除並寫審計（{@code SAFETY_SNAPSHOT_PRUNED}）。
+     * 本方法絕不拋例外：清理失敗僅記錄警告（LOG＋審計
+     * {@code SAFETY_SNAPSHOT_PRUNE_FAILED}），不中斷已成功的還原。
+     * 審計寫入還原後的新庫（與 RESTORE 審計同一庫）。
+     */
+    private void pruneSafetySnapshotsAfterRestore(Path safetyDir, String operator) {
+        try {
+            List<Path> pruned = pruneSafetyPreRestoreSnapshots(
+                    safetyDir, SAFETY_PRE_RESTORE_RETENTION_COUNT);
+            if (!pruned.isEmpty()) {
+                auditBestEffort("SAFETY_SNAPSHOT_PRUNED", "database", null, operator,
+                        "Dir: " + safetyDir,
+                        "保留最近 " + SAFETY_PRE_RESTORE_RETENTION_COUNT
+                                + " 份明文安全快照，覆寫刪除 " + pruned.size() + " 份: "
+                                + pruned.stream().map(p -> p.getFileName().toString()).toList());
+            }
+        } catch (Exception e) {
+            LOG.warning("還原前安全快照保留清理失敗（還原本身已成功，不中斷）: "
+                    + safetyDir + " - " + e.getMessage());
+            auditBestEffort("SAFETY_SNAPSHOT_PRUNE_FAILED", "database", null, operator,
+                    "Dir: " + safetyDir,
+                    "明文安全快照保留清理失敗，請依 IC-04 人工複核清理: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 清理目錄內逾保留份數的還原前安全快照（M3），回傳已刪除檔案清單。
+     *
+     * <p>範圍嚴格限定：只處理檔名符合
+     * {@code safety_pre_restore_<毫秒時間戳>.db} 的<b>一般檔案</b>；
+     * 其他檔案、目錄一律不刪。符號連結（即使檔名符合模式）不跟隨、
+     * 不刪除連結本身、更不刪除連結目標，且不計入保留份數。排序以
+     * 檔名時間戳數值新到舊為準（同時間戳以修改時間新到舊、檔名為
+     * 次序），保留最新 {@code keepCount} 份，其餘以覆寫（fsync）
+     * 刪除（{@link #secureDelete}，非僅 unlink；覆寫失敗時該檔保留
+     * 並拋出，由呼叫端記錄警告，不改以明文直接刪除）。</p>
+     */
+    static List<Path> pruneSafetyPreRestoreSnapshots(Path dir, int keepCount) throws IOException {
+        if (dir == null || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return List.of();
+        }
+        int keep = Math.max(0, keepCount);
+        record Snapshot(Path path, long timestamp, long modifiedMillis) {
+        }
+        List<Snapshot> snapshots = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(dir)) {
+            for (Path entry : stream.toList()) {
+                Matcher m = SAFETY_PRE_RESTORE_PATTERN.matcher(entry.getFileName().toString());
+                if (!m.matches()) {
+                    continue;
+                }
+                // 符號連結不跟隨：不計入保留份數、不刪除連結或其目標。
+                if (Files.isSymbolicLink(entry)
+                        || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                long timestamp;
+                try {
+                    timestamp = Long.parseLong(m.group(1));
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                long modified = Files.getLastModifiedTime(entry, LinkOption.NOFOLLOW_LINKS).toMillis();
+                snapshots.add(new Snapshot(entry, timestamp, modified));
+            }
+        }
+        snapshots.sort(Comparator.comparingLong(Snapshot::timestamp).reversed()
+                .thenComparing(Comparator.comparingLong(Snapshot::modifiedMillis).reversed())
+                .thenComparing(snap -> snap.path().getFileName().toString(),
+                        Comparator.reverseOrder()));
+        List<Path> pruned = new ArrayList<>();
+        for (int i = keep; i < snapshots.size(); i++) {
+            Path target = snapshots.get(i).path();
+            // 刪除前再確認非符號連結（防列舉後被換置）；是連結則跳過不刪。
+            if (Files.isSymbolicLink(target)) {
+                continue;
+            }
+            secureDelete(target);
+            pruned.add(target);
+        }
+        return List.copyOf(pruned);
     }
 
     // ---------- 復原演練 ----------

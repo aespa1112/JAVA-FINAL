@@ -297,5 +297,11 @@ public class TaxExportAssemblyTest {
                 assembly.assembleWithholding("12345678", "測試商行", "  "));
         assertThrows(BusinessException.class, () ->
                 assembly.assembleWithholding("12345678", "測試商行", "# 僅說明\n"));
+        // M2：未知所得類別（白名單外）整批拒絕並指出第幾筆
+        ex = assertThrows(BusinessException.class, () ->
+                assembly.assembleWithholding("12345678", "測試商行",
+                        okLine + "\n陳大華|B223456789|LOTTERY|2026-03-15|50000|5000"));
+        assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("白名單"), ex.getMessage());
     }
 }

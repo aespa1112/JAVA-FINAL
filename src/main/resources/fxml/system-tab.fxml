@@ -50,6 +50,31 @@
     </HBox>
     <Label fx:id="regulationHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
     <Separator/>
+    <Label text="稅率版本登記" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label wrapText="true"
+           text="只新增、不覆寫、不刪除：登記未來生效版本時舊版保留，生效日前計算仍用現行版本。登記僅限會計師（CHECKER），由服務層強制並寫審計紀錄（TAX_RATE_REGISTER）；稅別選項來自服務層列舉（VAT／CIT／DIV_NONRES 及 WH_所得類別_RES／_NONRES）。費率以百分比數值輸入（如 5 表示 5%），本頁不預填任何新費率；新費率須以官方公告為準，試算結果仍為 INTERNAL_ESTIMATE_ONLY。"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="現行版本（每稅別一列，含已登記未來生效版本）:"/>
+        <Button text="重新整理" onAction="#onRefreshTaxRates" styleClass="button"/>
+    </HBox>
+    <ListView fx:id="taxRateCurrentList" prefHeight="140"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="稅別:"/>
+        <ComboBox fx:id="taxRateTypeCombo" prefWidth="260"/>
+        <Label text="費率（%）:"/>
+        <TextField fx:id="taxRatePercentField" promptText="如 5 表示 5%" prefWidth="110"/>
+        <Label text="生效日（未來日期）:"/>
+        <DatePicker fx:id="taxRateEffectiveDatePicker" prefWidth="140"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="備註:"/>
+        <TextField fx:id="taxRateNoteField" prefWidth="520"
+                   promptText="說明新版依據（須以官方公告為準）；不得憑空編造"/>
+        <Button fx:id="registerTaxRateButton" text="登記未來生效版本"
+                onAction="#onRegisterTaxRate" styleClass="button-success"/>
+    </HBox>
+    <Label fx:id="taxRateHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
+    <Separator/>
     <Label text="固定資產折舊方法與用量（用量型：生產數量法／工作時間法）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <Label wrapText="true"
            text="方法變更僅限會計師（CHECKER），由服務層強制；變更為用量型方法須填預估總量並持久化至資產主檔。每月用量登錄後不可直接改寫，更正須由 CHECKER 作廢重登（已過帳月份須先紅字沖銷原折舊傳票）；依用量提列與批次提列建立折舊草稿（制單人為目前操作者，僅 MAKER 可制單、由服務層強制，過帳須由另一位 CHECKER 執行）。批次提列以所填月份 1 日為草稿日期，對全部 ACTIVE 資產各建一張草稿；按量法資產須先登錄該月用量，未登錄、已提足等跳過情形逐筆列明原因，不靜默跳過。預估總量變更會建立追補／迴轉草稿。"/>

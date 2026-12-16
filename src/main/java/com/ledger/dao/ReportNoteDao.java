@@ -37,6 +37,9 @@ public class ReportNoteDao {
     /** 「說明」自由文字欄位的 key；其值即 report_notes.content（見類別說明）。 */
     public static final String DESCRIPTION_KEY = "description";
 
+    /** OCI 附註「本期其他綜合損益金額」欄位的 key（M4 勾稽對象，選填金額）。 */
+    public static final String OCI_AMOUNT_KEY = "oci_amount";
+
     /** 附註欄位型別（值與 schema v15 report_note_fields.field_type 一致）。 */
     public enum FieldType {
         /** 單行文字。 */
@@ -121,7 +124,7 @@ public class ReportNoteDao {
                 description())),
         OTHER_COMPREHENSIVE_INCOME("OTHER_COMPREHENSIVE_INCOME", "其他綜合損益", List.of(
                 text("oci_component", "OCI 組成項目"),
-                amount("oci_amount", "本期其他綜合損益金額"),
+                amount(OCI_AMOUNT_KEY, "本期其他綜合損益金額"),
                 amount("tax_effect_amount", "所得稅影響金額"),
                 amount("reclassification_amount", "重分類調整金額"),
                 description())),

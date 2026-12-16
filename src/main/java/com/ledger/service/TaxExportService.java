@@ -11,6 +11,8 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -39,7 +41,10 @@ import java.util.regex.Pattern;
  * <p>扣繳多筆（L3）：CSV 與固定格式皆接受多筆清單，逐筆驗證
  * （{@link #validateWithholdingRows(List)}：必填、統編格式、金額
  * minor units 不可為負且扣繳稅額不得大於給付總額、給付日期、所得
- * 類別非空），任一筆不合法整批拒絕並指出第幾筆。總額核對：CSV 末列
+ * 類別白名單），任一筆不合法整批拒絕並指出第幾筆。所得類別白名單
+ * （M2，{@link #WITHHOLDING_INCOME_CATEGORIES}）為本系統設計、非法規
+ * 列舉；驗證在匯出組裝共同路徑（validateWithholdingRows），CSV 與
+ * 固定格式皆受保護。總額核對：CSV 末列
  * 「合計（N 筆）」、固定格式末列 {@code # 合計} 說明列，皆含給付總額／
  * 扣繳稅額／給付淨額合計（{@link #summarizeWithholding(List)}，溢位
  * 拒絕）；固定格式欄寬不足（姓名／身分證字號／所得類別／金額超寬）
@@ -56,6 +61,33 @@ public class TaxExportService {
     public static final String EXPORT_POSITIONING =
             "供外部官方申報系統使用的資料檔，非申報本身；正式申報須在財政部／國稅局官方申報系統辦理。"
             + "格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY）。";
+
+    /**
+     * 扣繳匯出所得類別白名單（M2，退職類別經核准納入）：SALARY／
+     * RENT／PROFESSIONAL／ROYALTY／COMMISSION／INTEREST／
+     * COMPETITION_PRIZE／RETIREMENT_SEVERANCE／DIVIDEND，共 9 類，
+     * 與 L4 種子類別（WH_*_RES／_NONRES）完全一致，扣繳試算與匯出
+     * 支援類別相同。此白名單為本系統設計，<b>非法規列舉</b>，不宣稱
+     * 為財政部所得類別代碼；實際申報前須依當期財政部公布格式核對。
+     */
+    public static final List<String> WITHHOLDING_INCOME_CATEGORIES = List.of(
+            "SALARY", "RENT", "PROFESSIONAL", "ROYALTY",
+            "COMMISSION", "INTEREST", "COMPETITION_PRIZE",
+            "RETIREMENT_SEVERANCE", "DIVIDEND");
+
+    private static final Set<String> WITHHOLDING_CATEGORY_SET =
+            Set.copyOf(WITHHOLDING_INCOME_CATEGORIES);
+
+    /**
+     * 所得類別正規化（M2）：去除前後空白並轉大寫，比照既有慣例
+     * （TaxExportAssemblyService 組裝時轉大寫、
+     * TaxRateVersionService.withholdingRate trim＋轉大寫）。
+     * null 回傳空字串。匯出輸出正規化後類別。
+     */
+    public static String normalizeIncomeCategory(String incomeCategory) {
+        return incomeCategory == null ? ""
+                : incomeCategory.trim().toUpperCase(Locale.ROOT);
+    }
 
     private static final Pattern GUI_PATTERN = Pattern.compile("^\\d{8}$");
     private static final DateTimeFormatter DATE_BASIC = DateTimeFormatter.BASIC_ISO_DATE;
@@ -144,7 +176,7 @@ public class TaxExportService {
                 "給付總額（元）", "扣繳稅額（元）", "給付淨額（元）")).append("\n");
         for (WithholdingRow r : rows) {
             sb.append(String.join(",", escapeCsv(r.payerGui()), escapeCsv(r.payerName()),
-                    escapeCsv(r.payeeName()), escapeCsv(r.payeeIdNo()), escapeCsv(r.incomeCategory()),
+                    escapeCsv(r.payeeName()), escapeCsv(r.payeeIdNo()), escapeCsv(normalizeIncomeCategory(r.incomeCategory())),
                     r.paymentDate().toString(),
                     formatMoney(r.grossMinor()), formatMoney(r.withheldMinor()),
                     formatMoney(r.netMinor()))).append("\n");
@@ -188,7 +220,7 @@ public class TaxExportService {
             if (r.payeeIdNo().length() > 10) {
                 throw new BusinessException(prefix + "所得人身分證字號／統一編號逾固定格式欄寬（10 字元），拒絕截斷匯出");
             }
-            if (r.incomeCategory().length() > 20) {
+            if (normalizeIncomeCategory(r.incomeCategory()).length() > 20) {
                 throw new BusinessException(prefix + "所得類別逾固定格式欄寬（20 字元），拒絕截斷匯出");
             }
             if (formatMoney(r.grossMinor()).length() > 12
@@ -203,7 +235,7 @@ public class TaxExportService {
             sb.append(padRight(r.payerGui(), 8))
                     .append(padRight(r.payeeName(), 20))
                     .append(padRight(r.payeeIdNo(), 10))
-                    .append(padRight(r.incomeCategory(), 20))
+                    .append(padRight(normalizeIncomeCategory(r.incomeCategory()), 20))
                     .append(r.paymentDate().format(DATE_BASIC))
                     .append(padLeft(formatMoney(r.grossMinor()), 12))
                     .append(padLeft(formatMoney(r.withheldMinor()), 12))
@@ -297,11 +329,14 @@ public class TaxExportService {
     }
 
     /**
-     * 扣繳多筆逐筆驗證（L3）：清單不可為空；每筆必填（所得人姓名、
-     * 身分證字號／統編、所得類別、給付日期）、扣繳單位統編 8 碼、
-     * 金額（minor units）不可為負且扣繳稅額不得大於給付總額。
-     * 任一筆不合法整批拒絕，訊息指出第幾筆。所得類別維持既有單筆
-     * 驗證（非空自由文字，如 RENT），不另設類別白名單。
+     * 扣繳多筆逐筆驗證（L3，M2 白名單）：清單不可為空；每筆必填
+     * （所得人姓名、身分證字號／統編、所得類別、給付日期）、扣繳單位
+     * 統編 8 碼、金額（minor units）不可為負且扣繳稅額不得大於給付
+     * 總額。任一筆不合法整批拒絕，訊息指出第幾筆。所得類別須在
+     * 白名單 {@link #WITHHOLDING_INCOME_CATEGORIES} 內（系統設計、
+     * 非法規列舉）；正規化為去除前後空白＋轉大寫（比照既有組裝／
+     * 試算慣例），未知類別逐筆拒絕並指出筆號與允許類別。本方法為
+     * CSV 與固定格式匯出及多筆組裝的共同驗證路徑。
      */
     public void validateWithholdingRows(List<WithholdingRow> rows) {
         if (rows == null || rows.isEmpty()) {
@@ -324,6 +359,12 @@ public class TaxExportService {
             }
             if (r.incomeCategory() == null || r.incomeCategory().isBlank()) {
                 throw new BusinessException(prefix + "所得類別不可為空");
+            }
+            if (!WITHHOLDING_CATEGORY_SET.contains(normalizeIncomeCategory(r.incomeCategory()))) {
+                throw new BusinessException(prefix + "所得類別不在允許白名單內: "
+                        + r.incomeCategory().trim()
+                        + "（允許類別：" + String.join("／", WITHHOLDING_INCOME_CATEGORIES)
+                        + "；白名單為系統設計、非法規列舉）");
             }
             if (r.paymentDate() == null) {
                 throw new BusinessException(prefix + "給付日期不可為空");

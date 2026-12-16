@@ -289,9 +289,28 @@ noteTitleField.getText(), fields, SessionContext.getUser());
 noteVersionLabel.setText("已儲存為 v" + saved.version()
 + "（" + saved.updatedAt() + "，建立者：" + saved.createdBy() + "）");
 onLoadNote();
+// M4：OCI 附註唯讀勾稽——不一致僅警告，不阻擋儲存（已儲存為新版）、不自動改寫任一邊。
+var ociWarning = noteService.ociReconciliationWarning(saved);
+if (ociWarning.isPresent()) {
+host.showWarn("已儲存（OCI 勾稽警告）", type.label() + "（" + year + " 年度）已儲存為 v" + saved.version() + "，舊版保留可查。\n" + ociWarning.get());
+} else {
 host.showInfo("儲存成功", type.label() + "（" + year + " 年度）已儲存為 v" + saved.version() + "，舊版保留可查。");
+}
 } catch (Exception e) {
 host.showError("儲存附註失敗", e.getMessage());
+}
+}
+
+/**
+ * M4：匯出年度 OCI 附註勾稽警告（最新版不一致時回傳警告文字，
+ * 一致／未填本期金額／無 OCI 附註時回傳 null）。唯讀，不阻擋匯出。
+ */
+private String ociExportWarning(int year) {
+try {
+return noteService.getLatest(year, NoteType.OTHER_COMPREHENSIVE_INCOME.code())
+.flatMap(noteService::ociReconciliationWarning).orElse(null);
+} catch (Exception e) {
+return null;
 }
 }
 
@@ -311,7 +330,12 @@ File file = chooser.showSaveDialog(null);
 if (file != null) {
 try {
 reportService.exportNotesCsv(year, file.toPath());
+String ociWarn = ociExportWarning(year);
+if (ociWarn != null) {
+host.showWarn("匯出成功（OCI 勾稽警告）", year + " 年度附註已成功匯出至:\n" + file.getAbsolutePath() + "\n" + ociWarn + "\n匯出檔欄位明細已加註差異金額。");
+} else {
 host.showInfo("匯出成功", year + " 年度附註已成功匯出至:\n" + file.getAbsolutePath());
+}
 } catch (Exception e) {
 host.showError("匯出失敗", e.getMessage());
 }
@@ -326,7 +350,10 @@ if (year < 0) {
 host.showWarn("提示", "請輸入正確的年度（例如 2026）");
 return;
 }
-exportXlsx("匯出財務報表附註 Excel", "Report_Notes_" + year + ".xlsx", year + " 年度附註",
+// M4：OCI 勾稽不一致時於匯出成功訊息附警告（匯出檔欄位明細另加註差異）；不阻擋匯出。
+String ociWarn = ociExportWarning(year);
+exportXlsx("匯出財務報表附註 Excel", "Report_Notes_" + year + ".xlsx",
+year + " 年度附註" + (ociWarn == null ? "" : "（OCI 勾稽警告：" + ociWarn + " 匯出檔欄位明細已加註差異金額）"),
 target -> reportService.exportNotesXlsx(year, target));
 }
 
