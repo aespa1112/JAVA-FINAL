@@ -180,7 +180,7 @@
                     <Button text="組裝並匯出營所稅結算 CSV" onAction="#onExportCitCsv" styleClass="button-success"/>
                 </HBox>
                 <Label wrapText="true"
-                       text="扣繳（多筆人工輸入，L3）：下方文字區每行一筆，| 分隔六欄——所得人姓名|身分證字號／統編|所得類別|給付日期(yyyy-MM-dd)|給付總額(元)|扣繳稅額(元)，例：王小明|A123456789|RENT|2026-03-01|30000|3000。空行與 # 開頭說明行略過；逐筆驗證，任一筆不合法整批拒絕並指出第幾行／第幾筆；匯出檔含筆數與合計供總額核對（INTERNAL_ESTIMATE_ONLY）。"/>
+                       text="扣繳（多筆人工輸入，L3）：下方文字區每行一筆，| 分隔六欄——所得人姓名|身分證字號／統編|所得類別|給付日期(yyyy-MM-dd)|給付總額(元)|扣繳稅額(元)，例：王小明|A123456789|RENT|2026-03-01|30000|3000。空行與 # 開頭說明行略過；所得類別限白名單 SALARY／RENT／PROFESSIONAL／ROYALTY／COMMISSION／INTEREST／COMPETITION_PRIZE／RETIREMENT_SEVERANCE／DIVIDEND（系統設計、非法規列舉；大小寫與前後空白自動正規化），未知類別逐筆拒絕；逐筆驗證，任一筆不合法整批拒絕並指出第幾行／第幾筆；匯出檔含筆數與合計供總額核對（INTERNAL_ESTIMATE_ONLY）。"/>
                 <TextArea fx:id="whRowsArea" prefRowCount="6"
                           promptText="每行一筆：所得人姓名|身分證字號／統編|所得類別|給付日期(yyyy-MM-dd)|給付總額(元)|扣繳稅額(元)"/>
                 <HBox spacing="10" alignment="CENTER_LEFT">

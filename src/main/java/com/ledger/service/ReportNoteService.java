@@ -2,6 +2,7 @@ package com.ledger.service;
 
 import com.ledger.config.SessionContext;
 import com.ledger.dao.ReportDao;
+import com.ledger.dao.ReportDaoExtra;
 import com.ledger.dao.ReportNoteDao;
 import com.ledger.dao.ReportNoteDao.FieldType;
 import com.ledger.dao.ReportNoteDao.FieldValue;
@@ -40,6 +41,11 @@ import java.util.Optional;
  *       以 minor units 儲存、日期 yyyy-MM-dd、比率 0–100、正整數）；
  *       「說明」欄位必填且即 report_notes.content，舊自由文字 API
  *       {@link #saveNote} 等同僅填說明欄位，舊資料零改寫對應說明欄位。</li>
+ *   <li>M4：OCI 附註「本期金額」（oci_amount）唯讀勾稽
+ *       （{@link #checkOciReconciliation}）：與附註所屬年度 34xx 淨變動
+ *       （報表同一計算來源 {@link ReportDaoExtra#ociChange}）比對，
+ *       不一致僅警告、不阻擋儲存、不自動改寫任一邊；未填本期金額
+ *       （選填欄位）不警告。</li>
  * </ul>
  */
 public class ReportNoteService {
@@ -53,13 +59,19 @@ public class ReportNoteService {
     static final int MAX_DESCRIPTION_LENGTH = 10_000;
 
     private final ReportNoteDao noteDao;
+    private final ReportDaoExtra reportDaoExtra;
 
     public ReportNoteService() {
         this(new ReportNoteDao());
     }
 
     public ReportNoteService(ReportNoteDao noteDao) {
+        this(noteDao, new ReportDaoExtra());
+    }
+
+    public ReportNoteService(ReportNoteDao noteDao, ReportDaoExtra reportDaoExtra) {
         this.noteDao = noteDao;
+        this.reportDaoExtra = reportDaoExtra;
     }
 
     /** 某類附註的結構化欄位定義（供 UI 呈現與呼叫端組裝輸入）。 */
@@ -243,6 +255,93 @@ public class ReportNoteService {
             return saved.get().content();
         }
         return ReportDao.defaultClassificationStandardText();
+    }
+
+    /**
+     * OCI 附註勾稽結果（M4，金額皆 minor units）。
+     * {@code differenceMinor} 定義為<b>附註金額 − 34xx 淨變動</b>
+     * （正值表示附註金額大於帳上 34xx 淨變動，負值反之）。
+     */
+    public record OciNoteReconciliation(int fiscalYear, long noteAmountMinor,
+                                        long ledgerOciMinor, long differenceMinor) {
+        /** 附註金額與 34xx 淨變動是否一致（差異為 0）。 */
+        public boolean matches() {
+            return differenceMinor == 0L;
+        }
+
+        /** 帶正負號的差異金額（元字串，如 +299,500.00／-500.00）。 */
+        public String signedDifferenceText() {
+            return (differenceMinor > 0 ? "+" : "") + MoneyUtil.format(differenceMinor);
+        }
+
+        /** 不一致時的警告文字（一致時亦可產生，內容明示差異方向定義）。 */
+        public String warningText() {
+            return "OCI 附註勾稽警告（" + fiscalYear + " 年度）：附註本期金額 "
+                    + MoneyUtil.format(noteAmountMinor) + " 元與該年度 34xx 淨變動 "
+                    + MoneyUtil.format(ledgerOciMinor) + " 元不一致，差異（附註金額 − 34xx 淨變動）= "
+                    + signedDifferenceText() + " 元。僅警告，不阻擋儲存、不自動改寫任一邊，請人工核對。";
+        }
+
+        /** 匯出附註欄位明細的差異加註（M4）。 */
+        public String exportAnnotation() {
+            return "OCI勾稽警告：差異（附註金額−34xx淨變動）=" + signedDifferenceText()
+                    + "元（附註金額=" + MoneyUtil.format(noteAmountMinor)
+                    + "元；34xx淨變動=" + MoneyUtil.format(ledgerOciMinor) + "元）";
+        }
+    }
+
+    /**
+     * OCI 附註唯讀勾稽（M4）：比對附註「本期其他綜合損益金額」
+     * （{@code oci_amount}，人工登錄）與附註所屬年度的 34xx 淨變動。
+     * 34xx 淨變動採報表同一計算來源
+     * {@link ReportDaoExtra#ociChange}（期間為該年度 1 月 1 日至
+     * 12 月 31 日、已過帳非年結傳票、34xx EQUITY 貸方淨額變動），
+     * 不另寫一套口徑。金額以 minor units 比較，差異定義為
+     * 附註金額 − 34xx 淨變動。
+     *
+     * <p>非 OCI 附註、或未填本期金額（選填欄位）時回傳空（不警告）；
+     * 本方法唯讀，不修改附註或帳務資料。</p>
+     */
+    public Optional<OciNoteReconciliation> checkOciReconciliation(ReportNote note) {
+        if (note == null
+                || !NoteType.OTHER_COMPREHENSIVE_INCOME.code().equals(note.noteType())) {
+            return Optional.empty();
+        }
+        String rawAmount = note.fieldValue(ReportNoteDao.OCI_AMOUNT_KEY);
+        if (rawAmount == null || rawAmount.isBlank()) {
+            return Optional.empty();
+        }
+        long noteAmountMinor;
+        try {
+            noteAmountMinor = MoneyUtil.toMinor(rawAmount.trim());
+        } catch (RuntimeException e) {
+            throw new BusinessException("OCI 附註本期金額格式無效: " + rawAmount, e);
+        }
+        int year = note.fiscalYear();
+        long ledgerOciMinor;
+        try {
+            ledgerOciMinor = reportDaoExtra.ociChange(year + "-01-01", year + "-12-31");
+        } catch (SQLException e) {
+            throw new BusinessException("OCI 附註勾稽查詢 34xx 淨變動失敗: " + e.getMessage(), e);
+        }
+        long differenceMinor;
+        try {
+            differenceMinor = Math.subtractExact(noteAmountMinor, ledgerOciMinor);
+        } catch (ArithmeticException e) {
+            throw new BusinessException("OCI 附註勾稽差異金額溢位", e);
+        }
+        return Optional.of(new OciNoteReconciliation(
+                year, noteAmountMinor, ledgerOciMinor, differenceMinor));
+    }
+
+    /**
+     * OCI 附註勾稽警告文字（M4）：不一致時回傳警告，一致／未填本期
+     * 金額／非 OCI 附註時回傳空。供儲存與匯出時顯示，不阻擋任何操作。
+     */
+    public Optional<String> ociReconciliationWarning(ReportNote note) {
+        return checkOciReconciliation(note)
+                .filter(r -> !r.matches())
+                .map(OciNoteReconciliation::warningText);
     }
 
     /** 當年度是否有人工登錄的分類標準附註（供匯出時標示來源用）。 */

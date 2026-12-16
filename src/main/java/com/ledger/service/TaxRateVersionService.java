@@ -12,6 +12,9 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -166,6 +169,28 @@ public class TaxRateVersionService {
         return isResident
                 ? rateFor(spec.residentTaxType(), paymentDate, spec.residentFallback())
                 : rateFor(spec.nonResidentTaxType(), paymentDate, spec.nonResidentFallback());
+    }
+
+    /**
+     * 已知稅別代碼列舉（M1，唯讀）：既有稅別（VAT／CIT／DIV_NONRES）
+     * ＋ L4 扣繳稅別（{@code WH_<所得類別>_RES／_NONRES}，取自
+     * {@link #WITHHOLDING_SPECS} 定義）。供 UI 登記下拉選項使用，選項
+     * 來源即服務層定義本身，不在 UI 另寫一份會漂移的清單；新增扣繳
+     * 類別時只改 WITHHOLDING_SPECS，下拉自動跟上。順序：既有稅別在前，
+     * 扣繳稅別依代碼排序。股利居住者 0% 不登記，故無對應稅別代碼
+     * （非居住者為 DIV_NONRES）。
+     */
+    public List<String> knownTaxTypes() {
+        LinkedHashSet<String> types = new LinkedHashSet<>(
+                List.of(TAX_VAT, TAX_CIT, TAX_DIVIDEND_NONRESIDENT));
+        List<String> withholding = new ArrayList<>();
+        for (WithholdingSpec spec : WITHHOLDING_SPECS.values()) {
+            withholding.add(spec.residentTaxType());
+            withholding.add(spec.nonResidentTaxType());
+        }
+        withholding.sort(Comparator.naturalOrder());
+        types.addAll(withholding);
+        return List.copyOf(types);
     }
 
     /** 列出某稅別全部版本（生效日升冪，舊版保留）。 */

@@ -1,6 +1,8 @@
 package com.ledger;
 
 import com.ledger.config.DbManager;
+import com.ledger.controller.system.SystemTabController;
+import com.ledger.dao.TaxRateVersionDao.TaxRateVersion;
 import com.ledger.config.SessionContext;
 import com.ledger.dao.AccountDao;
 import com.ledger.dao.FiscalPeriodDao;
@@ -351,6 +353,60 @@ public class TaxVersionTest {
                 assertEquals(1, rs.getInt(1));
             }
         }
+    }
+
+    @Test
+    @DisplayName("M1: 已知稅別列舉來自服務層定義（既有稅別＋WH_*_RES／_NONRES 共 19 個）")
+    void knownTaxTypesEnumeration() {
+        List<String> types = rateService.knownTaxTypes();
+        assertEquals(19, types.size(), "VAT／CIT／DIV_NONRES＋8 類扣繳×2＝19，實際 " + types);
+        assertEquals(List.of("VAT", "CIT", "DIV_NONRES"), types.subList(0, 3),
+                "既有稅別在前");
+        for (String cat : List.of("SALARY", "RENT", "PROFESSIONAL", "ROYALTY", "COMMISSION",
+                "INTEREST", "COMPETITION_PRIZE", "RETIREMENT_SEVERANCE")) {
+            assertTrue(types.contains("WH_" + cat + "_RES"), cat + " 居住者稅別");
+            assertTrue(types.contains("WH_" + cat + "_NONRES"), cat + " 非居住者稅別");
+        }
+        // 列舉與版本表種子一致：每個列舉稅別皆有種子版本（下拉不會選到無版本稅別）
+        for (String taxType : types) {
+            assertFalse(rateService.listVersions(taxType).isEmpty(),
+                    taxType + " 應有種子版本");
+        }
+        // 唯讀：回傳清單不可修改
+        assertThrows(UnsupportedOperationException.class, () -> types.add("HACK"));
+    }
+
+    @Test
+    @DisplayName("M1: 稅率登記 UI 輔助——現行版本列表列、費率百分比解析與拒絕路徑")
+    void taxRateUiHelpers() {
+        LocalDate today = LocalDate.of(2026, 12, 16);
+        List<TaxRateVersion> versions = List.of(
+                new TaxRateVersion(1, "VAT", new BigDecimal("0.05"),
+                        LocalDate.of(1986, 4, 1), null, "種子"),
+                new TaxRateVersion(2, "VAT", new BigDecimal("0.06"),
+                        LocalDate.of(2027, 1, 1), null, "測試用未來稅率"),
+                new TaxRateVersion(3, "WH_RENT_RES", new BigDecimal("0.10"),
+                        LocalDate.of(2010, 1, 1), null, null));
+        List<String> rows = SystemTabController.describeTaxRateVersions(
+                List.of("VAT", "WH_RENT_RES", "CIT"), versions, today);
+        assertEquals(3, rows.size(), "每稅別一列");
+        assertTrue(rows.get(0).contains("VAT：現行 5%"), rows.get(0));
+        assertTrue(rows.get(0).contains("未來生效 6%"), rows.get(0));
+        assertTrue(rows.get(0).contains("2027-01-01"), rows.get(0));
+        assertTrue(rows.get(1).contains("WH_RENT_RES：現行 10%"), rows.get(1));
+        assertTrue(rows.get(2).contains("CIT：無適用版本"), rows.get(2));
+
+        // 費率百分比解析：5 → 0.05、5.5 → 0.055
+        assertEquals(0, new BigDecimal("0.05").compareTo(
+                SystemTabController.parseTaxRatePercent("5")));
+        assertEquals(0, new BigDecimal("0.055").compareTo(
+                SystemTabController.parseTaxRatePercent(" 5.5 ")));
+        for (String bad : List.of("", " ", "abc", "0", "-1", "100", "150")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> SystemTabController.parseTaxRatePercent(bad), "應拒絕: '" + bad + "'");
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> SystemTabController.parseTaxRatePercent(null));
     }
 
     @Test

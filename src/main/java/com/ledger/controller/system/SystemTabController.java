@@ -5,10 +5,12 @@ import com.ledger.model.FixedAsset;
 import com.ledger.model.OperatorRole;
 import com.ledger.model.Voucher;
 import com.ledger.dao.RegulationVersionDao.RegulationVersion;
+import com.ledger.dao.TaxRateVersionDao.TaxRateVersion;
 import com.ledger.service.AdjustmentService;
 import com.ledger.service.FixedAssetService;
 import com.ledger.service.RegulationVersionService;
 import com.ledger.service.SignatureImageService;
+import com.ledger.service.TaxRateVersionService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
@@ -32,7 +34,10 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 系統設定分頁：商業名稱（company_name）設定。
@@ -76,6 +81,14 @@ import java.util.List;
  * {@link SignatureImageService} 服務層；UI 只傳目前登入操作者、
  * 不做自己的角色判斷，權限不足時顯示服務層訊息。內部簽核圖檔，
  * 不是政府 CA 電子簽章、不具電子簽章法效力（UI 明示）。</p>
+ * <p>M1：同分頁另含稅率版本登記入口（現行版本列表＋登記未來生效
+ * 版本）。稅別下拉選項來自 {@link TaxRateVersionService#knownTaxTypes()}
+ * 服務層列舉（既有稅別＋WH_*_RES／_NONRES），UI 不另寫清單；登記
+ * 僅限 CHECKER 與審計皆在服務層強制，UI 只以目前登入 Session 操作、
+ * 不做自己的角色判斷（registerRate 不接受操作者參數，服務層以
+ * Session 為準），權限不足時顯示服務層訊息。費率以百分比數值輸入
+ * （如 5 表示 5%）；生效日須為未來日期（本入口用途為預先登記未來
+ * 生效版本，服務層本身不限制日期）。不預填任何新費率。</p>
  */
 public class SystemTabController {
 
@@ -93,6 +106,14 @@ public class SystemTabController {
     @FXML private TextField regulationNoteField;
     @FXML private Button registerRegulationButton;
     @FXML private Label regulationHint;
+
+    @FXML private ListView<String> taxRateCurrentList;
+    @FXML private ComboBox<String> taxRateTypeCombo;
+    @FXML private TextField taxRatePercentField;
+    @FXML private DatePicker taxRateEffectiveDatePicker;
+    @FXML private TextField taxRateNoteField;
+    @FXML private Button registerTaxRateButton;
+    @FXML private Label taxRateHint;
 
     @FXML private TextField depreciationAssetCodeField;
     @FXML private Button depreciationQueryButton;
@@ -150,6 +171,7 @@ public class SystemTabController {
     private RegulationVersionService regulationService;
     private FixedAssetService fixedAssetService;
     private SignatureImageService signatureImageService;
+    private TaxRateVersionService taxRateVersionService;
 
     @FXML
     public void initialize() {
@@ -157,8 +179,10 @@ public class SystemTabController {
         regulationService = new RegulationVersionService();
         fixedAssetService = new FixedAssetService();
         signatureImageService = new SignatureImageService();
+        taxRateVersionService = new TaxRateVersionService();
         refreshCompanyName();
         initRegulationRegistry();
+        initTaxRateRegistry();
         initDepreciationSection();
         initAssetListSection();
         initAttachmentRuleSection();
@@ -301,6 +325,155 @@ public class SystemTabController {
             regulationHint.setText("適用年度格式錯誤，請輸入西元年（如 2026）或留空。");
         } catch (Exception e) {
             regulationHint.setText("登記失敗：" + e.getMessage());
+        }
+    }
+
+    // ---- 稅率版本登記（M1） ----
+
+    private void initTaxRateRegistry() {
+        if (taxRateTypeCombo == null) {
+            return;
+        }
+        // 下拉選項來自服務層列舉（既有定義），UI 不另寫一份清單。
+        taxRateTypeCombo.setItems(
+                FXCollections.observableArrayList(taxRateVersionService.knownTaxTypes()));
+        if (!taxRateTypeCombo.getItems().isEmpty()) {
+            taxRateTypeCombo.setValue(taxRateTypeCombo.getItems().get(0));
+        }
+        taxRateEffectiveDatePicker.setValue(LocalDate.now().plusDays(1));
+        // 首次載入失敗（如資料庫尚未就緒）不阻擋分頁開啟，留待按「重新整理」重試。
+        try {
+            onRefreshTaxRates();
+        } catch (Exception e) {
+            taxRateHint.setText("稅率版本載入失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 現行版本列表列（M1）：每稅別一列——今日適用版本（生效日 ≤ 今日
+     * 之最近者）與已登記的未來生效版本；查無適用版本時明示（計算時
+     * 退回服務層 fallback）。稅別順序依 knownTaxTypes 列舉；版本表
+     * 中不在列舉內的稅別（舊資料）亦列出，不靜默隱藏。
+     */
+    public static List<String> describeTaxRateVersions(
+            List<String> knownTaxTypes, List<TaxRateVersion> versions, LocalDate today) {
+        Map<String, List<TaxRateVersion>> byType = new LinkedHashMap<>();
+        for (String taxType : knownTaxTypes) {
+            byType.put(taxType, new ArrayList<>());
+        }
+        for (TaxRateVersion v : versions) {
+            byType.computeIfAbsent(v.taxType(), k -> new ArrayList<>()).add(v);
+        }
+        List<String> rows = new ArrayList<>();
+        for (Map.Entry<String, List<TaxRateVersion>> entry : byType.entrySet()) {
+            List<TaxRateVersion> list = new ArrayList<>(entry.getValue());
+            list.sort(Comparator.comparing(TaxRateVersion::effectiveDate)
+                    .thenComparingLong(TaxRateVersion::id));
+            TaxRateVersion current = null;
+            List<TaxRateVersion> future = new ArrayList<>();
+            for (TaxRateVersion v : list) {
+                if (v.effectiveDate().isAfter(today)) {
+                    future.add(v);
+                } else {
+                    current = v;
+                }
+            }
+            StringBuilder row = new StringBuilder(entry.getKey()).append("：");
+            if (current == null) {
+                row.append("無適用版本（計算時退回服務層 fallback）");
+            } else {
+                row.append("現行 ").append(describeTaxRate(current));
+            }
+            for (TaxRateVersion v : future) {
+                row.append("；未來生效 ").append(describeTaxRate(v));
+            }
+            rows.add(row.toString());
+        }
+        return rows;
+    }
+
+    private static String describeTaxRate(TaxRateVersion v) {
+        return v.rate().multiply(new BigDecimal("100")).stripTrailingZeros().toPlainString()
+                + "%（生效日 " + v.effectiveDate()
+                + (v.fiscalYear() != null ? "，適用年度 " + v.fiscalYear() : "")
+                + "）" + (v.note() != null && !v.note().isBlank() ? " — " + v.note() : "");
+    }
+
+    /** 費率百分比輸入解析（M1）：如 "5"／"5.5" 表示 5%／5.5%，轉小數稅率；須大於 0、小於 100。 */
+    public static BigDecimal parseTaxRatePercent(String text) {
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("請輸入費率（百分比數值，如 5 表示 5%）。");
+        }
+        BigDecimal percent;
+        try {
+            percent = new BigDecimal(text.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("費率格式錯誤，請輸入百分比數值（如 5 表示 5%）。", e);
+        }
+        if (percent.compareTo(BigDecimal.ZERO) <= 0
+                || percent.compareTo(new BigDecimal("100")) >= 0) {
+            throw new IllegalArgumentException("費率須大於 0%、小於 100%（百分比數值，如 5 表示 5%）。");
+        }
+        return percent.movePointLeft(2);
+    }
+
+    /** 重新整理現行稅率版本列表（每稅別一列，含已登記未來生效版本）。 */
+    @FXML
+    public void onRefreshTaxRates() {
+        if (taxRateCurrentList == null) {
+            return;
+        }
+        try {
+            List<String> rows = describeTaxRateVersions(
+                    taxRateVersionService.knownTaxTypes(),
+                    taxRateVersionService.listAllVersions(), LocalDate.now());
+            taxRateCurrentList.setItems(FXCollections.observableArrayList(rows));
+            taxRateHint.setText("現行版本共 " + rows.size()
+                    + " 個稅別；登記新版本僅限會計師（CHECKER），由服務層強制並寫審計。");
+        } catch (Exception e) {
+            taxRateHint.setText("稅率版本載入失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 登記未來生效稅率版本（M1）：CHECKER 強制與審計在服務層
+     * （registerRate 以目前登入 Session 為準、不接受前端操作者），
+     * UI 不做自己的角色判斷、不預填新費率。生效日須為未來日期
+     * （本入口為預先登記未來生效版本；已生效版本之補登記不在此入口）。
+     */
+    @FXML
+    public void onRegisterTaxRate() {
+        if (taxRateTypeCombo == null) {
+            return;
+        }
+        try {
+            String taxType = taxRateTypeCombo.getValue();
+            if (taxType == null || taxType.isBlank()) {
+                taxRateHint.setText("請先選取稅別。");
+                return;
+            }
+            BigDecimal rate = parseTaxRatePercent(taxRatePercentField.getText());
+            LocalDate effective = taxRateEffectiveDatePicker.getValue();
+            if (effective == null) {
+                taxRateHint.setText("請先選取生效日。");
+                return;
+            }
+            if (!effective.isAfter(LocalDate.now())) {
+                taxRateHint.setText("生效日須為未來日期（本入口登記未來生效版本）："
+                        + effective + " 不是未來日期。");
+                return;
+            }
+            String note = taxRateNoteField.getText();
+            TaxRateVersion saved = taxRateVersionService.registerRate(
+                    taxType.trim(), rate, effective, null,
+                    note == null || note.isBlank() ? null : note.trim());
+            onRefreshTaxRates();
+            taxRateHint.setText("已登記：" + saved.taxType() + " "
+                    + describeTaxRate(saved) + "（舊版保留；生效日前計算仍用現行版本）");
+        } catch (IllegalArgumentException e) {
+            taxRateHint.setText(e.getMessage());
+        } catch (Exception e) {
+            taxRateHint.setText("登記失敗：" + e.getMessage());
         }
     }
 

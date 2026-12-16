@@ -634,4 +634,81 @@ public class BackupSecurityTest {
         backupService.restore(legacy, Paths.get(TEST_DB_PATH), "Bob", true);
         assertEquals(1, voucherDao.countAll(), "系統忙排除後還原應成功");
     }
+
+    @Test
+    @DisplayName("B14: 還原成功後明文安全快照保留最近 3 份（M3：逾此覆寫刪除＋審計；其他檔案與符號連結不刪）")
+    void safetySnapshotRetentionAfterRestore() throws Exception {
+        assertEquals(3, BackupService.SAFETY_PRE_RESTORE_RETENTION_COUNT);
+        createPostedVoucher("2026-11-05", "快照保留測試", "1000.00");
+        Path backupFile = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+
+        // 預置 5 份舊安全快照（檔名時間戳遞增）＋不符合模式的檔案
+        List<Path> oldSnapshots = new java.util.ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            Path snap = backupDir.resolve("safety_pre_restore_" + (1_000_000_000_000L + i * 1000L) + ".db");
+            Files.writeString(snap, "old plaintext snapshot " + i);
+            oldSnapshots.add(snap);
+        }
+        Path otherFile = backupDir.resolve("keep_me.db");
+        Files.writeString(otherFile, "not a safety snapshot");
+        Path lookalike = backupDir.resolve("safety_pre_restore_abc.db");
+        Files.writeString(lookalike, "timestamp not numeric");
+        Path dirLookalike = backupDir.resolve("safety_pre_restore_9999999999999.db");
+        Files.createDirectories(dirLookalike);
+        // 符號連結（檔名符合模式、時間戳最舊）：不跟隨、不刪連結與目標
+        Path linkTarget = backupDir.resolve("link_target.db");
+        Files.writeString(linkTarget, "link target must survive");
+        Path link = backupDir.resolve("safety_pre_restore_1.db");
+        boolean linkCreated = true;
+        try {
+            Files.createSymbolicLink(link, linkTarget);
+        } catch (IOException | UnsupportedOperationException e) {
+            linkCreated = false; // 平台不支援符號連結時略過連結斷言
+        }
+
+        createDraftVoucher("2026-11-06", "干擾資料", "50.00");
+        backupService.restore(backupFile, Paths.get(TEST_DB_PATH), "Bob");
+        assertEquals(1, voucherDao.countAll(), "還原本身應成功");
+
+        // 保留最近 3 份一般檔案快照：本次還原新快照＋最舊中最新 2 份；
+        // 其餘 3 份舊快照已刪除
+        assertFalse(Files.exists(oldSnapshots.get(0)), "最舊快照應被清理");
+        assertFalse(Files.exists(oldSnapshots.get(1)), "次舊快照應被清理");
+        assertFalse(Files.exists(oldSnapshots.get(2)), "第三舊快照應被清理");
+        assertTrue(Files.exists(oldSnapshots.get(3)), "保留範圍內快照不刪");
+        assertTrue(Files.exists(oldSnapshots.get(4)), "保留範圍內快照不刪");
+        try (var stream = Files.list(backupDir)) {
+            long regularSnapshots = stream
+                    .filter(f -> f.getFileName().toString()
+                            .matches("safety_pre_restore_\\d+\\.db"))
+                    .filter(f -> Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    .count();
+            assertEquals(3, regularSnapshots, "一般檔案安全快照應只剩最近 3 份（含本次）");
+        }
+        // 不符合模式／目錄／符號連結目標皆不刪
+        assertTrue(Files.exists(otherFile), "其他檔案不刪");
+        assertTrue(Files.exists(lookalike), "時間戳非數字者不符合模式，不刪");
+        assertTrue(Files.isDirectory(dirLookalike), "目錄不刪");
+        if (linkCreated) {
+            assertTrue(Files.isSymbolicLink(link), "符號連結本身不刪");
+            assertEquals("link target must survive", Files.readString(linkTarget),
+                    "符號連結目標不跟隨刪除");
+        }
+        // 清理審計寫入還原後新庫
+        assertEquals(1, auditActionCount("SAFETY_SNAPSHOT_PRUNED"));
+        assertEquals(0, auditActionCount("SAFETY_SNAPSHOT_PRUNE_FAILED"));
+
+        // 再次還原：快照數仍維持 3（新快照加入、最舊一份被清理），不累積
+        backupService.restore(backupFile, Paths.get(TEST_DB_PATH), "Bob");
+        try (var stream = Files.list(backupDir)) {
+            long regularSnapshots = stream
+                    .filter(f -> f.getFileName().toString()
+                            .matches("safety_pre_restore_\\d+\\.db"))
+                    .filter(f -> Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    .count();
+            assertEquals(3, regularSnapshots, "再次還原後仍只保留最近 3 份");
+        }
+        assertFalse(Files.exists(oldSnapshots.get(3)), "第二次清理應刪當時最舊一份");
+        assertTrue(Files.exists(oldSnapshots.get(4)));
+    }
 }

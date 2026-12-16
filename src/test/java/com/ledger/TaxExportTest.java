@@ -267,6 +267,55 @@ public class TaxExportTest {
     }
 
     @Test
+    @DisplayName("M2: 扣繳所得類別白名單——未知類別逐筆拒絕指出筆號（CSV／固定格式／合計共同路徑），正規化大小寫與空白")
+    void withholdingCategoryWhitelist() {
+        WithholdingRow ok = new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", "RENT",
+                LocalDate.of(2026, 3, 1), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000"));
+        // 白名單全類別皆可匯出
+        for (String cat : TaxExportService.WITHHOLDING_INCOME_CATEGORIES) {
+            WithholdingRow row = new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", cat,
+                    LocalDate.of(2026, 3, 1), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000"));
+            assertTrue(exportService.exportWithholdingCsv(List.of(row)).contains(cat), cat);
+        }
+        assertEquals(List.of("SALARY", "RENT", "PROFESSIONAL", "ROYALTY",
+                        "COMMISSION", "INTEREST", "COMPETITION_PRIZE",
+                        "RETIREMENT_SEVERANCE", "DIVIDEND"),
+                TaxExportService.WITHHOLDING_INCOME_CATEGORIES);
+        // 未知類別：第 2 筆拒絕，訊息指出筆號、類別與白名單（系統設計、非法規列舉）
+        WithholdingRow unknown = new WithholdingRow("12345678", "測試商行", "陳大華", "B223456789", "LOTTERY",
+                LocalDate.of(2026, 3, 2), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000"));
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> exportService.exportWithholdingCsv(List.of(ok, unknown)));
+        assertTrue(ex.getMessage().contains("第 2 筆"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("LOTTERY"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("白名單"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("非法規列舉"), ex.getMessage());
+        // 固定格式與合計走同一共同驗證路徑，同樣拒絕
+        ex = assertThrows(BusinessException.class,
+                () -> exportService.exportWithholdingFixedWidth(List.of(unknown)));
+        assertTrue(ex.getMessage().contains("第 1 筆"), ex.getMessage());
+        assertThrows(BusinessException.class,
+                () -> exportService.summarizeWithholding(List.of(ok, unknown)));
+        // 退職類別經核准納入白名單（與 L4 種子類別一致）：CSV 與固定格式皆成功
+        WithholdingRow retirement = new WithholdingRow("12345678", "測試商行", "陳大華", "B223456789",
+                "RETIREMENT_SEVERANCE", LocalDate.of(2026, 3, 2),
+                MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("1800"));
+        assertTrue(exportService.exportWithholdingCsv(List.of(retirement))
+                .contains("\"RETIREMENT_SEVERANCE\""));
+        String retirementFixed = exportService.exportWithholdingFixedWidth(List.of(retirement));
+        assertEquals("RETIREMENT_SEVERANCE",
+                retirementFixed.split("\n")[1].substring(38, 58));
+        // 正規化：前後空白＋小寫 → 大寫輸出（CSV 與固定格式皆然）
+        WithholdingRow messy = new WithholdingRow("12345678", "測試商行", "王小明", "A123456789", " rent ",
+                LocalDate.of(2026, 3, 1), MoneyUtil.toMinor("30000"), MoneyUtil.toMinor("3000"));
+        assertTrue(exportService.exportWithholdingCsv(List.of(messy)).contains("\"RENT\""));
+        String fixed = exportService.exportWithholdingFixedWidth(List.of(messy));
+        assertTrue(fixed.split("\n")[1].substring(38, 58).startsWith("RENT"), fixed);
+        assertEquals("RENT", TaxExportService.normalizeIncomeCategory(" rent "));
+        assertEquals("", TaxExportService.normalizeIncomeCategory(null));
+    }
+
+    @Test
     @DisplayName("L3: 扣繳多筆合計核對（summarize 與 CSV 合計列筆數；合計溢位整批拒絕）")
     void withholdingTotalsSummary() {
         List<WithholdingRow> rows = List.of(

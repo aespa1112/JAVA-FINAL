@@ -53,7 +53,9 @@ import java.util.regex.Pattern;
  * <p>扣繳多筆（L3）：所得人資料帳上無來源，維持人工輸入，改為多筆
  * 清單組裝（{@link #assembleWithholding(String, String, String)}：
  * 文字區逐行、{@code |} 分隔六欄），逐行解析、逐筆驗證，任一行／
- * 一筆不合法整批拒絕並指出第幾行／第幾筆；匯出與總額核對見
+ * 一筆不合法整批拒絕並指出第幾行／第幾筆；所得類別白名單（M2，
+ * 系統設計、非法規列舉）由共同驗證路徑
+ * {@link TaxExportService#validateWithholdingRows} 強制；匯出與總額核對見
  * {@link TaxExportService}。格式自訂、{@code INTERNAL_ESTIMATE_ONLY}，
  * 不發明財政部格式。</p>
  *
@@ -185,7 +187,8 @@ public class TaxExportAssemblyService {
      * {@code 所得人姓名|身分證字號／統編|所得類別|給付日期(yyyy-MM-dd)|給付總額(元)|扣繳稅額(元)}，
      * 例 {@code 王小明|A123456789|RENT|2026-03-01|30000|3000}。空行與
      * {@code #} 開頭說明行略過。金額經 {@link MoneyUtil#toMinor(String)}
-     * 轉 minor units（分）；所得類別轉大寫（如 rent → RENT），其餘
+     * 轉 minor units（分）；所得類別去除空白並轉大寫（如 rent → RENT，
+     * 須在 M2 白名單內，未知類別逐筆拒絕指出筆號），其餘
      * 欄位原樣保留。扣繳單位統編／名稱為整批共用（表頭欄位）。</p>
      *
      * <p>逐行解析錯誤（欄數不符、日期／金額格式錯誤、金額空白）指出

@@ -146,7 +146,9 @@ public class ReportService {
      * 在 CSV 匯出檔尾附加附註區段（P1-03）。當年度無附註且不需分類標準時
      * 不附加任何內容，既有匯出輸出完全不變。
      * 附註內容的換行在 CSV 內以空白取代（維持每筆附註一行，利於逐行讀取）；
-     * 「內容」為說明欄位值，結構化欄位值另列「欄位明細」欄（標籤=值）。
+     * 「內容」為說明欄位值，結構化欄位值另列「欄位明細」欄（標籤=值）；
+     * OCI 附註勾稽不一致時欄位明細加註差異金額（M4，見
+     * {@link #fieldDetailTextWithOciWarning}）。
      */
     private void appendNotesSection(BufferedWriter writer, int fiscalYear,
                                     boolean includeClassificationDisclosure) throws IOException {
@@ -164,7 +166,7 @@ public class ReportService {
                     escapeCsv(note.title()),
                     escapeCsv("v" + note.version()),
                     escapeCsv(note.content().replaceAll("\\R", " ")),
-                    escapeCsv(note.fieldDetailText())));
+                    escapeCsv(fieldDetailTextWithOciWarning(note))));
         }
         if (includeClassificationDisclosure && !hasClassification) {
             writer.write(String.format("%s,%s,%s,%s,%s\n",
@@ -174,6 +176,24 @@ public class ReportService {
                     escapeCsv(noteService.getClassificationDisclosure(fiscalYear).replaceAll("\\R", " ")),
                     escapeCsv("")));
         }
+    }
+
+    /**
+     * 匯出「欄位明細」文字（M4）：OCI 附註本期金額與該年度 34xx
+     * 淨變動不一致時，於欄位明細加註差異金額（差異＝附註金額 −
+     * 34xx 淨變動，帶正負號；勾稽口徑見
+     * {@link ReportNoteService#checkOciReconciliation}）。一致、未填
+     * 本期金額或非 OCI 附註時與原欄位明細相同。僅加註，不阻擋匯出、
+     * 不改寫附註或帳務任一邊。
+     */
+    private String fieldDetailTextWithOciWarning(ReportNote note) {
+        String detail = note.fieldDetailText();
+        var reconciliation = noteService.checkOciReconciliation(note);
+        if (reconciliation.isEmpty() || reconciliation.get().matches()) {
+            return detail;
+        }
+        String annotation = reconciliation.get().exportAnnotation();
+        return detail.isEmpty() ? annotation : detail + "；" + annotation;
     }
 
     /** 某年度附註單獨 CSV 匯出（最新版，各類型一列）。 */
@@ -191,7 +211,7 @@ public class ReportService {
                         escapeCsv(note.createdBy()),
                         escapeCsv(note.updatedAt()),
                         escapeCsv(note.content().replaceAll("\\R", " ")),
-                        escapeCsv(note.fieldDetailText())));
+                        escapeCsv(fieldDetailTextWithOciWarning(note))));
             }
         }
     }
@@ -203,7 +223,7 @@ public class ReportService {
         for (ReportNote note : notes) {
             rows.add(new Object[]{
                     note.fiscalYear(), note.typeLabel(), note.title(), note.version(),
-                    note.createdBy(), note.updatedAt(), note.content(), note.fieldDetailText()});
+                    note.createdBy(), note.updatedAt(), note.content(), fieldDetailTextWithOciWarning(note)});
         }
         writeXlsx(targetFile, "附註",
                 new String[]{"年度", "附註類型", "標題", "版本", "建立者", "更新時間", "內容", "欄位明細"},
@@ -809,7 +829,7 @@ public class ReportService {
             setTextCell(row, 4, note.createdBy());
             setTextCell(row, 5, note.updatedAt());
             setTextCell(row, 6, note.content());
-            setTextCell(row, 7, note.fieldDetailText());
+            setTextCell(row, 7, fieldDetailTextWithOciWarning(note));
         }
         if (notes.isEmpty()) {
             Row row = sheet.createRow(rowIdx++);
