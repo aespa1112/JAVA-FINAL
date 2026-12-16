@@ -39,7 +39,7 @@ import java.util.regex.Pattern;
  * </ul>
  *
  * <p>扣繳多筆（L3）：CSV 與固定格式皆接受多筆清單，逐筆驗證
- * （{@link #validateWithholdingRows(List)}：必填、統編格式、金額
+ * （{@link #validateWithholdingRows(List)}：必填、統編格式與檢查碼、金額
  * minor units 不可為負且扣繳稅額不得大於給付總額、給付日期、所得
  * 類別白名單），任一筆不合法整批拒絕並指出第幾筆。所得類別白名單
  * （M2，{@link #WITHHOLDING_INCOME_CATEGORIES}）為本系統設計、非法規
@@ -92,10 +92,27 @@ public class TaxExportService {
     private static final Pattern GUI_PATTERN = Pattern.compile("^\\d{8}$");
     private static final DateTimeFormatter DATE_BASIC = DateTimeFormatter.BASIC_ISO_DATE;
 
-    /** 401 營業稅申報資料（一期，金額皆以「分」計，匯出時轉為元）。 */
+    /**
+     * 401 營業稅申報資料（一期，金額皆以「分」計，匯出時轉為元）。
+     * {@code warnings} 為組裝時附帶的警告（N4：期間彙總偵測疑似結轉
+     * 拆分登打，提示人工核對，不阻擋組裝／匯出）；無警告時為空清單。
+     */
     public record Vat401Data(String gui, String companyName, int rocYear, int biMonthlyPeriod,
                              long salesMinor, long outputVatMinor, long deductibleInputVatMinor,
-                             long priorCreditMinor, long taxPayableMinor, long carryforwardMinor) {
+                             long priorCreditMinor, long taxPayableMinor, long carryforwardMinor,
+                             List<String> warnings) {
+        public Vat401Data {
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        }
+
+        /** 無警告的相容建構子（既有呼叫端不變）。 */
+        public Vat401Data(String gui, String companyName, int rocYear, int biMonthlyPeriod,
+                          long salesMinor, long outputVatMinor, long deductibleInputVatMinor,
+                          long priorCreditMinor, long taxPayableMinor, long carryforwardMinor) {
+            this(gui, companyName, rocYear, biMonthlyPeriod, salesMinor, outputVatMinor,
+                    deductibleInputVatMinor, priorCreditMinor, taxPayableMinor, carryforwardMinor,
+                    List.of());
+        }
     }
 
     /** 扣繳憑單媒體申報資料（一筆給付）。金額皆以「分」計，匯出時轉為元。 */
@@ -125,6 +142,11 @@ public class TaxExportService {
         requireVat401(data);
         StringBuilder sb = new StringBuilder();
         sb.append(escapeCsv("資料檔定位：" + EXPORT_POSITIONING)).append("\n");
+        // N4：組裝警告（如疑似結轉拆分）同步寫入檔案定位文字之後，
+        // 提示人工核對；無警告時檔案格式與既有完全相同。
+        for (String warning : data.warnings()) {
+            sb.append(escapeCsv("警告：" + warning)).append("\n");
+        }
         sb.append(String.join(",", "統一編號", "營業人名稱", "申報民國年", "申報期別（雙月）",
                 "銷售額（元）", "銷項稅額（元）", "可扣抵進項稅額（元）", "上期留抵稅額（元）",
                 "本期應納稅額（元）", "留抵稅額（元）")).append("\n");
@@ -351,11 +373,20 @@ public class TaxExportService {
             if (r.payerGui() == null || !GUI_PATTERN.matcher(r.payerGui().trim()).matches()) {
                 throw new BusinessException(prefix + "扣繳單位統一編號格式無效（須為 8 碼數字）: " + r.payerGui());
             }
+            if (!new TaiwanTaxComplianceService().isValidGuiNumber(r.payerGui().trim())) {
+                throw new BusinessException(prefix + "扣繳單位統一編號未通過檢查碼驗證: " + r.payerGui().trim());
+            }
             if (r.payeeName() == null || r.payeeName().isBlank()) {
                 throw new BusinessException(prefix + "所得人姓名不可為空");
             }
             if (r.payeeIdNo() == null || r.payeeIdNo().isBlank()) {
                 throw new BusinessException(prefix + "所得人身分證字號／統一編號不可為空");
+            }
+            // N1：所得人欄位為 8 碼數字者視為統一編號，逐筆驗檢查碼；
+            // 身分證字號等非 8 碼數字格式不套用統編檢查碼。
+            if (GUI_PATTERN.matcher(r.payeeIdNo().trim()).matches()
+                    && !new TaiwanTaxComplianceService().isValidGuiNumber(r.payeeIdNo().trim())) {
+                throw new BusinessException(prefix + "所得人統一編號未通過檢查碼驗證: " + r.payeeIdNo().trim());
             }
             if (r.incomeCategory() == null || r.incomeCategory().isBlank()) {
                 throw new BusinessException(prefix + "所得類別不可為空");
@@ -400,6 +431,9 @@ public class TaxExportService {
     private void requireGui(String gui, String label) {
         if (gui == null || !GUI_PATTERN.matcher(gui.trim()).matches()) {
             throw new BusinessException(label + "格式無效（須為 8 碼數字）: " + gui);
+        }
+        if (!new TaiwanTaxComplianceService().isValidGuiNumber(gui.trim())) {
+            throw new BusinessException(label + "未通過檢查碼驗證: " + gui.trim());
         }
     }
 

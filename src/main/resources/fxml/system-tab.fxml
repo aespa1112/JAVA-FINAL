@@ -8,13 +8,20 @@
       fx:controller="com.ledger.controller.system.SystemTabController"
       fitToWidth="true">
 <VBox spacing="10" style="-fx-padding: 12px;">
-    <Label text="系統設定 — 商業名稱" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label text="系統設定 — 商業名稱與統一編號" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="商業名稱:"/>
         <TextField fx:id="companyNameField" promptText="例如：某某股份有限公司" prefWidth="320"/>
         <Button fx:id="saveCompanyNameButton" text="儲存" onAction="#onSaveCompanyName" styleClass="button-success"/>
     </HBox>
     <Label fx:id="companyNameHint" text="僅會計師（CHECKER）可修改商業名稱；將顯示於傳票匯出表頭。"
+           style="-fx-text-fill: #64748b;" wrapText="true"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="統一編號:"/>
+        <TextField fx:id="companyTaxIdField" promptText="8 碼數字（檢查碼須通過）" prefWidth="200"/>
+        <Button fx:id="saveCompanyTaxIdButton" text="儲存" onAction="#onSaveCompanyTaxId" styleClass="button-success"/>
+    </HBox>
+    <Label fx:id="companyTaxIdHint" text="僅會計師（CHECKER）可修改統一編號；稅務匯出欄位將預填此設定（可修改），未設定維持人工輸入。"
            style="-fx-text-fill: #64748b;" wrapText="true"/>
     <Separator/>
     <Label text="法規版本登記簿" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>

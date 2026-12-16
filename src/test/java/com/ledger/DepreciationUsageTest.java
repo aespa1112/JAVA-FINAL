@@ -1232,4 +1232,74 @@ public class DepreciationUsageTest {
                 .describeBatchDepreciationSummary(java.time.YearMonth.of(2026, 2), empty)
                 .contains("未建立任何草稿"));
     }
+
+    // =========================================================================
+    // U28：用量更正連動範圍補齊（Batch N2）
+    // =========================================================================
+
+    @Test
+    @DisplayName("U28: 用量更正一併作廢同資產同月未連結折舊草稿（完整標籤），前綴資產／他月／攤銷／已過帳不誤傷")
+    void testU28_CorrectUsageVoidsUnlinkedSameMonthDrafts() throws SQLException {
+        acquireUsage("FA-U28", 100_000L, "UNITS_OF_PRODUCTION", 10_000L);
+        fixedAssetService.recordUsage("FA-U28", "2026-02", new BigDecimal("100"), "Amy");
+        Voucher linked = fixedAssetService.depreciateAsset("2026-02-01", "Amy", "FA-U28");
+
+        AccountDao accountDao = new AccountDao();
+        long depExpId = accountDao.findByCode(DEP_EXP_ACCOUNT).orElseThrow().id();
+        long accDepId = accountDao.findByCode(ACC_DEP_ACCOUNT).orElseThrow().id();
+        java.util.function.BiFunction<String, String, Voucher> manualDraft = (date, summary) ->
+                voucherService.createDraft(date, summary, "Amy", List.of(
+                        new VoucherEntry(1, depExpId, "N2 測試", 1_000L, 0L),
+                        new VoucherEntry(2, accDepId, "N2 測試", 0L, 1_000L)));
+
+        // 未連結原用量列的同資產同月折舊草稿：每月折舊＋追補折舊各一張
+        Voucher unlinkedMonthly = manualDraft.apply("2026-02-15",
+                "【調整】折舊費用（資產編號：FA-U28） 每月 10.00 元（通用調整路徑）");
+        Voucher unlinkedCatchUp = manualDraft.apply("2026-02-20",
+                "【調整】預估總產量變更追補折舊（資產編號：FA-U28） 10.00 元");
+        // 不應誤傷：前綴相同資產（FA-U280）、同資產他月、攤銷草稿
+        Voucher prefixAsset = manualDraft.apply("2026-02-15",
+                "【調整】折舊費用（資產編號：FA-U280） 每月 10.00 元");
+        Voucher otherMonth = manualDraft.apply("2026-03-01",
+                "【調整】折舊費用（資產編號：FA-U28） 每月 10.00 元");
+        Voucher amortisation = manualDraft.apply("2026-02-15",
+                "【調整】攤銷費用（資產編號：FA-U28） 每月 10.00 元");
+        // 已過帳的同資產同月追補折舊：不動（維持先紅字沖銷）
+        Voucher postedCatchUp = manualDraft.apply("2026-02-10",
+                "【調整】追補折舊（資產編號：FA-U28） 10.00 元");
+        post(postedCatchUp);
+        // 已作廢的同資產同月草稿：不重複處理
+        Voucher alreadyVoid = manualDraft.apply("2026-02-15",
+                "【調整】折舊費用（資產編號：FA-U28） 每月 10.00 元（已人工作廢）");
+        voucherService.voidDraft(alreadyVoid.id(), "人工先行作廢", "Bob");
+        assertEquals(1, auditCount("VOID", alreadyVoid.id()));
+
+        AdjustmentService.DepreciationUsage created = fixedAssetService.correctUsage(
+                "FA-U28", "2026-02", new BigDecimal("250"), "產量誤植", "Bob");
+
+        assertEquals("VOID", voucherStatus(linked.id()), "連結草稿連動作廢（I3）");
+        assertEquals("VOID", voucherStatus(unlinkedMonthly.id()), "未連結每月折舊草稿應連動作廢（N2）");
+        assertEquals("VOID", voucherStatus(unlinkedCatchUp.id()), "未連結追補折舊草稿應連動作廢（N2）");
+        assertEquals("DRAFT", voucherStatus(prefixAsset.id()), "完整標籤比對：FA-U28 不得誤傷 FA-U280");
+        assertEquals("DRAFT", voucherStatus(otherMonth.id()), "他月草稿不連動");
+        assertEquals("DRAFT", voucherStatus(amortisation.id()), "攤銷草稿不連動");
+        assertEquals("POSTED", voucherStatus(postedCatchUp.id()), "已過帳者不動");
+        assertEquals(0, auditCount("VOID", postedCatchUp.id()));
+        assertEquals("VOID", voucherStatus(alreadyVoid.id()));
+        assertEquals(1, auditCount("VOID", alreadyVoid.id()), "已作廢不重複處理");
+
+        // 逐張 VOID 審計註明用量更正連動；USAGE_VOID_CORRECT 記載額外清單
+        for (Voucher v : List.of(unlinkedMonthly, unlinkedCatchUp)) {
+            assertEquals(1, auditCount("VOID", v.id()));
+            String voidAudit = auditNewData("VOID", v.id());
+            assertTrue(voidAudit.contains("用量作廢更正連動"), voidAudit);
+            assertTrue(voidAudit.contains("未連結原用量列"), voidAudit);
+            assertTrue(voidAudit.contains("不自動重建"), voidAudit);
+        }
+        String correctAudit = auditNewData("USAGE_VOID_CORRECT", created.id());
+        assertTrue(correctAudit.contains("additionalVoidedDraftCount=2"), correctAudit);
+        assertTrue(correctAudit.contains(String.valueOf(unlinkedMonthly.id())), correctAudit);
+        assertTrue(correctAudit.contains(String.valueOf(unlinkedCatchUp.id())), correctAudit);
+        assertNull(created.voucherId(), "不自動重建新草稿");
+    }
 }

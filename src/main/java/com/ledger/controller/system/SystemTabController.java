@@ -81,6 +81,9 @@ import java.util.Map;
  * {@link SignatureImageService} 服務層；UI 只傳目前登入操作者、
  * 不做自己的角色判斷，權限不足時顯示服務層訊息。內部簽核圖檔，
  * 不是政府 CA 電子簽章、不具電子簽章法效力（UI 明示）。</p>
+ * <p>N1：同分頁另含統一編號（company_tax_id）設定，比照商業名稱
+ * 僅 CHECKER 可改、服務層驗檢查碼並寫審計；稅務匯出欄位預填此設定
+ * 且可修改，未設定維持人工輸入，不發明統編值。</p>
  * <p>M1：同分頁另含稅率版本登記入口（現行版本列表＋登記未來生效
  * 版本）。稅別下拉選項來自 {@link TaxRateVersionService#knownTaxTypes()}
  * 服務層列舉（既有稅別＋WH_*_RES／_NONRES），UI 不另寫清單；登記
@@ -95,6 +98,9 @@ public class SystemTabController {
     @FXML private TextField companyNameField;
     @FXML private Button saveCompanyNameButton;
     @FXML private Label companyNameHint;
+    @FXML private TextField companyTaxIdField;
+    @FXML private Button saveCompanyTaxIdButton;
+    @FXML private Label companyTaxIdHint;
 
     @FXML private ListView<String> regulationCurrentList;
     @FXML private ComboBox<String> regulationNameCombo;
@@ -181,6 +187,7 @@ public class SystemTabController {
         signatureImageService = new SignatureImageService();
         taxRateVersionService = new TaxRateVersionService();
         refreshCompanyName();
+        refreshCompanyTaxId();
         initRegulationRegistry();
         initTaxRateRegistry();
         initDepreciationSection();
@@ -230,6 +237,54 @@ public class SystemTabController {
         } catch (Exception e) {
             if (companyNameHint != null) {
                 companyNameHint.setText("儲存失敗：" + e.getMessage());
+            }
+        }
+    }
+
+    /** 依目前登入者角色決定統編欄位是否可編輯；僅 CHECKER 可改（N1）。 */
+    public void refreshCompanyTaxId() {
+        if (companyTaxIdField == null) {
+            return;
+        }
+        companyTaxIdField.setText(voucherService.getCompanyTaxId());
+        OperatorRole role = currentRole();
+        boolean editable = role == OperatorRole.CHECKER;
+        companyTaxIdField.setEditable(editable);
+        companyTaxIdField.setDisable(false);
+        if (saveCompanyTaxIdButton != null) {
+            saveCompanyTaxIdButton.setDisable(!editable);
+        }
+        if (companyTaxIdHint != null) {
+            String warn = voucherService.companyTaxIdWarning().map(w -> "⚠ " + w + " ").orElse("");
+            companyTaxIdHint.setText(warn + (editable
+                    ? "僅會計師（CHECKER）可修改統一編號；稅務匯出欄位將預填此設定（可修改），清空儲存表示未設定、維持人工輸入。"
+                    : "統一編號僅會計師（CHECKER）可修改；目前角色為 " + role + "，唯讀。"));
+        }
+    }
+
+    @FXML
+    public void onSaveCompanyTaxId() {
+        if (companyTaxIdField == null) {
+            return;
+        }
+        if (currentRole() != OperatorRole.CHECKER) {
+            if (companyTaxIdHint != null) {
+                companyTaxIdHint.setText("權限不足：僅會計師（CHECKER）可修改統一編號。");
+            }
+            return;
+        }
+        try {
+            voucherService.setCompanyTaxId(companyTaxIdField.getText(), SessionContext.getUser());
+            refreshCompanyTaxId();
+            if (companyTaxIdHint != null) {
+                String saved = companyTaxIdField.getText() == null ? "" : companyTaxIdField.getText().trim();
+                companyTaxIdHint.setText(saved.isEmpty()
+                        ? "已清除統一編號設定；稅務匯出維持人工輸入。"
+                        : "已儲存統一編號：" + saved);
+            }
+        } catch (Exception e) {
+            if (companyTaxIdHint != null) {
+                companyTaxIdHint.setText("儲存失敗：" + e.getMessage());
             }
         }
     }

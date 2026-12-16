@@ -711,4 +711,63 @@ public class BackupSecurityTest {
         assertFalse(Files.exists(oldSnapshots.get(3)), "第二次清理應刪當時最舊一份");
         assertTrue(Files.exists(oldSnapshots.get(4)));
     }
+
+    @Test
+    @DisplayName("B15: 復原演練業務內容檢查（N3：借貸平衡＋審計雜湊鏈＋筆數入 notes；竄改備份 FAIL 不拋例外）")
+    void restoreDrillBusinessCheck() throws Exception {
+        Voucher posted = createPostedVoucher("2026-11-05", "演練業務檢查測試", "1500.00");
+        Path backupFile = backupService.backup(Paths.get(TEST_DB_PATH), backupDir, "Bob");
+
+        // 完好備份：notes 含傳票／已過帳／分錄筆數與業務檢查結果
+        BackupService.RestoreDrillResult ok = backupService.runRestoreDrill(backupFile, "Bob");
+        assertTrue(ok.passed(), "完好備份演練應通過：" + ok.notes());
+        assertTrue(ok.notes().contains("vouchers=1"), ok.notes());
+        assertTrue(ok.notes().contains("posted_vouchers=1"), ok.notes());
+        assertTrue(ok.notes().contains("entries=2"), ok.notes());
+        assertTrue(ok.notes().contains("posted_balance=ok"), ok.notes());
+        assertTrue(ok.notes().contains("audit_chain=ok"), ok.notes());
+        assertTrue(ok.notes().contains("business_check=ok"), ok.notes());
+
+        // 竄改明文備份副本：移除保護觸發器後改已過帳分錄金額（借貸不平衡）
+        // 與審計內容（雜湊鏈損壞），模擬備份內容遭竄改
+        Path tampered = backupDir.resolve("client_tampered_20261105_120000.db");
+        try (Connection conn = DbManager.get();
+             Statement st = conn.createStatement()) {
+            st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
+            String path = tampered.toAbsolutePath().toString().replace("'", "''");
+            Files.deleteIfExists(tampered);
+            st.execute("VACUUM INTO '" + path + "';");
+        }
+        try (Connection raw = java.sql.DriverManager.getConnection(
+                     "jdbc:sqlite:" + tampered.toAbsolutePath());
+             Statement st = raw.createStatement()) {
+            st.execute("DROP TRIGGER IF EXISTS trg_entry_no_update_on_posted");
+            st.execute("DROP TRIGGER IF EXISTS trg_audit_immutable_update");
+            st.execute("UPDATE voucher_entries SET debit_minor = debit_minor + 100 "
+                    + "WHERE voucher_id = " + posted.id() + " AND debit_minor > 0");
+            st.execute("UPDATE audit_log SET new_data = 'tampered' "
+                    + "WHERE id = (SELECT MAX(id) FROM audit_log)");
+        }
+
+        // 演練記 FAIL 並在 notes 指出原因，不拋例外（維持現行回傳慣例）
+        BackupService.RestoreDrillResult fail = backupService.runRestoreDrill(tampered, "Bob");
+        assertFalse(fail.passed(), "業務內容遭竄改的備份演練應失敗：" + fail.notes());
+        assertTrue(fail.notes().contains("business_check=FAIL"), fail.notes());
+        assertTrue(fail.notes().contains("posted_balance=FAIL"), fail.notes());
+        assertTrue(fail.notes().contains(posted.voucherNo()), fail.notes());
+        assertTrue(fail.notes().contains("audit_chain=FAIL"), fail.notes());
+        assertTrue(fail.notes().contains("vouchers=1"), fail.notes());
+        assertTrue(fail.notes().contains("entries=2"), fail.notes());
+        try (Connection conn = DbManager.get();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT result, notes FROM restore_drill_records "
+                     + "ORDER BY id DESC LIMIT 1")) {
+            assertTrue(rs.next());
+            assertEquals("FAIL", rs.getString("result"), "業務檢查失敗應寫入 FAIL 紀錄");
+            assertTrue(rs.getString("notes").contains("business_check=FAIL"));
+        }
+        // 現行帳套不受演練影響：資料與審計鏈完好
+        assertEquals(1, voucherDao.countAll(), "演練不得更動現行庫");
+        assertTrue(auditDao.verifyAuditChain().valid(), "現行庫審計鏈應完好");
+    }
 }

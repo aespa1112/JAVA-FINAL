@@ -484,4 +484,46 @@ public class VoucherFieldsTest {
         assertThrows(BusinessException.class,
                 () -> exportService.exportVouchersCsv(today, yesterday, tempDir.resolve("bad.csv")));
     }
+
+    // ------------------------------------------------------------------
+    // VF-15：統一編號設定（N1，system_meta company_tax_id）
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("VF-15: 統一編號設定僅 CHECKER、檢查碼驗證、審計、未設定警告與清除")
+    void testVF15_CompanyTaxIdSetting() throws Exception {
+        // 未設定：空字串＋警告（不發明統編值，稅務匯出維持人工輸入）
+        assertEquals("", voucherService.getCompanyTaxId());
+        assertTrue(voucherService.companyTaxIdWarning().isPresent(), "未設定應有警告");
+
+        // MAKER 不可設定（職責分離白名單，服務層強制）
+        assertThrows(BusinessException.class,
+                () -> voucherService.setCompanyTaxId("22099131", "Amy"));
+        assertEquals("", voucherService.getCompanyTaxId(), "拒絕後設定不變");
+
+        // CHECKER 設定檢查碼不通過的統編：拒絕並指出該統編，設定不變
+        BusinessException bad = assertThrows(BusinessException.class,
+                () -> voucherService.setCompanyTaxId("12345678", "Bob"));
+        assertTrue(bad.getMessage().contains("檢查碼"), bad.getMessage());
+        assertTrue(bad.getMessage().contains("12345678"), bad.getMessage());
+        assertEquals("", voucherService.getCompanyTaxId());
+
+        // CHECKER 設定檢查碼通過的統編：儲存、警告消失、寫審計
+        voucherService.setCompanyTaxId(" 22099131 ", "Bob");
+        assertEquals("22099131", voucherService.getCompanyTaxId());
+        assertTrue(voucherService.companyTaxIdWarning().isEmpty(), "已設定不應警告");
+        try (Connection conn = DbManager.get();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT COUNT(*) FROM audit_log WHERE action = 'COMPANY_TAX_ID_SET' "
+                             + "AND new_data LIKE '%company_tax_id=22099131%'")) {
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next() && rs.getLong(1) >= 1, "應寫入 COMPANY_TAX_ID_SET 審計");
+            }
+        }
+
+        // 清除設定（空字串）：回到未設定＋警告
+        voucherService.setCompanyTaxId("", "Bob");
+        assertEquals("", voucherService.getCompanyTaxId());
+        assertTrue(voucherService.companyTaxIdWarning().isPresent());
+    }
 }

@@ -122,6 +122,67 @@ public class VoucherService implements VoucherCommandService {
         return Optional.empty();
     }
 
+    // ---- 統一編號（N1：system_meta 鍵 company_tax_id，比照公司名稱） ----
+
+    /** 統一編號設定（system_meta 鍵 company_tax_id；未設定時為空字串）。 */
+    public String getCompanyTaxId() {
+        try (Connection conn = DbManager.get()) {
+            String value = getMetaValue(conn, "company_tax_id", "");
+            return value == null ? "" : value.trim();
+        } catch (SQLException e) {
+            throw new BusinessException("讀取統一編號設定失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 設定統一編號（N1）。僅 CHECKER 可改（比照公司名稱，服務層強制）；
+     * 非空時須通過 8 碼格式與檢查碼驗證（
+     * {@link TaiwanTaxComplianceService#isValidGuiNumber}），未通過拒絕
+     * 並指出該統編；空字串表示清除設定（稅務匯出維持人工輸入）。
+     * 設定與審計（COMPANY_TAX_ID_SET）同一交易寫入。本系統不發明、
+     * 不預填任何統編值，未設定即為空。
+     */
+    public void setCompanyTaxId(String companyTaxId, String operator) {
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp, OperatorRole.CHECKER);
+        String norm = companyTaxId == null ? "" : companyTaxId.trim();
+        if (!norm.isEmpty() && !new TaiwanTaxComplianceService().isValidGuiNumber(norm)) {
+            throw new BusinessException("統一編號未通過檢查碼驗證（須為 8 碼數字且檢查碼正確）: " + norm);
+        }
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                setMetaValue(conn, "company_tax_id", norm);
+                auditDao.log(conn, "COMPANY_TAX_ID_SET", "system_meta", null, normOp,
+                        null, "company_tax_id=" + norm);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("設定統一編號失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 統一編號未設定警告文字（N1：只警告、不阻擋）。已設定回傳空；
+     * 未設定回傳供 UI 顯示的警告（稅務匯出維持人工輸入）。
+     */
+    public Optional<String> companyTaxIdWarning() {
+        if (getCompanyTaxId().isBlank()) {
+            return Optional.of("統一編號尚未設定：稅務匯出統一編號欄位將維持人工輸入，"
+                    + "請由會計師（CHECKER）於系統設定填寫統一編號。");
+        }
+        return Optional.empty();
+    }
+
     // ---- 必要附件規則（商業會計處理準則第 7 條；設定見 docs/voucher-fields-note.md） ----
 
     /** 讀取目前附件規則。預設：WARN 模式、適用種類為空（規則未啟用）、門檻 0 分。 */
