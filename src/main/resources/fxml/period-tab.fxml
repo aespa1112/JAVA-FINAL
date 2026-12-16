@@ -32,7 +32,8 @@
         <Button text="取消銷毀批次" onAction="#onCancelDestruction" styleClass="button-secondary"/>
         <Button text="銷毀批次／證明" onAction="#onListDestructionBatches" styleClass="button-secondary"/>
         <Button text="申請簽名銷毀" onAction="#onRequestSignatureDestruction" styleClass="button-warning"/>
-        <Label text="附件／保管銷毀與簽名銷毀（未被傳票引用之版本）皆雙人批次；申請與核准須為不同 CHECKER，執行人不得為申請人，執行前自動加密備份" style="-fx-text-fill: #6b7280;"/>
+        <Button text="提前刪除銷毀前備份" onAction="#onDeletePreDestructionBackupEarly" styleClass="button-secondary"/>
+        <Label text="附件／保管銷毀與簽名銷毀（未被傳票引用之版本）皆雙人批次；申請與核准須為不同 CHECKER，執行人不得為申請人，執行前自動加密備份（只含資料庫、不含附件／簽名圖檔，豁免排程修剪，執行滿 90 天且已有銷毀後備份時自動清理）" style="-fx-text-fill: #6b7280;"/>
     </HBox>
     <TableView fx:id="periodTable" VBox.vgrow="ALWAYS">
         <columns>

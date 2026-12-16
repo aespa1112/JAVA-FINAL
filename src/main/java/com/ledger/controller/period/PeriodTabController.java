@@ -772,6 +772,71 @@ host.showError("期初失敗", ex.getMessage());
         }
     }
 
+    /**
+     * 提前刪除銷毀前備份（O 批）：呈現保存中標記清單，輸入批次編號
+     * 與理由（必填）並確認後刪除。UI 僅傳目前操作者，CHECKER 與
+     * 理由由服務層強制；刪除含 sidecar 與異地副本、寫審計，銷毀
+     * 證明不變。備份只含資料庫，不含附件／簽名圖檔本身。
+     */
+    @FXML
+    public void onDeletePreDestructionBackupEarly() {
+        try {
+            var active = destructionService.listPreDestructionBackups(currentOperator())
+                    .stream()
+                    .filter(i -> com.ledger.service.BackupService.PRE_DESTRUCTION_ACTIVE.equals(i.status()))
+                    .toList();
+            if (active.isEmpty()) {
+                host.showInfo("提前刪除銷毀前備份", "目前無保存中的銷毀前備份。");
+                return;
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("銷毀前備份豁免排程份數修剪；銷毀執行滿 90 天且銷毀後")
+                    .append("已有一份成功備份時自動清理。到期前提前刪除僅 CHECKER、")
+                    .append("須填理由並寫審計；刪除含 sidecar 與異地副本，")
+                    .append("銷毀證明不變。備份只含資料庫，不含附件／簽名圖檔本身。\n\n");
+            for (var info : active) {
+                sb.append(String.format("批次 %s 執行時間 %s%n    備份：%s%n",
+                        info.batchId(),
+                        info.executedAt() == null ? "（尚未執行完成）" : info.executedAt(),
+                        info.backupPath()));
+            }
+            TextInputDialog batchDlg = new TextInputDialog(active.get(0).batchId());
+            batchDlg.setTitle("提前刪除銷毀前備份");
+            batchDlg.setHeaderText(sb.toString());
+            batchDlg.setContentText("批次編號：");
+            var batchInput = batchDlg.showAndWait();
+            if (batchInput.isEmpty() || batchInput.get().trim().isEmpty()) {
+                host.showWarn("已取消", "未提前刪除銷毀前備份");
+                return;
+            }
+            String batchId = batchInput.get().trim();
+            TextInputDialog reasonDlg = new TextInputDialog();
+            reasonDlg.setTitle("提前刪除銷毀前備份");
+            reasonDlg.setHeaderText("提前刪除理由（必填，將寫入審計）");
+            reasonDlg.setContentText("理由：");
+            var reasonInput = reasonDlg.showAndWait();
+            if (reasonInput.isEmpty() || reasonInput.get().trim().isEmpty()) {
+                host.showWarn("已取消", "提前刪除銷毀前備份必須填寫理由");
+                return;
+            }
+            String body = "將提前刪除批次 " + batchId + " 全部保存中的銷毀前備份"
+                    + "（含 sidecar 與異地副本，覆寫後刪除，不可逆）。\n"
+                    + "理由：" + reasonInput.get().trim() + "\n"
+                    + "銷毀證明不變，刪除事實記於標記紀錄與審計。";
+            if (!confirmWithText("提前刪除銷毀前備份", "確認提前刪除（不可逆）", body)) {
+                host.showWarn("已取消", "未提前刪除銷毀前備份");
+                return;
+            }
+            int deleted = destructionService.deletePreDestructionBackupsEarly(
+                    batchId, reasonInput.get().trim(), currentOperator());
+            host.showInfo("提前刪除完成",
+                    "已刪除批次 " + batchId + " 銷毀前備份 " + deleted + " 份（含 sidecar 與異地副本）。");
+            host.refreshAudits();
+        } catch (Exception e) {
+            host.showError("提前刪除失敗", e.getMessage());
+        }
+    }
+
     /** 查看銷毀批次與銷毀證明清單。 */
     @FXML
     public void onListDestructionBatches() {
