@@ -6,7 +6,9 @@ import com.ledger.exception.BusinessException;
 import com.ledger.policy.ClosingPolicy;
 import com.ledger.policy.RetentionPolicy;
 import com.ledger.policy.TaxPolicy;
+import com.ledger.dao.RegulationVersionDao.RegulationChangeType;
 import com.ledger.service.RegulationVersionService;
+import com.ledger.service.RegulationVersionService.TransitionDetails;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -34,6 +36,12 @@ public class RegulationVersionTest {
     private static final String TEST_DB_PATH = "data/test_regulation_version.db";
 
     private RegulationVersionService service;
+
+    /** P4 結構化過渡欄位（測試資料，官方來源明示為測試用、非真實公告）。 */
+    private static TransitionDetails details() {
+        return new TransitionDetails(2026, RegulationChangeType.AMENDMENT,
+                "測試用官方來源（測試資料，非真實公告文號）");
+    }
 
     @BeforeEach
     void setUp() throws Exception {
@@ -78,7 +86,7 @@ public class RegulationVersionTest {
     @DisplayName("P1-06: CHECKER 登記新版本成功，舊版保留為歷史，現行版本隨之更新")
     void checkerRegistersNewVersion() {
         var v2 = service.registerNewVersion("Bob", "商業會計處理準則", "v2",
-                LocalDate.of(2026, 7, 3), 2026, "v2",
+                LocalDate.of(2026, 7, 3), details(), "v2",
                 "測試用登記：依官方公告本文登記（本測試不代表真實修正內容）");
         assertEquals("v2", v2.version());
         assertEquals("商業會計處理準則", v2.regulationName());
@@ -100,7 +108,7 @@ public class RegulationVersionTest {
         for (String operator : new String[]{"Amy", "Charlie", "Admin"}) {
             assertThrows(BusinessException.class, () ->
                     service.registerNewVersion(operator, "營業稅法", "v2",
-                            LocalDate.of(2026, 7, 3), 2026, "v2", "測試用理由"), operator);
+                            LocalDate.of(2026, 7, 3), details(), "v2", "測試用理由"), operator);
         }
         assertEquals("v1", service.currentVersion("營業稅法").orElseThrow().version());
     }
@@ -110,23 +118,23 @@ public class RegulationVersionTest {
     void registerValidation() {
         assertThrows(BusinessException.class, () ->
                 service.registerNewVersion("Bob", "營業稅法", "v2",
-                        LocalDate.of(2026, 7, 3), 2026, "v2", "   "));
+                        LocalDate.of(2026, 7, 3), details(), "v2", "   "));
         assertThrows(BusinessException.class, () ->
                 service.registerNewVersion("Bob", "營業稅法", "v2",
-                        LocalDate.of(2026, 7, 3), 2026, "v2", null));
+                        LocalDate.of(2026, 7, 3), details(), "v2", null));
         assertThrows(BusinessException.class, () ->
                 service.registerNewVersion("Bob", "", "v2",
-                        LocalDate.of(2026, 7, 3), 2026, "v2", "理由"));
+                        LocalDate.of(2026, 7, 3), details(), "v2", "理由"));
         assertThrows(BusinessException.class, () ->
                 service.registerNewVersion("Bob", "營業稅法", "v2",
-                        null, 2026, "v2", "理由"));
+                        null, details(), "v2", "理由"));
 
         service.registerNewVersion("Bob", "營業稅法", "v2",
-                LocalDate.of(2026, 7, 3), 2026, "v2", "測試用理由");
+                LocalDate.of(2026, 7, 3), details(), "v2", "測試用理由");
         // 同一法規同一版本重複登記拒絕（UNIQUE 約束）
         assertThrows(BusinessException.class, () ->
                 service.registerNewVersion("Bob", "營業稅法", "v2",
-                        LocalDate.of(2026, 7, 4), 2026, "v2", "重複登記"));
+                        LocalDate.of(2026, 7, 4), details(), "v2", "重複登記"));
     }
 
     @Test
@@ -154,5 +162,74 @@ public class RegulationVersionTest {
         assertEquals(5, new RetentionPolicy(Map.of("VOUCHER", 5), "v2").retentionYears("VOUCHER"));
         assertTrue(new ClosingPolicy(12, 11, "CLOSED", "DRAFT", "POSTED", "v2").monthRequiresPriorClose(11));
         assertFalse(new ClosingPolicy(12, 11, "CLOSED", "DRAFT", "POSTED", "v2").monthRequiresPriorClose(12));
+    }
+
+    @Test
+    @DisplayName("P4-01: 結構化過渡欄位登記與讀回——異動類型／適用年度／官方來源可解析，自由文字保留")
+    void structuredTransitionRegistration() {
+        var v2 = service.registerNewVersion("Bob", "營業稅法", "v2",
+                LocalDate.of(2027, 1, 1),
+                new TransitionDetails(2027, RegulationChangeType.INTERPRETATION,
+                        "測試用公告文號（測試資料）"),
+                "v2", "依官方公告本文登記之過渡說明（測試）");
+        assertTrue(v2.structuredTransition());
+        assertEquals(RegulationChangeType.INTERPRETATION, v2.changeType());
+        assertEquals("測試用公告文號（測試資料）", v2.sourceReference());
+        assertEquals(2027, v2.applicableYear(), "適用年度同步寫入既有欄位");
+        assertEquals("依官方公告本文登記之過渡說明（測試）", v2.transitionNoteText(),
+                "自由文字說明不含結構化前綴");
+
+        // 歷史讀回同樣可解析；舊版 v1 仍為非結構化原文
+        var history = service.listHistory("營業稅法");
+        assertEquals(2, history.size());
+        assertTrue(history.get(0).structuredTransition());
+        assertEquals(RegulationChangeType.INTERPRETATION, history.get(0).changeType());
+        assertFalse(history.get(1).structuredTransition(), "種子 v1 為舊紀錄");
+        assertNull(history.get(1).changeType());
+        assertNull(history.get(1).sourceReference());
+        assertEquals(history.get(1).transitionNote(), history.get(1).transitionNoteText(),
+                "舊紀錄原文完整保留可讀");
+        assertTrue(history.get(1).transitionNoteText().contains("待取得官方公告本文"),
+                "2026-07-03 修正維持待官方本文、未登記推測內容");
+    }
+
+    @Test
+    @DisplayName("P4-02: 結構化欄位驗證——缺異動類型／適用年度不合／官方來源空白皆拒絕，現行版本不變")
+    void structuredTransitionValidation() {
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1), null, "v2", "理由"));
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1),
+                        new TransitionDetails(2027, null, "來源"), "v2", "理由"));
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1),
+                        new TransitionDetails(null, RegulationChangeType.AMENDMENT, "來源"),
+                        "v2", "理由"));
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1),
+                        new TransitionDetails(1800, RegulationChangeType.AMENDMENT, "來源"),
+                        "v2", "理由"));
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1),
+                        new TransitionDetails(2200, RegulationChangeType.AMENDMENT, "來源"),
+                        "v2", "理由"));
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1),
+                        new TransitionDetails(2027, RegulationChangeType.AMENDMENT, "  "),
+                        "v2", "理由"));
+        assertThrows(BusinessException.class, () ->
+                service.registerNewVersion("Bob", "營業稅法", "v2",
+                        LocalDate.of(2027, 1, 1),
+                        new TransitionDetails(2027, RegulationChangeType.AMENDMENT, null),
+                        "v2", "理由"));
+        assertEquals("v1", service.currentVersion("營業稅法").orElseThrow().version(),
+                "驗證拒絕不登記、現行版本不變");
+        assertEquals(1, service.listHistory("營業稅法").size());
     }
 }

@@ -193,7 +193,7 @@ CHECKER 於系統設定分頁維護（服務層強制、寫 `COMPANY_TAX_ID_SET`
 | `effective_date` | 生效日 |
 | `applicable_year` | 適用年度 |
 | `policy_version` | 對應政策版本 |
-| `transition_note` | 過渡說明／登記理由（必填） |
+| `transition_note` | 過渡說明／登記理由（必填）；P4 起新登記首行含結構化前綴（見 3.2） |
 
 種子登記（現行已查證規則皆為 `v1`，適用年度 2026）：商業會計法、商業會計處理準則、營業稅法、電子會計資料處理辦法。
 
@@ -201,7 +201,8 @@ CHECKER 於系統設定分頁維護（服務層強制、寫 `COMPANY_TAX_ID_SET`
 
 - 查詢現行版本：`currentVersion(法規名稱)`（生效日最晚者）；`currentVersionString` 未登記者回傳 `null`，不得以 `"v1"` 掩蓋未登記狀態。
 - 列出歷史版本：`listHistory(法規名稱)`（生效日降冪，舊版保留）；`listAllCurrent()` 列出全部法規現行版本。
-- 登記新版本：`registerNewVersion(operator, 法規名稱, 版本, 生效日, 適用年度, 政策版本, 過渡說明)`——**僅 CHECKER**（會計師／審核人，職責分離白名單；MAKER／AUDITOR／ADMIN 皆拒絕），**理由（transition_note）必填**，同一法規同一版本重複登記由資料庫 UNIQUE 約束拒絕。舊版保留為歷史，不覆寫、不刪除（本服務與 DAO 皆不提供 UPDATE／DELETE）。
+- 登記新版本：`registerNewVersion(operator, 法規名稱, 版本, 生效日, 結構化過渡欄位, 政策版本, 過渡說明)`——**僅 CHECKER**（會計師／審核人，職責分離白名單；MAKER／AUDITOR／ADMIN 皆拒絕），**理由（transition_note）必填**，同一法規同一版本重複登記由資料庫 UNIQUE 約束拒絕。舊版保留為歷史，不覆寫、不刪除（本服務與 DAO 皆不提供 UPDATE／DELETE）。
+- 結構化過渡欄位（P4，2026-12-16，不升 schema）：`TransitionDetails(適用年度, 異動類型, 官方來源／公告文號)` 三者皆必填、服務層驗證（適用年度 1900–2100 寫入既有 `applicable_year` 欄位；官方來源須指向官方公告本文、長度上限 200 字元）。儲存採附註式前綴：`transition_note` 首行 `[[transition:v1;change_type=…;applicable_year=…;source_ref=<Base64URL>]]`，其後為自由文字說明；讀回可解析 `changeType()`／`sourceReference()`／`transitionNoteText()`。舊紀錄（種子 v1 等）無前綴，解析為非結構化、**原文完整保留可讀**。異動類型列舉（首次登記／條文修正／廢止／解釋／勘誤／其他）為**本系統登記分類設計，非法規本身之列舉**，不主張法規效力分類。
 
 ### 3.3 Policy 物件法規版本綁定
 
@@ -214,11 +215,13 @@ CHECKER 於系統設定分頁維護（服務層強制、寫 `COMPANY_TAX_ID_SET`
 ### 3.5 UI 入口（C3，2026-12-12）
 
 系統設定分頁「法規版本登記簿」區：現行版本列表（每法規一列）、依法規
-名稱查詢歷史版本、新版本登記表單（法規名稱／版本／生效日／適用年度／
-對應政策版本／登記理由）。登記僅限 CHECKER、理由必填，皆由
-`RegulationVersionService` 服務層強制；UI 只傳目前登入操作者、不做
-自己的角色判斷。2026-07-03 修正內容待官方公告本文後登記，UI 不預填
-任何推測內容。
+名稱查詢歷史版本、新版本登記表單（法規名稱／版本／生效日／適用年度
+（必填）／對應政策版本／異動類型（下拉、必填、不預選）／官方來源／
+公告文號（必填）／登記理由）。登記僅限 CHECKER、結構化欄位驗證與
+理由必填皆由 `RegulationVersionService` 服務層強制；UI 只傳目前登入
+操作者、不做自己的角色判斷。列表顯示結構化欄位，舊紀錄標示「舊紀錄
+（無結構化過渡欄位）」並顯示原文。2026-07-03 修正內容待官方公告
+本文後登記，UI 不預填任何推測內容。
 
 ### 3.6 法條引用範圍（僅限已查證）
 

@@ -143,18 +143,35 @@ public class ReportService {
     }
 
     /**
+     * 當年度是否有人工分類標準文字（P3 四處揭露統一口徑）：分類標準
+     * 附註存在且說明欄位非空白才算人工版；僅有結構化欄位、說明空白
+     * 者揭露文字仍取預設（與
+     * {@link ReportNoteService#getClassificationDisclosure} 同口徑），
+     * 匯出須另附預設揭露列。資產負債表單期／比較期 × CSV／xlsx
+     * 四處共用本判定：人工版出現一次、無人工版時預設列出現一次，
+     * 不重複、不缺漏。
+     */
+    private static boolean hasManualClassificationText(List<ReportNote> notes) {
+        return notes.stream().anyMatch(n ->
+                ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.code().equals(n.noteType())
+                        && n.content() != null && !n.content().isBlank());
+    }
+
+    /**
      * 在 CSV 匯出檔尾附加附註區段（P1-03）。當年度無附註且不需分類標準時
      * 不附加任何內容，既有匯出輸出完全不變。
      * 附註內容的換行在 CSV 內以空白取代（維持每筆附註一行，利於逐行讀取）；
      * 「內容」為說明欄位值，結構化欄位值另列「欄位明細」欄（標籤=值）；
      * OCI 附註勾稽不一致時欄位明細加註差異金額（M4，見
      * {@link #fieldDetailTextWithOciWarning}）。
+     * 分類標準揭露（P3）：人工版優先且只出現一次（即附註列本身）；
+     * 無人工文字時另附預設列（標題「流動與非流動分類標準（預設）」），
+     * 與 xlsx 附註工作表同口徑。
      */
     private void appendNotesSection(BufferedWriter writer, int fiscalYear,
                                     boolean includeClassificationDisclosure) throws IOException {
         List<ReportNote> notes = noteService.listLatest(fiscalYear);
-        boolean hasClassification = notes.stream()
-                .anyMatch(n -> ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.code().equals(n.noteType()));
+        boolean hasClassification = hasManualClassificationText(notes);
         if (notes.isEmpty() && !includeClassificationDisclosure) {
             return;
         }
@@ -804,9 +821,11 @@ public class ReportService {
     }
 
     /**
-     * 在工作簿內新增「附註」工作表（P1-03）：當年度附註最新版各類型一列，
-     * 另於末列附上流動與非流動分類標準揭露文字（人工版優先，否則為預設文字，
-     * 供資產負債表以外的報表匯出亦可查閱分類標準）。
+     * 在工作簿內新增「附註」工作表（P1-03，P3 統一口徑）：當年度附註
+     * 最新版各類型一列；流動與非流動分類標準揭露與 CSV 同口徑——
+     * 人工版即附註列本身、只出現一次（不再於末列重複揭露列），
+     * 無人工文字時末列附預設列（標題「流動與非流動分類標準（預設）」、
+     * 版本「—」，與 CSV 相同；供資產負債表以外的報表匯出亦可查閱）。
      */
     private void addNotesSheet(SXSSFWorkbook wb, CellStyle headerStyle, int fiscalYear) {
         SXSSFSheet sheet = wb.createSheet("附註");
@@ -835,15 +854,17 @@ public class ReportService {
             Row row = sheet.createRow(rowIdx++);
             setTextCell(row, 0, "本年度尚無已登錄之附註");
         }
-        Row stdRow = sheet.createRow(rowIdx++);
-        setIntCell(stdRow, 0, fiscalYear);
-        setTextCell(stdRow, 1, ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.label());
-        setTextCell(stdRow, 2, "流動與非流動分類標準揭露");
-        setTextCell(stdRow, 3, "");
-        setTextCell(stdRow, 4, "");
-        setTextCell(stdRow, 5, "");
-        setTextCell(stdRow, 6, noteService.getClassificationDisclosure(fiscalYear));
-        setTextCell(stdRow, 7, "");
+        if (!hasManualClassificationText(notes)) {
+            Row stdRow = sheet.createRow(rowIdx++);
+            setIntCell(stdRow, 0, fiscalYear);
+            setTextCell(stdRow, 1, ReportNoteDao.NoteType.CLASSIFICATION_STANDARD.label());
+            setTextCell(stdRow, 2, "流動與非流動分類標準（預設）");
+            setTextCell(stdRow, 3, "—");
+            setTextCell(stdRow, 4, "");
+            setTextCell(stdRow, 5, "");
+            setTextCell(stdRow, 6, noteService.getClassificationDisclosure(fiscalYear));
+            setTextCell(stdRow, 7, "");
+        }
         for (int i = 0; i < headers.length; i++) {
             if (i == 6 || i == 7) {
                 sheet.setColumnWidth(i, 120 * 256);

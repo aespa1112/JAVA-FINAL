@@ -538,4 +538,74 @@ public class ReportNotesTest {
         assertEquals(0L, rec2043.ledgerOciMinor(), "2043 年度 34xx 淨變動為 0");
         assertEquals(50_000L, rec2043.differenceMinor());
     }
+
+    private static int countOccurrences(String text, String needle) {
+        int count = 0;
+        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length())) {
+            count++;
+        }
+        return count;
+    }
+
+    private String notesSheetText(Path xlsx) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        try (Workbook wb = openXlsx(xlsx)) {
+            Sheet notes = wb.getSheet("附註");
+            assertNotNull(notes, "xlsx 應有「附註」工作表");
+            for (Row row : notes) {
+                for (int c = 0; c <= 7; c++) {
+                    var cell = row.getCell(c);
+                    if (cell != null
+                            && cell.getCellType() == org.apache.poi.ss.usermodel.CellType.STRING
+                            && cell.getStringCellValue() != null) {
+                        sb.append(cell.getStringCellValue()).append('\n');
+                    }
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 資產負債表四處匯出（單期／比較期 × CSV／xlsx）的附註揭露文字。 */
+    private List<String> balanceSheetFourExports(String tag) throws Exception {
+        Path csv = tempDir.resolve(tag + "_bs.csv");
+        reportService.exportBalanceSheetCsv("2026-12-31", csv);
+        Path compCsv = tempDir.resolve(tag + "_bs_comp.csv");
+        reportService.exportBalanceSheetComparisonCsv("2026-12-31", "2025-12-31", compCsv);
+        Path xlsx = tempDir.resolve(tag + "_bs.xlsx");
+        reportService.exportBalanceSheetXlsx("2026-12-31", xlsx);
+        Path compXlsx = tempDir.resolve(tag + "_bs_comp.xlsx");
+        reportService.exportBalanceSheetComparisonXlsx("2026-12-31", "2025-12-31", compXlsx);
+        return List.of(Files.readString(csv), Files.readString(compCsv),
+                notesSheetText(xlsx), notesSheetText(compXlsx));
+    }
+
+    @Test
+    @DisplayName("N13: 分類標準揭露四處一致（P3）——單期／比較期 × CSV／xlsx，預設與人工版皆只出現一次")
+    void testN13_ClassificationDisclosureConsistentAcrossFourExports() throws Exception {
+        // 無人工附註：四處皆附預設揭露一次，標題口徑一致
+        String defaultText = reportService.getClassificationDisclosure(2026);
+        List<String> defaultExports = balanceSheetFourExports("default");
+        String[] labels = {"單期 CSV", "比較期 CSV", "單期 xlsx", "比較期 xlsx"};
+        for (int i = 0; i < 4; i++) {
+            assertEquals(1, countOccurrences(defaultExports.get(i), defaultText),
+                    labels[i] + " 預設分類標準揭露應恰出現一次");
+            assertTrue(defaultExports.get(i).contains("流動與非流動分類標準（預設）"),
+                    labels[i] + " 預設揭露標題口徑一致");
+        }
+
+        // 有人工附註：四處皆採人工文字一次，不再附預設文字、不重複
+        String manualText = "本公司以營業週期一年區分流動與非流動（人工版）。";
+        noteService.saveNote(2026, "CLASSIFICATION_STANDARD", "流動與非流動分類標準",
+                manualText, "Amy");
+        List<String> manualExports = balanceSheetFourExports("manual");
+        for (int i = 0; i < 4; i++) {
+            assertEquals(1, countOccurrences(manualExports.get(i), manualText),
+                    labels[i] + " 人工分類標準應恰出現一次（xlsx 不得末列重複）");
+            assertFalse(manualExports.get(i).contains("優先依會計科目檔 classification 欄位"),
+                    labels[i] + " 有人工版時不得再輸出預設文字");
+            assertFalse(manualExports.get(i).contains("流動與非流動分類標準（預設）"),
+                    labels[i] + " 有人工版時不得出現預設列標題");
+        }
+    }
 }

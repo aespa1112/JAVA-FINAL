@@ -2,12 +2,14 @@ package com.ledger.dao;
 
 import com.ledger.config.DbManager;
 import com.ledger.exception.BusinessException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
 
@@ -21,13 +23,144 @@ import java.util.Optional;
  * <p>現行已查證規則登記為 v1（四部法規：商業會計法、商業會計處理準則、
  * 營業稅法、電子會計資料處理辦法）。2026-07-03 商業會計處理準則修正的
  * 具體內容待取得官方公告本文後再登記，絕對不要憑空編造條文。</p>
+ *
+ * <p>P4 結構化過渡欄位（不升 schema）：新登記的異動類型、適用年度、
+ * 官方來源（公告文號）以附註式前綴編碼存於 {@code transition_note}
+ * 首行（{@code [[transition:v1;change_type=…;applicable_year=…;
+ * source_ref=<Base64URL>]]}），其後為自由文字過渡說明；適用年度
+ * 同步寫入既有 {@code applicable_year} 欄位。舊紀錄無前綴，解析為
+ * 非結構化、原文完整保留可讀。異動類型列舉為<b>本系統設計</b>，
+ * 非法規本身之列舉。</p>
  */
 public class RegulationVersionDao {
 
-    /** 一筆法規版本登記。 */
+    /**
+     * 法規異動類型（P4）：本系統登記分類設計，<b>非法規本身之列舉</b>，
+     * 僅供登記簿結構化查詢與揭露，不主張法規效力分類。
+     */
+    public enum RegulationChangeType {
+        INITIAL_REGISTRATION("首次登記"),
+        AMENDMENT("條文修正"),
+        REPEAL("廢止"),
+        INTERPRETATION("解釋／函釋"),
+        CORRECTION("勘誤"),
+        OTHER("其他");
+
+        private final String label;
+
+        RegulationChangeType(String label) {
+            this.label = label;
+        }
+
+        public String label() {
+            return label;
+        }
+
+        /** 依顯示標籤查列舉（UI 下拉選項）；未知或空白回傳 null。 */
+        public static RegulationChangeType fromLabel(String label) {
+            if (label == null || label.isBlank()) {
+                return null;
+            }
+            for (RegulationChangeType type : values()) {
+                if (type.label.equals(label.trim())) {
+                    return type;
+                }
+            }
+            return null;
+        }
+    }
+
+    /** 一筆法規版本登記。transitionNote 為儲存原文（含 P4 結構化前綴）。 */
     public record RegulationVersion(long id, String regulationName, String version,
                                     LocalDate effectiveDate, Integer applicableYear,
                                     String policyVersion, String transitionNote) {
+
+        /** 是否為 P4 結構化登記（transition_note 含可解析的結構化前綴）。 */
+        public boolean structuredTransition() {
+            return parseTransition(transitionNote) != null;
+        }
+
+        /** 異動類型（結構化登記者）；舊紀錄或解析失敗回傳 null。 */
+        public RegulationChangeType changeType() {
+            ParsedTransition parsed = parseTransition(transitionNote);
+            return parsed == null ? null : parsed.changeType();
+        }
+
+        /** 官方來源／公告文號（結構化登記者）；舊紀錄回傳 null。 */
+        public String sourceReference() {
+            ParsedTransition parsed = parseTransition(transitionNote);
+            return parsed == null ? null : parsed.sourceReference();
+        }
+
+        /**
+         * 自由文字過渡說明：結構化登記者為前綴之後的原文；舊紀錄
+         * 為 transition_note 全文（原文保留可讀，不改寫）。
+         */
+        public String transitionNoteText() {
+            ParsedTransition parsed = parseTransition(transitionNote);
+            return parsed == null ? transitionNote : parsed.noteText();
+        }
+    }
+
+    private record ParsedTransition(RegulationChangeType changeType, Integer applicableYear,
+                                    String sourceReference, String noteText) {}
+
+    private static final String TRANSITION_PREFIX = "[[transition:v1;";
+
+    /**
+     * 編碼 P4 結構化過渡欄位＋自由文字說明為 transition_note 儲存值。
+     * 官方來源以 Base64URL 編碼，避免分隔字元污染前綴格式。
+     */
+    public static String encodeTransitionNote(RegulationChangeType changeType,
+                                              Integer applicableYear, String sourceReference,
+                                              String noteText) {
+        String source = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                sourceReference.trim().getBytes(StandardCharsets.UTF_8));
+        return TRANSITION_PREFIX + "change_type=" + changeType.name()
+                + ";applicable_year=" + applicableYear
+                + ";source_ref=" + source + "]]\n" + noteText.trim();
+    }
+
+    /** 解析結構化前綴；無前綴或格式不符回傳 null（視為舊紀錄原文）。 */
+    private static ParsedTransition parseTransition(String transitionNote) {
+        if (transitionNote == null || !transitionNote.startsWith(TRANSITION_PREFIX)) {
+            return null;
+        }
+        int end = transitionNote.indexOf("]]\n");
+        if (end < 0) {
+            return null;
+        }
+        String header = transitionNote.substring(TRANSITION_PREFIX.length(), end);
+        RegulationChangeType changeType = null;
+        Integer applicableYear = null;
+        String sourceReference = null;
+        try {
+            for (String field : header.split(";")) {
+                int eq = field.indexOf('=');
+                if (eq <= 0) {
+                    return null;
+                }
+                String key = field.substring(0, eq);
+                String value = field.substring(eq + 1);
+                switch (key) {
+                    case "change_type" -> changeType = RegulationChangeType.valueOf(value);
+                    case "applicable_year" -> applicableYear = Integer.valueOf(value);
+                    case "source_ref" -> sourceReference = new String(
+                            Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8);
+                    default -> {
+                        return null;
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (changeType == null || applicableYear == null
+                || sourceReference == null || sourceReference.isBlank()) {
+            return null;
+        }
+        return new ParsedTransition(changeType, applicableYear, sourceReference,
+                transitionNote.substring(end + 3));
     }
 
     /** 依法規名稱取現行版本：生效日最晚者（同日則取最新登記，id 最大者）。 */

@@ -83,15 +83,21 @@ import java.util.logging.Logger;
  * 舊版，UI 明示警告。使用者離職／停用不自動刪除簽名，無自動
  * 刪除路徑。簽名為內部簽核圖檔，不是政府 CA 電子簽章。</p>
  *
- * <p><b>銷毀前備份保存政策（O 批，不升 schema）</b>：執行前備份
- * （只含資料庫 VACUUM INTO 快照，不含附件／簽名圖檔本身）於記錄
- * 批次備份路徑的同一交易內在 {@code system_meta} 標記與批次的
- * 關聯，執行完成回填執行時間；標記者豁免排程份數修剪。銷毀執行
- * 滿 90 天且銷毀後已有一份成功備份時，於排程備份成功後或銷毀
- * 執行後自動覆寫（fsync）刪除（含 sidecar 與異地副本）並寫審計；
- * 到期前 CHECKER 可填理由提前刪除（{@link #deletePreDestructionBackupsEarly}，
- * 於銷毀鎖內執行）。刪除事實記於標記紀錄與審計，銷毀證明不可變、
- * 不因備份刪除而改動。政策細節見 {@link BackupService}。</p>
+ * <p><b>銷毀前備份保存政策（O 批＋P 批 P1／P2，不升 schema）</b>：
+ * 執行前備份（只含資料庫 VACUUM INTO 快照，不含附件／簽名圖檔
+ * 本身）於記錄批次備份路徑的同一交易內在 {@code system_meta}
+ * 標記與批次的關聯（備份時間、執行時間、清理依據），執行完成
+ * 回填執行時間；標記者豁免排程份數修剪。已執行者自銷毀執行、
+ * 未實際執行者（備份後閘門重驗失敗中止時標記
+ * {@code EXECUTION_ABORTED}、批次取消時標記
+ * {@code BATCH_CANCELLED}）自備份時間起算滿 90 天，且起算點後
+ * 已有一份經唯讀解密抽驗通過的成功加密備份時，於排程備份成功
+ * 後或銷毀執行後自動覆寫（fsync）刪除（含 sidecar 與異地副本）
+ * 並寫審計；部分執行後取消剩餘項目者仍自銷毀執行起算，不因
+ * 取消提前。到期前 CHECKER 可填理由提前刪除
+ * （{@link #deletePreDestructionBackupsEarly}，於銷毀鎖內執行）。
+ * 刪除事實記於標記紀錄與審計，銷毀證明不可變、不因備份刪除而
+ * 改動。政策細節見 {@link BackupService}。</p>
  *
  * <p>檔案覆寫刪除降低殘留可讀性，但 SSD 磨損均衡與檔案系統日誌使
  * 覆寫不保證物理抹除（文件已披露）。外部未了結事項（訴訟、稅務
@@ -790,7 +796,10 @@ public class DestructionExecutionService {
     /**
      * 取消未完成銷毀批次（申請人或核准人，CHECKER，理由必填）：
      * 未銷毀項目標記 CANCELLED 釋放重複申請限制；已銷毀項目與證明
-     * 紀錄保留。EXECUTED／CANCELLED 批次不可取消。
+     * 紀錄保留。EXECUTED／CANCELLED 批次不可取消。P1：取消同交易
+     * 標記該批次未執行銷毀前備份為可清理（自備份時間起算 90 天
+     * 納入到期清理，仍須後續解密抽驗通過的備份）；部分執行後
+     * 取消者，已執行備份起算點不變。
      */
     public DestructionBatch cancelDestruction(String batchId, String reason, String operator) {
         String norm = requireChecker(operator, "取消銷毀批次");
@@ -826,9 +835,16 @@ public class DestructionExecutionService {
                         ps.setString(2, batchId);
                         ps.executeUpdate();
                     }
+                    // P1：同交易標記未執行銷毀前備份為可清理（自備份
+                    // 時間起算 90 天納入到期清理）；已實際執行（含
+                    // 部分執行後取消）者不標記、起算點不變。
+                    int markedCleanable = backupService
+                            .markPreDestructionBackupsBatchCancelled(conn, batchId, now());
                     auditDao.log(conn, "DESTROY_BATCH_CANCEL", "destruction_batches", null, norm,
                             "batchId=" + batchId + "; status=" + batch.status(),
-                            "batchId=" + batchId + "; reason=" + reason.trim());
+                            "batchId=" + batchId + "; reason=" + reason.trim()
+                                    + "; preDestructionBackupsMarkedCleanable="
+                                    + markedCleanable);
                     conn.commit();
                     return getBatch(conn, batchId);
                 } catch (Exception e) {
@@ -1010,6 +1026,12 @@ public class DestructionExecutionService {
                 } catch (BusinessException e) {
                     retentionService.logDestructionDenied(deniedDataType(refreshed),
                             "batchId=" + batchId, norm, e.getMessage());
+                    // P1：備份後重驗失敗、該次執行中止（批次維持
+                    // APPROVED／PARTIALLY_EXECUTED，未銷毀任何項目）：
+                    // 標記本份備份未對應實際銷毀，自備份時間起算
+                    // 90 天納入到期清理，不再無限期保留無人知悉。
+                    backupService.markPreDestructionBackupExecutionAborted(
+                            batchId, backupPath, backupSha, now(), norm);
                     throw e;
                 }
                 batch = refreshed;
