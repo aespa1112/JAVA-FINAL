@@ -55,7 +55,8 @@ import java.util.Map;
  * P4：登記表單含結構化過渡欄位（適用年度必填、異動類型下拉、官方
  * 來源／公告文號必填；異動類型選項來自服務層列舉、為系統登記分類
  * 而非法規列舉，不預選）；舊紀錄原文顯示。
- * 2026-07-03 修正內容待官方公告本文後登記，UI 不預填推測內容。</p>
+ * 2026-07-03 修正已依官方本文登記為處理準則 v2（R 批，schema v16），
+ * UI 不預填推測內容。</p>
  *
  * <p>C2：同分頁另含固定資產折舊方法與用量區塊（方法屬會計政策，故置於
  * 系統設定）。方法選擇／變更（含用量型預估總量輸入）、預估總量變更
@@ -342,7 +343,7 @@ public class SystemTabController {
             }
             regulationCurrentList.setItems(FXCollections.observableArrayList(rows));
             regulationHint.setText("現行版本共 " + rows.size()
-                    + " 部法規；2026-07-03 修正內容待官方公告本文後登記。");
+                    + " 部法規；處理準則現行標籤為 v2（2026-07-03 修正，2028-01-01 施行）。");
         } catch (Exception e) {
             regulationHint.setText("法規版本載入失敗：" + e.getMessage());
         }

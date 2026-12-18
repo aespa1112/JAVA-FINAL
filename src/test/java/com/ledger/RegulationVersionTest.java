@@ -29,7 +29,8 @@ import static org.junit.jupiter.api.Assertions.*;
  * 非 CHECKER／理由空白拒絕、Policy 物件法規版本綁定。
  *
  * <p>測試資料庫獨立（data/test_regulation_version.db），每個測試皆重建全新
- * 資料庫（含 schema.sql 之 v9 法規版本種子：四部法規皆為 v1）。</p>
+ * 資料庫（含 schema.sql 法規版本種子：四部法規 v1，商業會計處理準則另有
+ * R 批 v16 登記之 v2——2026-07-03 修正，2028-01-01 施行）。</p>
  */
 public class RegulationVersionTest {
 
@@ -66,14 +67,17 @@ public class RegulationVersionTest {
     }
 
     @Test
-    @DisplayName("P1-06: 四部法規現行版本皆為 v1（種子登記），歷史各 1 筆")
+    @DisplayName("P1-06/R: 種子現行版本——處理準則為 v2（2026-07-03 修正登記），其餘三部 v1")
     void seededCurrentVersionsAreV1() {
         for (String name : RegulationVersionService.KNOWN_REGULATIONS) {
             var current = service.currentVersion(name);
             assertTrue(current.isPresent(), name);
-            assertEquals("v1", current.get().version());
-            assertEquals(2026, current.get().applicableYear());
-            assertEquals(1, service.listHistory(name).size(), name);
+            // currentVersion 取生效日最晚者：v2 生效日 2028-01-01，登記後
+            // 即為現行標籤（2028 施行前亦同；標籤不驅動程式邏輯）
+            boolean standards = "商業會計處理準則".equals(name);
+            assertEquals(standards ? "v2" : "v1", current.get().version(), name);
+            assertEquals(2026, current.get().applicableYear(), name);
+            assertEquals(standards ? 2 : 1, service.listHistory(name).size(), name);
         }
         assertEquals(4, service.listAllCurrent().size());
         assertEquals("v1", service.currentVersionString("商業會計法"));
@@ -85,18 +89,21 @@ public class RegulationVersionTest {
     @Test
     @DisplayName("P1-06: CHECKER 登記新版本成功，舊版保留為歷史，現行版本隨之更新")
     void checkerRegistersNewVersion() {
-        var v2 = service.registerNewVersion("Bob", "商業會計處理準則", "v2",
-                LocalDate.of(2026, 7, 3), details(), "v2",
+        // 種子已含處理準則 v2（R 批），本測試登記 v3；生效日晚於 v2 之
+        // 2028-01-01，登記後為現行版本
+        var v3 = service.registerNewVersion("Bob", "商業會計處理準則", "v3",
+                LocalDate.of(2029, 1, 1), details(), "v3",
                 "測試用登記：依官方公告本文登記（本測試不代表真實修正內容）");
-        assertEquals("v2", v2.version());
-        assertEquals("商業會計處理準則", v2.regulationName());
+        assertEquals("v3", v3.version());
+        assertEquals("商業會計處理準則", v3.regulationName());
 
-        assertEquals("v2", service.currentVersion("商業會計處理準則").orElseThrow().version());
-        // 舊版保留：歷史共 2 筆，v1 仍在
+        assertEquals("v3", service.currentVersion("商業會計處理準則").orElseThrow().version());
+        // 舊版保留：歷史共 3 筆，v2（種子）與 v1 仍在
         var history = service.listHistory("商業會計處理準則");
-        assertEquals(2, history.size());
-        assertEquals("v2", history.get(0).version());
-        assertEquals("v1", history.get(1).version());
+        assertEquals(3, history.size());
+        assertEquals("v3", history.get(0).version());
+        assertEquals("v2", history.get(1).version());
+        assertEquals("v1", history.get(2).version());
         // 其他法規不受影響
         assertEquals("v1", service.currentVersion("商業會計法").orElseThrow().version());
         assertEquals(4, service.listAllCurrent().size());
@@ -189,8 +196,31 @@ public class RegulationVersionTest {
         assertNull(history.get(1).sourceReference());
         assertEquals(history.get(1).transitionNote(), history.get(1).transitionNoteText(),
                 "舊紀錄原文完整保留可讀");
-        assertTrue(history.get(1).transitionNoteText().contains("待取得官方公告本文"),
-                "2026-07-03 修正維持待官方本文、未登記推測內容");
+        assertTrue(history.get(1).transitionNoteText().contains("已依官方本文登記為該準則 v2"),
+                "新鮮庫 v1 種子敘述為已登記 v2 之事實（R 批）");
+    }
+
+    @Test
+    @DisplayName("R-01: 商業會計處理準則 v2 登記內容——生效日／適用年度／結構化欄位／官方來源")
+    void standardsV2RegistrationContent() {
+        var v2 = service.currentVersion("商業會計處理準則").orElseThrow();
+        assertEquals("v2", v2.version());
+        assertEquals(LocalDate.of(2028, 1, 1), v2.effectiveDate(), "2028-01-01 施行");
+        assertEquals(2026, v2.applicableYear(), "自願自 2026 會計年度提前適用");
+        assertEquals("v2", v2.policyVersion());
+        assertTrue(v2.structuredTransition());
+        assertEquals(RegulationChangeType.AMENDMENT, v2.changeType());
+        assertEquals("經濟部經商字第11568001020號令；全國法規資料庫 pcode=J0080010",
+                v2.sourceReference());
+        String text = v2.transitionNoteText();
+        assertTrue(text.contains("第15、25、26、33～35、45條"), text);
+        assertTrue(text.contains("合約資產") && text.contains("合約負債"), text);
+        assertTrue(text.contains("不驅動程式邏輯"), "明示標籤不驅動程式邏輯");
+        // v1 保留為歷史、非結構化原文
+        var history = service.listHistory("商業會計處理準則");
+        assertEquals(2, history.size());
+        assertEquals("v1", history.get(1).version());
+        assertFalse(history.get(1).structuredTransition());
     }
 
     @Test

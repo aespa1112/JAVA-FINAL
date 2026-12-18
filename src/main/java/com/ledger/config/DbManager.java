@@ -67,7 +67,7 @@ import com.ledger.dao.AuditDao;
  *       備份租賃（kind=BACKUP）豁免逾時回收（計入上限），避免長備份／演練
  *       中途斷連。唯讀身分探測 {@link #readInternalClientIdReadOnly} 不納入
  *       記帳（理由見該方法說明）。</li>
- *   <li>遷移：schema v15；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v16；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -85,7 +85,7 @@ import com.ledger.dao.AuditDao;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 15;
+    public static final int CURRENT_SCHEMA_VERSION = 16;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -1122,12 +1122,12 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v15，含全部
-            // v9／v10／v11／v12／v13／v14／v15 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v16，含全部
+            // v9／v10／v11／v12／v13／v14／v15／v16 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10／v11／v12／v13／v14／v15 物件，此八遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11／v12／v13／v14／v15／v16 物件，此九遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
@@ -1136,6 +1136,7 @@ public final class DbManager {
             migrateToV13(conn);
             migrateToV14(conn);
             migrateToV15(conn);
+            migrateToV16(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -1212,6 +1213,13 @@ public final class DbManager {
                 if (version < 15) {
                     migrateToV15(conn);
                 }
+                if (version < 16) {
+                    migrateToV16(conn);
+                }
+                // L5 守衛：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套
+                // 升 v16 時不重跑 migrateToV15，於升級交易內冪等補齊區段 3，
+                // 使守衛保證不因升版而失效（已是區段 3 結構時僅唯讀檢查）。
+                ensureSignatureDestructionSchema(conn);
                 if (toggleForeignKeys) {
                     assertForeignKeyCheck(conn);
                 }
@@ -1233,8 +1241,9 @@ public final class DbManager {
 
         if (version == CURRENT_SCHEMA_VERSION) {
             // L5：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套不會重跑
-            // 遷移，開庫時以冪等守衛補齊區段 3 結構（簽名銷毀標記欄位、
-            // trigger 調整、批次類型、SIGNATURE 項目 CHECK 與索引）。
+            // v15 遷移（升 v16 時 migrateToV15 亦不重跑），開庫時以冪等
+            // 守衛補齊區段 3 結構（簽名銷毀標記欄位、trigger 調整、批次
+            // 類型、SIGNATURE 項目 CHECK 與索引）。
             ensureSignatureDestructionSchema(conn);
         }
     }
@@ -2561,9 +2570,65 @@ public final class DbManager {
     }
 
     /**
+     * 遷移至 v16（R 批，MIGRATION-v16-contract-accounts.sql 的 Java
+     * 對等執行器，冪等）。
+     *
+     * <p>內容（商業會計處理準則 2026-07-03 修正，經濟部經商字第
+     * 11568001020號令，修正第 15、25、26、33～35、45 條，2028-01-01
+     * 施行，得自願自 2026 會計年度提前適用；全國法規資料庫
+     * pcode=J0080010）：新增科目 1125 合約資產（ASSET／DEBIT／末級／
+     * CURRENT，第 15 條流動資產；比照 1122 不掛 parent）與 2135 合約
+     * 負債（LIABILITY／CREDIT／末級／CURRENT，第 25 條流動負債），
+     * 科目表 68 → 70 筆；2130 預收款項名稱不改，口徑依第 25 條縮小為
+     * 非合約負債部分（文件註記）。法規版本登記商業會計處理準則 v2
+     * （effective_date 2028-01-01、applicable_year 2026 自願提前適用
+     * 年度、policy_version v2，transition_note 為 P4 結構化前綴
+     * AMENDMENT＋官方來源＋自由文字說明）；既有 v1 列不改寫。只含
+     * 加法（INSERT OR IGNORE），不移除、不弱化任何既有觸發器；帳套已
+     * 自行建立同代號科目或登記同名 v2 者不覆寫。法規版本標籤不驅動
+     * 程式邏輯：currentVersion 取生效日最晚者，v2 登記後即為現行標籤
+     * （2028 施行前亦同）。</p>
+     *
+     * <p>執行方式與 {@link #migrateToV15} 相同：讀取 classpath 資源
+     * {@code /sql/MIGRATION-v16-contract-accounts.sql} 逐句執行。由
+     * {@link #migrateSchema} 在 v16 升級交易內呼叫；亦可單獨呼叫
+     * （自行管理交易）。</p>
+     */
+    public static void migrateToV16(Connection conn) throws SQLException {
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        if (manageTransaction) {
+            conn.setAutoCommit(false);
+        }
+        try {
+            List<String> statements = loadMigrationStatements("/sql/MIGRATION-v16-contract-accounts.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    if (isRedundantAddColumn(conn, sql)) {
+                        continue;
+                    }
+                    st.execute(sql);
+                }
+            }
+            if (manageTransaction) {
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v16 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        }
+    }
+
+    /**
      * L5 簽名銷毀 schema 守衛（MIGRATION-v15 區段 3 的 Java 等價冪等
      * 補齊）：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套不會重跑
-     * 遷移，故於開庫（{@link #migrateSchema} 版本已為 15 時）、
+     * 遷移，故於開庫（{@link #migrateSchema} 版本已為目前版本時）、
      * {@link #migrateToV15} 尾端與銷毀／簽名服務入口呼叫本守衛，
      * 使升級路徑冪等可用。
      *

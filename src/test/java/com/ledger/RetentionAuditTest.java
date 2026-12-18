@@ -655,7 +655,7 @@ public class RetentionAuditTest {
     @DisplayName("C20: 遷移後 schema_version 為 15（v15），且新欄位存在")
     void testC20_SchemaVersion4() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(15, DbManager.getSchemaVersion(conn));
+            assertEquals(16, DbManager.getSchemaVersion(conn));
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("PRAGMA table_info(audit_log)")) {
                 boolean hasPrev = false, hasHash = false;

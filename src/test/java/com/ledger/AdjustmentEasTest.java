@@ -306,6 +306,68 @@ assertEquals(2_150_000L, amountOfTb(tb, "1123"));
 }
 
 // =========================================================================
+// (f) 合約資產／合約負債（R 批，處理準則第 15／25 條 2026-07-03 修正）
+// =========================================================================
+
+@Test
+@DisplayName("B09: 應計收入借 1125 合約資產、預收實現借 2135 合約負債皆平衡且方向正確")
+void testB09_ContractAssetAndLiability() throws SQLException {
+assertEquals("1125", AdjustmentService.DEFAULT_CONTRACT_ASSET_CODE);
+assertEquals("2135", AdjustmentService.DEFAULT_CONTRACT_LIABILITY_CODE);
+assertEquals("1122", AdjustmentService.DEFAULT_RECEIVABLE_CODE, "預設應計收入借方維持 1122 不變");
+
+// 已移轉勞務、未具無條件收款權：借合約資產而非應收帳款
+Voucher accruedRev = adjustmentService.createAccruedRevenueDraft(
+"2041-03-31", "Amy", AdjustmentService.DEFAULT_CONTRACT_ASSET_CODE, "4102",
+400_000L, "3月勞務已移轉未具無條件收款權");
+assertTrue(accruedRev.isBalanced());
+adjustmentService.postAdjustment(accruedRev.id(), "Bob");
+
+// 合約負債實現：借 2135、貸收入
+Voucher unearned = adjustmentService.createUnearnedRevenueDraft(
+"2041-03-31", "Amy", AdjustmentService.DEFAULT_CONTRACT_LIABILITY_CODE, "4102",
+250_000L, "合約負債移轉勞務實現");
+assertTrue(unearned.isBalanced());
+adjustmentService.postAdjustment(unearned.id(), "Bob");
+
+var tb = reportService.getTrialBalance("2041-03-01", "2041-03-31");
+assertEquals(400_000L, amountOfTb(tb, "1125"), "合約資產借方淨額 400,000 分");
+assertEquals(-250_000L, amountOfTb(tb, "2135"), "合約負債貸方淨額減少 250,000 分");
+assertEquals(650_000L, amountOfTb(tb, "4102"), "勞務收入合計 4,000 + 2,500 元");
+}
+
+@Test
+@DisplayName("B10: 備抵呆帳提列基礎含合約資產（應收＋合約資產合計 × 呆帳率）")
+void testB10_BadDebtAllowanceIncludesContractAsset() throws SQLException {
+// (應收 1,000,000.00 元 + 合約資產 500,000.00 元) × 2% = 30,000.00 元
+Voucher byRate = adjustmentService.createBadDebtAllowanceByRateDraft(
+"2041-03-31", "Amy", 100_000_000L, 50_000_000L, new BigDecimal("0.02"),
+"5210", "1123");
+assertEquals(3_000_000L, byRate.totalDebitMinor(),
+"提列基礎應含合約資產，僅應收帳款基礎會是 2,000,000 分");
+adjustmentService.postAdjustment(byRate.id(), "Bob");
+
+var tb = reportService.getTrialBalance("2041-03-01", "2041-03-31");
+assertEquals(3_000_000L, amountOfTb(tb, "5210"));
+assertEquals(3_000_000L, amountOfTb(tb, "1123"));
+
+// 驗證：合計為零、任一餘額為負、呆帳率不合皆拒絕
+assertThrows(BusinessException.class, () ->
+adjustmentService.createBadDebtAllowanceByRateDraft(
+"2041-03-31", "Amy", 0L, 0L, new BigDecimal("0.02"), "5210", "1123"));
+assertThrows(BusinessException.class, () ->
+adjustmentService.createBadDebtAllowanceByRateDraft(
+"2041-03-31", "Amy", 100_000L, -1L, new BigDecimal("0.02"), "5210", "1123"));
+assertThrows(BusinessException.class, () ->
+adjustmentService.createBadDebtAllowanceByRateDraft(
+"2041-03-31", "Amy", 0L, 100_000L, BigDecimal.ZERO, "5210", "1123"));
+// 僅合約資產有餘額亦可提列（應收為零不拒絕）
+Voucher contractOnly = adjustmentService.createBadDebtAllowanceByRateDraft(
+"2041-03-31", "Amy", 0L, 10_000_000L, new BigDecimal("0.02"), "5210", "1123");
+assertEquals(200_000L, contractOnly.totalDebitMinor());
+}
+
+// =========================================================================
 // 職責分離與科目防禦
 // =========================================================================
 
