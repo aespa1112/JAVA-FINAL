@@ -22,8 +22,10 @@ import java.util.regex.Pattern;
  * {@link TaxExportService} 的 401／營所稅結算資料。
  *
  * <p><b>定位不可退化：</b>組裝結果僅供內部試算與產生供外部官方申報系統
- * 使用的資料檔（{@code INTERNAL_ESTIMATE_ONLY}），格式為本系統自訂、
- * 未對照財政部現行格式，不宣稱可直接申報。金額皆以「分」（minor units）
+ * 使用的資料檔（{@code INTERNAL_ESTIMATE_ONLY}）；自訂 CSV／固定格式
+ * 未對照財政部現行格式，401 申報書檔 TET_U（S 批，
+ * {@link Vat401TetUExportService}）格式已對照作業要點附件六
+ * （2024-04-12 版），仍非申報本身、不宣稱可直接申報。金額皆以「分」（minor units）
  * 計，彙總只計 {@code POSTED} 傳票，草稿／作廢不計；年結結轉傳票
  * （YEAR_END_CLOSE／YEAR_END_REVERSE）排除，避免結轉分錄沖銷損益彙總。</p>
  *

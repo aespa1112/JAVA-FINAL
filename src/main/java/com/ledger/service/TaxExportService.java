@@ -26,7 +26,9 @@ import java.util.regex.Pattern;
  *
  * <p>檔案格式與欄位來源：</p>
  * <ul>
- *   <li>401 營業稅申報資料檔（CSV）：欄位對照財政部營業稅申報書（401）
+ *   <li>401 營業稅申報書檔（TET_U，S 批）：見 {@link Vat401TetUExportService}
+ *       （附件六 112 欄官方格式，與下述自訂 CSV 並存）。</li>
+ *   <li>401 營業稅申報資料檔（自訂 CSV）：欄位對照財政部營業稅申報書（401）
  *       常見欄位——營業人統一編號、申報期別（民國年＋雙月期別）、銷售額、
  *       銷項稅額、可扣抵進項稅額、上期留抵稅額、本期應納稅額、留抵稅額。
  *       金額以「元」計（帳上以分儲存，匯出時除以 100）。</li>
@@ -57,10 +59,18 @@ import java.util.regex.Pattern;
  */
 public class TaxExportService {
 
-    /** 匯出檔定位文字：每份檔案檔頭皆載明。 */
+    /**
+     * 自訂格式匯出檔定位文字：每份自訂 CSV／固定格式檔案檔頭皆載明
+     * （S 批起 401 申報書檔 TET_U 另見
+     * {@link Vat401TetUExportService#TET_U_POSITIONING}，其格式已對照
+     * 財政部作業要點附件六；本常數涵蓋之自訂 CSV／固定格式與扣繳／
+     * 營所稅維持未對照）。
+     */
     public static final String EXPORT_POSITIONING =
             "供外部官方申報系統使用的資料檔，非申報本身；正式申報須在財政部／國稅局官方申報系統辦理。"
-            + "格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY）。";
+            + "本檔格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY）；"
+            + "401 申報書檔 TET_U 格式另已對照財政部作業要點附件六（2024-04-12 版），"
+            + "仍非申報本身，BAN.TXT 與檢核程式前端審核不在本系統範圍。";
 
     /**
      * 扣繳匯出所得類別白名單（M2，退職類別經核准納入）：SALARY／
