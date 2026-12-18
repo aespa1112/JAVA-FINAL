@@ -85,6 +85,21 @@ public static final String DEFAULT_INVENTORY_GAIN_CODE = "4201";
 public static final String DEFAULT_PAYABLE_CODE = "2122";
 /** 應收帳款（種子科目表已有），預設應計收入借方。 */
 public static final String DEFAULT_RECEIVABLE_CODE = "1122";
+/**
+* 合約資產（1125，R 批 schema v16 新增）：商業會計處理準則第 15 條
+* （2026-07-03 修正）——已移轉商品或勞務予客戶、未具無條件收取對價
+* 之權利。應計收入未具無條件收款權者，借方應選本科目而非 1122
+* 應收帳款（第 15 條修正後應收帳款僅指無條件收款權）；預設仍為
+* 1122 不變，由制單人依收款權性質選科目（法規標籤不驅動程式邏輯）。
+*/
+public static final String DEFAULT_CONTRACT_ASSET_CODE = "1125";
+/**
+* 合約負債（2135，R 批 schema v16 新增）：處理準則第 25 條
+* （2026-07-03 修正）——已收取或已可收取對價而須移轉商品或勞務予
+* 客戶之義務。預收實現分錄借方屬合約負債者選本科目；2130 預收款項
+* 口徑縮小為不屬於合約負債之預收部分（名稱不改）。
+*/
+public static final String DEFAULT_CONTRACT_LIABILITY_CODE = "2135";
 
 private final VoucherCommandService voucherService;
 private final AccountQueryService accountDao;
@@ -1345,7 +1360,13 @@ return createTwoLineDraft(voucherDate, maker, expenseCode, payableCode, amountMi
 ADJUSTMENT_SUMMARY_PREFIX + "應計費用：" + nullSafe(description));
 }
 
-/** 應計收入：借 應收項目（預設借方 1122 應收帳款）、貸 收入。 */
+/**
+* 應計收入：借 應收項目、貸 收入。借方科目由呼叫端傳入：已具無條件
+* 收取對價之權利者借 {@link #DEFAULT_RECEIVABLE_CODE}（1122 應收帳款，
+* 預設慣例不變）；已移轉商品或勞務、未具無條件收款權者借
+* {@link #DEFAULT_CONTRACT_ASSET_CODE}（1125 合約資產，處理準則第 15 條
+* 2026-07-03 修正）。本方法不自動判別收款權性質，由制單人選科目。
+*/
 public Voucher createAccruedRevenueDraft(String voucherDate, String maker,
 String receivableCode, String revenueCode,
 long amountMinor, String description) {
@@ -1365,9 +1386,10 @@ ADJUSTMENT_SUMMARY_PREFIX + "預付費用攤銷：" + nullSafe(description));
 }
 
 /**
-* 預收收入實現（遞延收入實現）：借 預收項目、貸 收入。
-* 種子科目表無預收收入科目，呼叫端須傳入已存在的預收負債科目代號
-*（例如工作流程 A 補入之 2130 預收款項，合併時確認）。
+* 預收收入實現（遞延收入實現）：借 預收項目、貸 收入。借方科目由
+* 呼叫端傳入：屬合約負債者借 {@link #DEFAULT_CONTRACT_LIABILITY_CODE}
+*（2135，處理準則第 25 條 2026-07-03 修正）；非合約負債之預收借
+* 2130 預收款項（口徑已縮小為非合約負債部分，名稱不改）。
 */
 public Voucher createUnearnedRevenueDraft(String voucherDate, String maker,
 String unearnedCode, String revenueCode,
@@ -1452,15 +1474,53 @@ String badDebtExpenseCode, String allowanceCode) {
 if (receivableBalanceMinor <= 0) {
 throw new BusinessException("應收帳款餘額必須大於零");
 }
+long amount = allowanceByRateMinor(receivableBalanceMinor, allowanceRate);
+return createBadDebtAllowanceDraft(voucherDate, maker, amount, badDebtExpenseCode, allowanceCode);
+}
+
+/**
+* 依應收帳款＋合約資產合計餘額 × 呆帳率提列備抵呆帳（金額 HALF_UP
+* 至分，R 批）。依據：商業會計處理準則第 15 條（2026-07-03 修正）
+* 合約資產應評估無法收回金額並提列備抵呆帳，故提列基礎涵蓋
+* 1122 應收帳款（無條件收款權）與 1125 合約資產（未具無條件
+* 收款權）兩者。餘額由呼叫端傳入（本方法不查帳上餘額，與既有
+* 單一餘額版相同）；兩餘額皆須 &gt;= 0 且合計 &gt; 0。舊單一餘額版
+* 簽名保留不變。
+*
+* @param receivableBalanceMinor 應收帳款餘額（分），須 &gt;= 0
+* @param contractAssetBalanceMinor 合約資產餘額（分），須 &gt;= 0
+* @param allowanceRate 呆帳率（例如 0.02 表 2%），須 &gt; 0 且 &lt;= 1
+*/
+public Voucher createBadDebtAllowanceByRateDraft(String voucherDate, String maker,
+long receivableBalanceMinor, long contractAssetBalanceMinor,
+BigDecimal allowanceRate,
+String badDebtExpenseCode, String allowanceCode) {
+if (receivableBalanceMinor < 0 || contractAssetBalanceMinor < 0) {
+throw new BusinessException("應收帳款與合約資產餘額不得為負數");
+}
+long baseMinor;
+try {
+baseMinor = Math.addExact(receivableBalanceMinor, contractAssetBalanceMinor);
+} catch (ArithmeticException e) {
+throw new BusinessException("應收帳款與合約資產合計餘額溢位");
+}
+if (baseMinor <= 0) {
+throw new BusinessException("應收帳款與合約資產合計餘額必須大於零");
+}
+long amount = allowanceByRateMinor(baseMinor, allowanceRate);
+return createBadDebtAllowanceDraft(voucherDate, maker, amount, badDebtExpenseCode, allowanceCode);
+}
+
+/** 提列基礎（分）× 呆帳率，HALF_UP 至分；呆帳率須介於 0 與 1 之間。 */
+private static long allowanceByRateMinor(long baseMinor, BigDecimal allowanceRate) {
 if (allowanceRate == null || allowanceRate.compareTo(BigDecimal.ZERO) <= 0
 || allowanceRate.compareTo(BigDecimal.ONE) > 0) {
 throw new BusinessException("呆帳率必須介於 0 與 1 之間");
 }
-long amount = BigDecimal.valueOf(receivableBalanceMinor)
+return BigDecimal.valueOf(baseMinor)
 .multiply(allowanceRate)
 .setScale(0, RoundingMode.HALF_UP)
 .longValueExact();
-return createBadDebtAllowanceDraft(voucherDate, maker, amount, badDebtExpenseCode, allowanceCode);
 }
 
 /**
