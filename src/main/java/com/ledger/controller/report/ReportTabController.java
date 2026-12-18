@@ -15,6 +15,7 @@ import com.ledger.service.ReportReconciliationService;
 import com.ledger.service.ReportService;
 import com.ledger.service.TaxExportAssemblyService;
 import com.ledger.service.TaxExportService;
+import com.ledger.service.Vat401TetUExportService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
@@ -110,6 +111,8 @@ public class ReportTabController {
 @FXML private TextField citExemptField;
 @FXML private TextField citLossField;
 @FXML private TextArea whRowsArea;
+/** 401 TET_U 人工補充輸入（S 批）：分列與身分欄，鍵=值逐行，不存 DB。 */
+@FXML private TextArea tetuSupplementArea;
 @FXML private Label taxExportResultLabel;
 
 private TabHost host;
@@ -119,6 +122,7 @@ private ReportReconciliationService reconciliationService;
 private ReportNoteService noteService;
 private TaxExportService taxExportService;
 private TaxExportAssemblyService taxAssemblyService;
+private Vat401TetUExportService tetuExportService;
 /** 版本歷史列對應的附註版本（與 noteHistoryList 逐列對齊）。 */
 private final List<ReportNote> noteHistoryNotes = new ArrayList<>();
 /** 結構化欄位編輯器（欄位 key→輸入框；說明欄位用 noteContentArea，不在此表）。 */
@@ -135,6 +139,7 @@ reconciliationService = new ReportReconciliationService();
 noteService = new ReportNoteService();
 taxExportService = new TaxExportService();
 taxAssemblyService = new TaxExportAssemblyService();
+tetuExportService = new Vat401TetUExportService();
 initReportColumns();
 initTaxExport();
 initNoteEditor();
@@ -744,10 +749,14 @@ host.showError("匯出失敗", e.getMessage());
     // ------------------------------------------------------------------
     // 稅務匯出（C1）：401／營所稅結算由已過帳傳票自動組裝
     // （TaxExportAssemblyService），扣繳所得人資料帳上無來源、多筆人工
-    // 輸入（L3：文字區逐行，單行即單筆）。格式自訂、未對照財政部現行
-    // 格式，僅供內部試算
-    // （INTERNAL_ESTIMATE_ONLY），非申報本身。匯出權限沿用本分頁既有
-    // 匯出按鈕慣例：無角色限制（不自創權限模型）。
+    // 輸入（L3：文字區逐行，單行即單筆）。401 另有官方申報書檔
+    // TET_U 匯出（S 批，附件六 112 欄；分列與身分欄人工補充輸入，
+    // 勾稽不一致整批拒絕）；自訂 CSV／固定格式與扣繳／營所稅維持
+    // 未對照。皆僅供內部試算（INTERNAL_ESTIMATE_ONLY），非申報本身，
+    // BAN.TXT 與檢核程式前端審核不在範圍。匯出權限沿用本分頁既有
+    // 匯出按鈕慣例：無角色限制（不自創權限模型）。申報人個資僅
+    // 匯出時輸入，不存 DB、不寫 log。JavaFX 視覺未驗證（靜態接線
+    // 測試涵蓋 fx:id／handler）。
     // ------------------------------------------------------------------
 
     private void initTaxExport() {
@@ -794,6 +803,12 @@ host.showError("匯出失敗", e.getMessage());
     /** 稅務匯出共用流程：FileChooser → 匯出 → 結果標籤＋定位警語提示。 */
     private void exportTaxFile(String title, String initialFileName, String extDesc, String ext,
                                String summary, TaxFileExporter exporter) {
+        exportTaxFile(title, initialFileName, extDesc, ext, summary, exporter,
+                TaxExportService.EXPORT_POSITIONING);
+    }
+
+    private void exportTaxFile(String title, String initialFileName, String extDesc, String ext,
+                               String summary, TaxFileExporter exporter, String positioning) {
         FileChooser chooser = new FileChooser();
         chooser.setTitle(title);
         chooser.setInitialFileName(initialFileName);
@@ -807,7 +822,7 @@ host.showError("匯出失敗", e.getMessage());
             taxExportResultLabel.setText(summary + "；已匯出至 " + file.getAbsolutePath()
                     + "（INTERNAL_ESTIMATE_ONLY，非申報本身）");
             host.showInfo("匯出成功", summary + "\n已成功匯出至:\n" + file.getAbsolutePath()
-                    + "\n\n" + TaxExportService.EXPORT_POSITIONING);
+                    + "\n\n" + positioning);
         } catch (Exception e) {
             taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
             host.showError("匯出失敗", e.getMessage());
@@ -838,6 +853,43 @@ host.showError("匯出失敗", e.getMessage());
         } catch (Exception e) {
             taxExportResultLabel.setText("組裝失敗：" + e.getMessage());
             host.showError("401 組裝失敗", e.getMessage());
+        }
+    }
+
+    /**
+     * 401 官方申報書檔 TET_U 匯出（S 批）：帳上合計自動組裝帶入
+     * （序號 14/20/82/87/88/91/92），分列與身分欄由下方補充文字區
+     * 人工輸入（鍵=值逐行，見 Vat401TetUExportService.parseSupplementalText）；
+     * 分列勾稽不一致、未填分列未歸類確認、應為零欄位未明示確認、
+     * 非整元皆整批拒絕並顯示差額／原因。檔名預設統編.TET_U。
+     */
+    @FXML
+    public void onExportVat401TetU() {
+        try {
+            int rocYear = parseIntField(vatRocYearField, "401 申報民國年");
+            int period = vatPeriodCombo.getSelectionModel().getSelectedIndex() + 1;
+            var data = taxAssemblyService.assembleVat401(
+                    taxGuiField.getText(), taxCompanyField.getText(), rocYear, period);
+            var supplement = tetuExportService.parseSupplementalText(tetuSupplementArea.getText());
+            // 先完整驗證／產生內容（勾稽失敗在此拒絕，不開啟存檔對話框）
+            tetuExportService.exportTetU(data, supplement);
+            String summary = "401 TET_U 民國" + rocYear + "年第" + period + "期：銷售額 "
+                    + MoneyUtil.format(data.salesMinor()) + "、銷項稅額 "
+                    + MoneyUtil.format(data.outputVatMinor()) + "、可扣抵進項 "
+                    + MoneyUtil.format(data.deductibleInputVatMinor()) + "、上期留抵 "
+                    + MoneyUtil.format(data.priorCreditMinor()) + "、應納 "
+                    + MoneyUtil.format(data.taxPayableMinor()) + "、留抵 "
+                    + MoneyUtil.format(data.carryforwardMinor()) + "（元）"
+                    + (data.warnings().isEmpty() ? ""
+                            : "；⚠ " + String.join("；⚠ ", data.warnings()));
+            exportTaxFile("匯出 401 申報書檔 TET_U",
+                    Vat401TetUExportService.fileName(data.gui()),
+                    "TET_U 檔案 (*.TET_U)", "*.TET_U", summary,
+                    target -> tetuExportService.exportTetUToFile(data, supplement, target),
+                    Vat401TetUExportService.TET_U_POSITIONING);
+        } catch (Exception e) {
+            taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
+            host.showError("401 TET_U 匯出失敗", e.getMessage());
         }
     }
 

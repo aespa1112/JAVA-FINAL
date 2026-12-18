@@ -153,7 +153,7 @@
         <Tab text="稅務匯出">
             <VBox spacing="8" style="-fx-padding: 8px;">
                 <Label wrapText="true"
-                       text="定位：本頁產生供外部官方申報系統使用的資料檔，非申報本身；格式為本系統自訂、未對照財政部現行格式，僅供內部試算（INTERNAL_ESTIMATE_ONLY），不宣稱可直接申報。401 與營所稅帳面數字由已過帳傳票自動組裝；統一編號預填系統設定（company_tax_id，可修改，未設定維持人工輸入）且須通過檢查碼驗證，扣繳所得人資料與營所稅調整項無帳上來源，須人工輸入。401 組裝另做結轉偵測：逐張結轉組合拒絕組裝，拆分登打疑似者附警告提示人工核對（不拒絕）。"/>
+                       text="定位：本頁產生供外部官方申報系統使用的資料檔，非申報本身，僅供內部試算（INTERNAL_ESTIMATE_ONLY），不宣稱可直接申報。401 申報書檔 TET_U 格式已對照財政部《營業稅電子資料申報繳稅作業要點》附件六（2024-04-12 版，台財資字第1130001073號令）；仍非申報本身，進銷項資料檔 BAN.TXT 與檢核程式前端審核不在本系統範圍。自訂 CSV／固定格式與扣繳／營所稅格式維持本系統自訂、未對照財政部現行格式。401 與營所稅帳面數字由已過帳傳票自動組裝；統一編號預填系統設定（company_tax_id，可修改，未設定維持人工輸入）且須通過檢查碼驗證，扣繳所得人資料、營所稅調整項與 TET_U 分列／身分欄無帳上來源，須人工輸入（申報人個資不存 DB）。401 組裝另做結轉偵測：逐張結轉組合拒絕組裝，拆分登打疑似者附警告提示人工核對（不拒絕）。"/>
                 <HBox spacing="10" alignment="CENTER_LEFT">
                     <Label text="統一編號:"/>
                     <TextField fx:id="taxGuiField" promptText="8 碼數字（預填系統設定，可修改）" prefWidth="160"/>
@@ -166,8 +166,13 @@
                     <Label text="期別（雙月）:"/>
                     <ComboBox fx:id="vatPeriodCombo" prefWidth="170"/>
                     <Button text="組裝並匯出 401 CSV" onAction="#onExportVat401Csv" styleClass="button-success"/>
+                    <Button text="組裝並匯出 401 TET_U" onAction="#onExportVat401TetU" styleClass="button-success"/>
                     <Label text="銷售額＝41/42 營業收入、銷項＝2126、進項＝1142、上期留抵＝期初累計（1142+1143−2126）"/>
                 </HBox>
+                <Label wrapText="true"
+                       text="401 TET_U 人工補充輸入（S 批，下方文字區每行 鍵=值）：身分欄 5=申報代號(1/5)、6=稅籍編號(9位)、7=總繳代號(0/1)、8=使用發票份數、96=申報種類(1按期)、97=縣市別(附件七字母)、98=自行/委任(1/2)、99=申報人證號、100=申報人姓名、101=電話區域碼、102=電話、103=分機(可略)、104=代理登錄字號(委任必填)。分列金額以序號=金額(元) 逐欄填寫（退回/退出折讓負數）；應稅銷售額分列(9-13)、應稅稅額分列(15-19)、進項稅額分列(60-67) 未逐欄填時須以 歸類銷售=序號／歸類銷項稅=序號／歸類進項稅=序號 人工確認全數歸入某一類；進項金額(50-57)、進項總金額(70/71)、退稅(93/94) 逐欄明示（含0）；零稅率/免稅、特種、土地/固定資產、兼營/海關/國外勞務、稅額調整、國外勞務/銀行保險本業等應為零欄位須以 確認零=ZERO_RATE_EXEMPT,SPECIAL,SALES_ANALYSIS,MIXED_USE_CUSTOMS_FOREIGN,TAX_ADJUSTMENTS,FOREIGN_LABOR_BANK 明示確認。分列合計與帳上合計勾稽不一致、未填未確認、非整元皆整批拒絕並指出差額。申報人個資僅匯出時輸入，不存 DB、不寫 log（INTERNAL_ESTIMATE_ONLY，非申報本身）。"/>
+                <TextArea fx:id="tetuSupplementArea" prefRowCount="6"
+                          promptText="每行 鍵=值：5=1、6=稅籍編號、7=0、8=使用發票份數、96=1、97=縣市別字母、98=1、99=申報人證號、100=申報人姓名、101=區域碼、102=電話、歸類銷售=9、歸類銷項稅=15、歸類進項稅=60、確認零=ZERO_RATE_EXEMPT,SPECIAL,SALES_ANALYSIS,MIXED_USE_CUSTOMS_FOREIGN,TAX_ADJUSTMENTS,FOREIGN_LABOR_BANK、50=進項金額(元)…57、70、71、93=0、94=0"/>
                 <HBox spacing="10" alignment="CENTER_LEFT">
                     <Label text="營所稅課稅年度:"/>
                     <TextField fx:id="citYearField" prefWidth="80"/>
