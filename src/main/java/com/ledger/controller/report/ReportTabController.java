@@ -16,6 +16,7 @@ import com.ledger.service.ReportService;
 import com.ledger.service.TaxExportAssemblyService;
 import com.ledger.service.TaxExportService;
 import com.ledger.service.Vat401TetUExportService;
+import com.ledger.service.WithholdingOfficialExportService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
@@ -113,6 +114,8 @@ public class ReportTabController {
 @FXML private TextArea whRowsArea;
 /** 401 TET_U 人工補充輸入（S 批）：分列與身分欄，鍵=值逐行，不存 DB。 */
 @FXML private TextArea tetuSupplementArea;
+/** 扣繳官方分隔符號格式人工補充輸入（T 批）：證號別／地址／申報欄，鍵=值逐行，不存 DB。 */
+@FXML private TextArea whOfficialSupplementArea;
 @FXML private Label taxExportResultLabel;
 
 private TabHost host;
@@ -123,6 +126,7 @@ private ReportNoteService noteService;
 private TaxExportService taxExportService;
 private TaxExportAssemblyService taxAssemblyService;
 private Vat401TetUExportService tetuExportService;
+private WithholdingOfficialExportService withholdingOfficialExportService;
 /** 版本歷史列對應的附註版本（與 noteHistoryList 逐列對齊）。 */
 private final List<ReportNote> noteHistoryNotes = new ArrayList<>();
 /** 結構化欄位編輯器（欄位 key→輸入框；說明欄位用 noteContentArea，不在此表）。 */
@@ -140,6 +144,7 @@ noteService = new ReportNoteService();
 taxExportService = new TaxExportService();
 taxAssemblyService = new TaxExportAssemblyService();
 tetuExportService = new Vat401TetUExportService();
+withholdingOfficialExportService = new WithholdingOfficialExportService();
 initReportColumns();
 initTaxExport();
 initNoteEditor();
@@ -944,6 +949,34 @@ host.showError("匯出失敗", e.getMessage());
         } catch (Exception e) {
             taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
             host.showError("扣繳匯出失敗", e.getMessage());
+        }
+    }
+
+    /**
+     * 扣繳官方分隔符號格式（T 批，115 年 12 月修正版要點）：先完整
+     * 驗證（代號明示、逐筆證號別／地址／所屬期間、申報書勾稽、
+     * 單位基本資料）才開存檔對話框；個資補充輸入不存 DB。
+     * JavaFX 視覺未驗證（靜態接線見 FxmlWiringTest）。
+     */
+    @FXML
+    public void onExportWithholdingOfficial() {
+        try {
+            var rows = withholdingInput();
+            var supplement = withholdingOfficialExportService.parseSupplementalText(
+                    whOfficialSupplementArea.getText());
+            var result = withholdingOfficialExportService.exportOfficial(rows, supplement);
+            String summary = "扣繳官方分隔符號格式（共 " + result.rowCount() + " 筆所得資料、"
+                    + result.declarationGroupCount() + " 組申報書資料：給付總額合計 "
+                    + result.grossYuan() + "、扣繳稅額合計 " + result.withheldYuan()
+                    + "、給付淨額合計 " + result.netYuan() + " 元）";
+            exportTaxFile("匯出扣繳官方分隔符號格式", result.fileName(),
+                    "官方分隔符號格式檔案 (*.U8)", "*.U8", summary,
+                    target -> withholdingOfficialExportService.exportOfficialToFile(
+                            rows, supplement, target),
+                    WithholdingOfficialExportService.OFFICIAL_POSITIONING);
+        } catch (Exception e) {
+            taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
+            host.showError("扣繳官方格式匯出失敗", e.getMessage());
         }
     }
 
