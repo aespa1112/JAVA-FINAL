@@ -206,4 +206,23 @@ public class TenantGrantAdminTest {
                     () -> TenantSecurityService.listUserTenants("amy", op));
         }
     }
+
+    @Test
+    @DisplayName("Q04 全新授權庫種子僅 demo／client_a，tenant_alpha／beta 不入正式種子")
+    void freshSeedExcludesTestTenants() {
+        // setUp 已刪除並重建全新 tenant_auth.db 後 initDb
+        assertEquals(List.of("demo", "client_a"),
+                TenantSecurityService.defaultSeedTenantIds());
+        assertTrue(TenantSecurityService.isRegisteredTenant("demo"));
+        assertTrue(TenantSecurityService.isRegisteredTenant("client_a"));
+        assertFalse(TenantSecurityService.isRegisteredTenant("tenant_alpha"),
+                "tenant_alpha 不得再由正式種子註冊");
+        assertFalse(TenantSecurityService.isRegisteredTenant("tenant_beta"),
+                "tenant_beta 不得再由正式種子註冊");
+        assertFalse(TenantSecurityService.isAuthorized("tenant_alpha"));
+        assertFalse(TenantSecurityService.isAuthorized("tenant_beta"));
+        // 明確 grant 後才授權（測試租戶改走此路徑）
+        TenantSecurityService.grant("tenant_alpha", "test tenant", "Admin");
+        assertTrue(TenantSecurityService.isAuthorized("tenant_alpha"));
+    }
 }

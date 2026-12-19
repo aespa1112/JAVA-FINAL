@@ -97,6 +97,15 @@ import java.util.Map;
  * Session 為準），權限不足時顯示服務層訊息。費率以百分比數值輸入
  * （如 5 表示 5%）；生效日須為未來日期（本入口用途為預先登記未來
  * 生效版本，服務層本身不限制日期）。不預填任何新費率。</p>
+ * <p>Q 批：同分頁另含固定資產取得／處分／報廢入口（此前僅
+ * {@link FixedAssetService} 服務層）。三者皆建立傳票草稿並同步
+ * 登記／更新資產主檔；制單人為目前操作者，僅 MAKER 可制單由
+ * 服務層經 {@code VoucherService.createDraft} 白名單強制（本服務
+ * 不自行過帳，過帳須由另一位 CHECKER 執行），UI 只傳目前登入
+ * 操作者、不做自己的角色判斷，權限不足時顯示服務層訊息。金額
+ * 以元輸入、經 {@link MoneyUtil#toMinor(String)} 轉為分
+ * （minor units）傳入服務層。處分／報廢於建立草稿時即標記
+ * DISPOSED／RETIRED，草稿作廢不回復狀態，UI 明示警告。</p>
  */
 public class SystemTabController {
 
@@ -151,6 +160,27 @@ public class SystemTabController {
     @FXML private ListView<String> depreciationUsageList;
     @FXML private Label depreciationHint;
 
+    @FXML private TextField assetAcquireCodeField;
+    @FXML private TextField assetAcquireNameField;
+    @FXML private TextField assetAcquireAccountField;
+    @FXML private TextField assetAcquireCostField;
+    @FXML private TextField assetAcquireSalvageField;
+    @FXML private TextField assetAcquireLifeField;
+    @FXML private TextField assetAcquireAccDepField;
+    @FXML private TextField assetAcquireDepExpenseField;
+    @FXML private TextField assetAcquirePaymentField;
+    @FXML private DatePicker assetAcquireDatePicker;
+    @FXML private ComboBox<String> assetAcquireMethodCombo;
+    @FXML private TextField assetAcquireEstimatedTotalField;
+    @FXML private Button acquireAssetButton;
+    @FXML private TextField assetRemoveCodeField;
+    @FXML private DatePicker assetRemoveDatePicker;
+    @FXML private TextField assetDisposeProceedsField;
+    @FXML private TextField assetDisposeProceedsAccountField;
+    @FXML private Button disposeAssetButton;
+    @FXML private Button retireAssetButton;
+    @FXML private Label assetLifecycleHint;
+
     @FXML private ComboBox<String> assetStatusFilterCombo;
     @FXML private Button refreshAssetListButton;
     @FXML private Label assetListHint;
@@ -198,6 +228,7 @@ public class SystemTabController {
         initRegulationRegistry();
         initTaxRateRegistry();
         initDepreciationSection();
+        initAssetLifecycleSection();
         initAssetListSection();
         initAttachmentRuleSection();
         initSignatureSection();
@@ -844,6 +875,154 @@ public class SystemTabController {
                 + "）：已建立草稿 " + result.created().size() + " 張，跳過 "
                 + result.skipped().size() + " 筆（詳見批次折舊結果清單）；"
                 + "草稿請由另一位 CHECKER 過帳。";
+    }
+
+    // ---- 固定資產取得／處分／報廢（Q 批） ----
+
+    private void initAssetLifecycleSection() {
+        if (assetAcquireMethodCombo == null) {
+            return;
+        }
+        List<String> methods = new ArrayList<>();
+        for (FixedAsset.DepreciationMethod method : FixedAsset.DepreciationMethod.values()) {
+            methods.add(method.name() + " " + method.chineseName());
+        }
+        assetAcquireMethodCombo.setItems(FXCollections.observableArrayList(methods));
+        assetAcquireMethodCombo.setValue(methods.get(0));
+        LocalDate today = LocalDate.now();
+        assetAcquireDatePicker.setValue(today);
+        assetRemoveDatePicker.setValue(today);
+    }
+
+    private static String trimmed(TextField field) {
+        String text = field == null ? null : field.getText();
+        return text == null ? "" : text.trim();
+    }
+
+    /**
+     * 金額欄位（元）轉分（minor units）：空白視為未填（回傳 null，
+     * 由呼叫端決定必填或預設 0）；格式錯誤拋 NumberFormatException。
+     */
+    public static Long parseMoneyMinorOrNull(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        return MoneyUtil.toMinor(text.trim());
+    }
+
+    /**
+     * 取得固定資產：建立取得草稿並登記主檔（同一交易，服務層）。
+     * 制單人為目前操作者，僅 MAKER 由服務層強制；UI 不做角色判斷。
+     */
+    @FXML
+    public void onAcquireAsset() {
+        try {
+            String code = trimmed(assetAcquireCodeField);
+            String name = trimmed(assetAcquireNameField);
+            String account = trimmed(assetAcquireAccountField);
+            if (code.isBlank() || name.isBlank() || account.isBlank()) {
+                assetLifecycleHint.setText("請先輸入資產編號、名稱與資產科目。");
+                return;
+            }
+            Long costMinor = parseMoneyMinorOrNull(assetAcquireCostField.getText());
+            if (costMinor == null) {
+                assetLifecycleHint.setText("請先輸入成本（元）。");
+                return;
+            }
+            Long salvageMinor = parseMoneyMinorOrNull(assetAcquireSalvageField.getText());
+            String lifeText = trimmed(assetAcquireLifeField);
+            if (lifeText.isBlank()) {
+                assetLifecycleHint.setText("請先輸入耐用年限（月）。");
+                return;
+            }
+            LocalDate date = assetAcquireDatePicker.getValue();
+            if (date == null) {
+                assetLifecycleHint.setText("請先選取取得日期。");
+                return;
+            }
+            String selected = assetAcquireMethodCombo.getValue();
+            String methodCode = selected == null || selected.isBlank()
+                    ? null : selected.trim().split("\\s+")[0];
+            Voucher draft = fixedAssetService.acquireAsset(code, name, account,
+                    costMinor, salvageMinor == null ? 0L : salvageMinor,
+                    Integer.parseInt(lifeText),
+                    trimmed(assetAcquireAccDepField), trimmed(assetAcquireDepExpenseField),
+                    date.toString(), trimmed(assetAcquirePaymentField),
+                    SessionContext.getUser(), methodCode,
+                    parseOptionalLong(assetAcquireEstimatedTotalField.getText()));
+            onRefreshAssetList();
+            assetLifecycleHint.setText("已取得資產 " + code + "，取得草稿 " + draft.voucherNo()
+                    + " 已建立（成本 " + MoneyUtil.format(costMinor)
+                    + " 元），請由另一位 CHECKER 過帳。");
+        } catch (NumberFormatException e) {
+            assetLifecycleHint.setText("成本／殘值／耐用年限／預估總量格式錯誤，請輸入數字。");
+        } catch (Exception e) {
+            assetLifecycleHint.setText("取得資產失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 處分固定資產：建立處分草稿並標記 DISPOSED（同一交易，服務層）。
+     * 制單人為目前操作者，僅 MAKER 由服務層強制；UI 不做角色判斷。
+     */
+    @FXML
+    public void onDisposeAsset() {
+        try {
+            String code = trimmed(assetRemoveCodeField);
+            if (code.isBlank()) {
+                assetLifecycleHint.setText("請先輸入處分資產編號。");
+                return;
+            }
+            LocalDate date = assetRemoveDatePicker.getValue();
+            if (date == null) {
+                assetLifecycleHint.setText("請先選取處分日期。");
+                return;
+            }
+            Long proceedsMinor = parseMoneyMinorOrNull(assetDisposeProceedsField.getText());
+            if (proceedsMinor == null) {
+                assetLifecycleHint.setText("請先輸入處分價金（元，無價金請用報廢）。");
+                return;
+            }
+            Voucher draft = fixedAssetService.disposeAsset(code, date.toString(),
+                    proceedsMinor, trimmed(assetDisposeProceedsAccountField),
+                    SessionContext.getUser());
+            onRefreshAssetList();
+            assetLifecycleHint.setText("已處分資產 " + code + "（狀態 DISPOSED），處分草稿 "
+                    + draft.voucherNo() + " 已建立：" + draft.summary()
+                    + "，請由另一位 CHECKER 過帳。");
+        } catch (NumberFormatException e) {
+            assetLifecycleHint.setText("處分價金格式錯誤，請輸入數字（元）。");
+        } catch (Exception e) {
+            assetLifecycleHint.setText("處分資產失敗：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 報廢固定資產（無價金）：建立報廢草稿並標記 RETIRED（同一交易，
+     * 服務層）。制單人為目前操作者，僅 MAKER 由服務層強制。
+     */
+    @FXML
+    public void onRetireAsset() {
+        try {
+            String code = trimmed(assetRemoveCodeField);
+            if (code.isBlank()) {
+                assetLifecycleHint.setText("請先輸入報廢資產編號。");
+                return;
+            }
+            LocalDate date = assetRemoveDatePicker.getValue();
+            if (date == null) {
+                assetLifecycleHint.setText("請先選取報廢日期。");
+                return;
+            }
+            Voucher draft = fixedAssetService.retireAsset(code, date.toString(),
+                    SessionContext.getUser());
+            onRefreshAssetList();
+            assetLifecycleHint.setText("已報廢資產 " + code + "（狀態 RETIRED），報廢草稿 "
+                    + draft.voucherNo() + " 已建立：" + draft.summary()
+                    + "，請由另一位 CHECKER 過帳。");
+        } catch (Exception e) {
+            assetLifecycleHint.setText("報廢資產失敗：" + e.getMessage());
+        }
     }
 
     // ---- 固定資產清單唯讀檢視（C4） ----

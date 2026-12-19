@@ -67,7 +67,7 @@
         <TextField fx:id="tenantUsername" promptText="如 amy" prefWidth="140" GridPane.columnIndex="1" GridPane.rowIndex="0"/>
 
         <Label text="租戶編號" style="-fx-text-fill: #cbd5e1;" GridPane.columnIndex="2" GridPane.rowIndex="0"/>
-        <TextField fx:id="tenantIdField" promptText="如 tenant_alpha" prefWidth="160" GridPane.columnIndex="3" GridPane.rowIndex="0"/>
+        <TextField fx:id="tenantIdField" promptText="如 client_b" prefWidth="160" GridPane.columnIndex="3" GridPane.rowIndex="0"/>
 
         <Label text="註冊備註" style="-fx-text-fill: #cbd5e1;" GridPane.columnIndex="0" GridPane.rowIndex="1"/>
         <TextField fx:id="tenantNote" promptText="可空白" prefWidth="140" GridPane.columnIndex="1" GridPane.rowIndex="1"/>

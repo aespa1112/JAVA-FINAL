@@ -1,6 +1,6 @@
 # 內部控制制度 01：使用者權限管理
 
-> 文件編號：IC-01　｜　版本：v1.0（2026-12-11）　｜　適用系統：JAVA-FINAL（schema v9）
+> 文件編號：IC-01　｜　版本：v1.1（2026-12-19，Q 批文件同步）　｜　適用系統：JAVA-FINAL（schema v16）
 > 本文件為企業內部控制制度文件，與程式功能分開驗收：程式提供權限強制執行的技術手段，
 > 企業另須落實本文件規定的申請、覆核與停用等管理程序，兩者缺一不可。
 
@@ -21,6 +21,9 @@
   個人授權）、逐一核發／撤銷使用者個人授權並查詢授權清單（2026-12-12
   B2）；系統不做批次種子授權，新使用者開啟租戶庫前須由 ADMIN 核發。
 - 審計日誌記錄帳號新增／停用／重設密碼等人員管理操作。
+- 全新授權庫種子僅 demo／client_a；tenant_alpha／tenant_beta 測試
+  租戶 Q 批起不入正式種子，既有庫已種入列不自動刪除，確認不用時
+  由 ADMIN 以 `revoke` 停用並記錄於權限清冊。
 
 **程式未提供、企業制度面須另行落實：**
 
@@ -65,10 +68,10 @@
 
 | 動作 | 允許角色 | 程式強制點 |
 |---|---|---|
-| 建立／修改／刪除傳票草稿、期初建草稿、年結建草稿 | MAKER | `requireOperatorRole(MAKER)` |
-| 審核過帳、結帳、反結帳、作廢草稿、發起紅字沖銷、備份、還原、年結覆核、銷毀核准 | CHECKER | `requireOperatorRole(CHECKER)` |
-| 附件上傳／刪除、科目主檔新增 | MAKER、CHECKER | `requireOperatorRole(MAKER, CHECKER)` |
-| 人員帳號新增／停用／重設密碼、租戶個人授權核發／撤銷 | ADMIN（僅此） | `AuthService`（僅 ADMIN） |
+| 建立／修改／刪除傳票草稿、期初建草稿、年結建草稿、固定資產取得／處分／報廢建草稿（Q 批 UI）、折舊提列建草稿 | MAKER | `requireOperatorRole(MAKER)`（經 `createDraft`） |
+| 審核過帳、結帳、反結帳、作廢草稿、發起紅字沖銷、備份／還原／排程、年結覆核、保存屆滿銷毀申請／核准／執行（雙人：申請≠核准、執行人≠申請人，J／L 批）、折舊方法變更、用量作廢更正、商業名稱／統一編號、法規／稅率登記、附件規則 | CHECKER | `requireOperatorRole(CHECKER)` |
+| 附件上傳／草稿附件刪除、科目主檔新增、本人簽名圖檔上傳（K 批，ADMIN 不得代傳） | MAKER、CHECKER | `requireOperatorRole(MAKER, CHECKER)` |
+| 人員帳號新增／停用／重設密碼、租戶註冊與個人授權核發／撤銷 | ADMIN（僅此） | `AuthService`／`TenantSecurityService`（僅 ADMIN） |
 | 全系統唯讀 | AUDITOR | 無任何寫入權限 |
 
 內建示範帳號（僅供教學／測試，正式環境啟用前必須變更密碼並重新核發）：
