@@ -53,6 +53,20 @@ public final class TenantSecurityService {
     }
 
     /**
+     * 全新授權庫（tenant_acl 為空）時種入的預設租戶：僅 demo 與
+     * client_a（legacy default）。Q 批起不再種入 tenant_alpha／
+     * tenant_beta 測試租戶——新租戶一律由 ADMIN 明確註冊／授權
+     * （registerTenant／grant）。既有授權庫已種入的 alpha／beta 列
+     * 不自動刪除（無法區分種子列與日後合法授權同名租戶，刪除會
+     * 逕行撤銷可能正在使用的授權）；如確認不再使用，由 ADMIN 以
+     * revoke 停用。tenant_auth.db 為獨立系統庫、不在帳套 schema
+     * 版本（CURRENT_SCHEMA_VERSION）管轄內，本變更不升 schema。
+     */
+    public static List<String> defaultSeedTenantIds() {
+        return List.of("demo", "client_a");
+    }
+
+    /**
      * Initialize (or re-initialize) the authorization store.
      * On failure the service remains unhealthy and all access is denied.
      */
@@ -90,13 +104,19 @@ public final class TenantSecurityService {
                         ")");
                 try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM tenant_acl")) {
                     if (rs.next() && rs.getInt(1) == 0) {
-                        st.execute("INSERT INTO tenant_acl(tenant_id, enabled, note) VALUES ('demo', 1, 'default seed')");
-                        st.execute("INSERT INTO tenant_acl(tenant_id, enabled, note) VALUES ('client_a', 1, 'legacy default')");
-                        // Port 註記：main 既有測試 LedgerSystemTest 多租戶隔離測試使用
-                        // tenant_alpha / tenant_beta（r13 種子僅有 demo / client_a），
-                        // 為保持既有測試通過，於此一併授權；非測試用途之新租戶仍須明確 grant。
-                        st.execute("INSERT INTO tenant_acl(tenant_id, enabled, note) VALUES ('tenant_alpha', 1, 'legacy test tenant')");
-                        st.execute("INSERT INTO tenant_acl(tenant_id, enabled, note) VALUES ('tenant_beta', 1, 'legacy test tenant')");
+                        // Q 批：僅種 demo / client_a；tenant_alpha / tenant_beta
+                        // 測試租戶不再入正式種子（測試改為明確 grant，見
+                        // defaultSeedTenantIds 說明；既有庫已種入列不自動刪除）。
+                        for (String seedTenant : defaultSeedTenantIds()) {
+                            String note = "demo".equals(seedTenant)
+                                    ? "default seed" : "legacy default";
+                            try (PreparedStatement ps = conn.prepareStatement(
+                                    "INSERT INTO tenant_acl(tenant_id, enabled, note) VALUES (?, 1, ?)")) {
+                                ps.setString(1, seedTenant);
+                                ps.setString(2, note);
+                                ps.executeUpdate();
+                            }
+                        }
                     }
                 }
             }

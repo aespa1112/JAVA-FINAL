@@ -146,9 +146,62 @@
     <ListView fx:id="depreciationUsageList" prefHeight="90"/>
     <Label fx:id="depreciationHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
     <Separator/>
+    <Label text="固定資產取得／處分／報廢（Q 批）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
+    <Label wrapText="true"
+           text="取得、處分、報廢皆建立傳票草稿（DRAFT）並同步登記／更新資產主檔，制單人為目前操作者，僅 MAKER 可制單、由服務層強制（CHECKER／ADMIN／AUDITOR 會被服務層拒絕），過帳須由另一位 CHECKER 執行。金額以元輸入、轉為分（minor units）儲存。取得：借資產科目、貸支付科目（預設 1101 庫存現金）；累計折舊科目預設 1511、折舊費用科目預設 5208，用量型方法須填預估總量。處分價金入價金科目（預設 1101），處分利益入 7201、處分／報廢損失入 7202（營業外損益），漏提／多提折舊於同一張草稿補提／迴轉。注意：處分／報廢於建立草稿時即將資產標記為 DISPOSED／RETIRED，草稿日後作廢不會回復資產狀態，送出前請確認編號與日期。"/>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="資產編號:"/>
+        <TextField fx:id="assetAcquireCodeField" promptText="如 FA-001" prefWidth="130"/>
+        <Label text="名稱:"/>
+        <TextField fx:id="assetAcquireNameField" promptText="如 辦公電腦" prefWidth="180"/>
+        <Label text="資產科目:"/>
+        <TextField fx:id="assetAcquireAccountField" promptText="如 1401" prefWidth="90"/>
+        <Label text="成本（元）:"/>
+        <TextField fx:id="assetAcquireCostField" promptText="如 120000" prefWidth="120"/>
+        <Label text="殘值（元）:"/>
+        <TextField fx:id="assetAcquireSalvageField" text="0" prefWidth="90"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="耐用年限（月）:"/>
+        <TextField fx:id="assetAcquireLifeField" promptText="如 60" prefWidth="80"/>
+        <Label text="累計折舊科目:"/>
+        <TextField fx:id="assetAcquireAccDepField" text="1511" prefWidth="80"/>
+        <Label text="折舊費用科目:"/>
+        <TextField fx:id="assetAcquireDepExpenseField" text="5208" prefWidth="80"/>
+        <Label text="支付科目:"/>
+        <TextField fx:id="assetAcquirePaymentField" text="1101" prefWidth="80"/>
+        <Label text="取得日期:"/>
+        <DatePicker fx:id="assetAcquireDatePicker" prefWidth="140"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="折舊方法:"/>
+        <ComboBox fx:id="assetAcquireMethodCombo" prefWidth="260"/>
+        <Label text="預估總量（用量型必填）:"/>
+        <TextField fx:id="assetAcquireEstimatedTotalField" promptText="如 10000" prefWidth="110"/>
+        <Button fx:id="acquireAssetButton" text="取得資產（建立草稿）"
+                onAction="#onAcquireAsset" styleClass="button-success"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="處分／報廢資產編號:"/>
+        <TextField fx:id="assetRemoveCodeField" promptText="如 FA-001" prefWidth="130"/>
+        <Label text="處分／報廢日期:"/>
+        <DatePicker fx:id="assetRemoveDatePicker" prefWidth="140"/>
+        <Label text="處分價金（元，報廢免填）:"/>
+        <TextField fx:id="assetDisposeProceedsField" promptText="如 10000" prefWidth="120"/>
+        <Label text="價金科目:"/>
+        <TextField fx:id="assetDisposeProceedsAccountField" text="1101" prefWidth="80"/>
+    </HBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Button fx:id="disposeAssetButton" text="處分資產（建立草稿）"
+                onAction="#onDisposeAsset" styleClass="button-warning"/>
+        <Button fx:id="retireAssetButton" text="報廢資產（建立草稿，無價金）"
+                onAction="#onRetireAsset" styleClass="button-warning"/>
+    </HBox>
+    <Label fx:id="assetLifecycleHint" text="" style="-fx-text-fill: #64748b;" wrapText="true"/>
+    <Separator/>
     <Label text="固定資產清單（唯讀）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <Label wrapText="true"
-           text="固定資產登記簿唯讀檢視：編號、名稱、資產科目、成本、殘值、耐用年限、起始日、狀態與現行折舊方法（用量型另列主檔預估總量）。本區塊不新增、不修改資產；取得／處分／報廢與方法變更仍由既有服務流程辦理。"/>
+           text="固定資產登記簿唯讀檢視：編號、名稱、資產科目、成本、殘值、耐用年限、起始日、狀態與現行折舊方法（用量型另列主檔預估總量）。本區塊不新增、不修改資產；取得／處分／報廢見上方區塊，方法變更見折舊方法與用量區塊。"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="狀態篩選:"/>
         <ComboBox fx:id="assetStatusFilterCombo" prefWidth="200"/>

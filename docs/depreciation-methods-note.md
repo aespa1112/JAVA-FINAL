@@ -1,6 +1,7 @@
-# 固定資產折舊方法說明（v10，P1-02＋C2 用量型補完；v12 H3 用量作廢更正、H4 按量法批次折舊、I1 批次折舊 UI 入口、I2 跳過分類結構化原因碼、I3 用量更正連動未過帳草稿、N2 連動範圍補齊）
+# 固定資產折舊方法說明（v10，P1-02＋C2 用量型補完；v12 H3 用量作廢更正、H4 按量法批次折舊、I1 批次折舊 UI 入口、I2 跳過分類結構化原因碼、I3 用量更正連動未過帳草稿、N2 連動範圍補齊、Q 批取得／處分／報廢 UI 入口）
 
-> 適用：`aespa1112/JAVA-FINAL`，schema v12（`fixed_assets.depreciation_method`，
+> 適用：`aespa1112/JAVA-FINAL`，現行 schema v16（折舊方法欄位自 v9／v10／v12 起：
+> `fixed_assets.depreciation_method`，
 > 預設 `STRAIGHT_LINE`；變更歷程表 `depreciation_method_history`；
 > 用量型預估總量 `estimated_total_units`／`estimated_total_hours` 持久化於主檔，
 > 每月用量歷史表 `depreciation_usage_history`）。
@@ -168,6 +169,17 @@
   每月折舊草稿摘要標明方法中文名稱（例如「定率遞減法」），但保留
   「（資產編號：FA-001） 每月 」格式，故已提列累計查詢與重複提列防護的
   分隔標籤比對（FA-001 不誤計 FA-0010）不受影響。
+  **防護範圍（Q 批明示）**：僅適用登記於 `fixed_assets` 登記簿的
+  資產，且以傳票摘要完整分隔標籤比對判定（草稿建立與過帳兩道檢查；
+  作廢或已紅字沖銷的原分錄不計入，耐用年限追補／迴轉與處分／報廢
+  分錄不計入）。未登記資產的通用調整分錄、或摘要未含完整標籤的
+  手工分錄不在防護範圍內，其累計上限仍由提足檢查控管。
+- **取得／處分／報廢 UI（Q 批）**：系統設定分頁入口（此前僅服務層）：
+  金額以元輸入轉分（minor units），建立草稿並同步登記／更新主檔，
+  僅 MAKER 制單由服務層強制、過帳須另一位 CHECKER；處分／報廢
+  建立草稿即標記 DISPOSED／RETIRED，草稿作廢不回復狀態，UI 明示。
+  JavaFX 視覺啟動未驗證（靜態接線見 `FxmlWiringTest` 與
+  `FixedAssetLifecycleUiTest`）。
 
 ## 7. 已知限制
 

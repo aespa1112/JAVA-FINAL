@@ -2342,6 +2342,9 @@ public class LedgerSystemTest {
         try { Files.deleteIfExists(dbB); } catch (Exception ignored) {}
 
         // 兩層授權：開啟租戶庫另須目前使用者（測試身分 Amy）的 user_tenants 授權。
+        // Q 批起 tenant_alpha / tenant_beta 不再入正式種子，租戶層須明確 grant。
+        TenantSecurityService.grant(tenantA, "test tenant", "Admin");
+        TenantSecurityService.grant(tenantB, "test tenant", "Admin");
         TenantSecurityService.grantUser("amy", tenantA, "Admin");
         TenantSecurityService.grantUser("amy", tenantB, "Admin");
         try {

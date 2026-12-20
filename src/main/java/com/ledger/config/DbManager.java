@@ -781,7 +781,7 @@ public final class DbManager {
      * 與其連線完全不受影響；探測開庫（遷移）亦在授權通過後才執行，未授權者
      * 不會觸發目標庫的任何寫入。非租戶本地庫（預設教學庫、未註冊的
      * {@code data/*.db}、新建帳套）維持原行為；惟新建帳套檔名若對應已註冊
-     * 租戶（例如 {@code data/tenant_alpha.db} 尚不存在），仍須授權——不得
+     * 租戶（例如 {@code data/client_b.db} 尚不存在），仍須授權——不得
      * 以建立新檔方式冒用已註冊租戶身分。</p>
      */
     public static synchronized void switchDatabase(String dbPath) throws SQLException {
