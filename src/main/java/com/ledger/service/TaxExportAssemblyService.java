@@ -206,6 +206,185 @@ public class TaxExportAssemblyService {
     }
 
     /**
+     * 組裝營所稅官方媒體檔案（.001）帳上資料（U 批）：010 損益明細欄
+     * 帳載金額與 030 資產負債明細項目餘額，科目對映為系統設計
+     * （文件揭露，見 docs/tax-and-regulation-note.md §2.7）。
+     *
+     * <p>與 {@link #assembleCit} 同一組裝輸入（統編／名稱／年度／三項
+     * 調整），帳面淨利、課稅所得、應納稅額口徑一致，惟官方格式可
+     * 表達負數，帳面虧損不拒絕組裝。010 彙總年度內已過帳傳票
+     * （排除年結結轉）；030 彙總至年度末累計已過帳傳票（含年結
+     * 結轉，3440 本期損益＝3302 餘額＋累計損益淨額，未結轉年度
+     * 亦平衡）。未對映科目（使用者自建科目等）有非零金額／餘額時
+     * 整批拒絕並列出科目代碼，不靜默歸入其他欄。</p>
+     */
+    public CitOfficialExportService.BookData assembleCitOfficialBook(
+            String gui, String companyName, int taxYear,
+            long nonDeductibleExpenseMinor, long taxExemptIncomeMinor,
+            long lossCarryforwardAppliedMinor) {
+        requireGuiAndName(gui, companyName, "營利事業");
+        if (taxYear < 1980 || taxYear > 2100) {
+            throw new BusinessException("課稅年度無效: " + taxYear);
+        }
+        if (nonDeductibleExpenseMinor < 0 || taxExemptIncomeMinor < 0
+                || lossCarryforwardAppliedMinor < 0) {
+            throw new BusinessException("營所稅調整項金額不可為負（不可扣抵費用／免稅所得／虧損扣抵）");
+        }
+        LocalDate start = LocalDate.of(taxYear, 1, 1);
+        LocalDate end = start.plusYears(1);
+        try (Connection conn = DbManager.get()) {
+            long revenue = netCredit(conn, "a.type = 'REVENUE'", start, end);
+            long expense = -netCredit(conn, "a.type = 'EXPENSE'", start, end);
+            long bookNetIncome = revenue - expense;
+            long taxable = Math.max(0L, bookNetIncome + nonDeductibleExpenseMinor
+                    - taxExemptIncomeMinor - lossCarryforwardAppliedMinor);
+            var cit = complianceService.calculateCorporateIncomeTax(taxable, taxYear);
+
+            // 010 明細欄：科目代碼 → 損益欄號（系統設計對映）
+            java.util.Map<String, Integer> incomeMap = java.util.Map.ofEntries(
+                    java.util.Map.entry("4101", 1), java.util.Map.entry("4102", 1),
+                    java.util.Map.entry("4201", 1),
+                    java.util.Map.entry("5101", 5), java.util.Map.entry("5102", 5),
+                    java.util.Map.entry("6101", 5), java.util.Map.entry("6102", 5),
+                    java.util.Map.entry("6103", 5), java.util.Map.entry("6201", 5),
+                    java.util.Map.entry("5201", 10), java.util.Map.entry("5202", 11),
+                    java.util.Map.entry("5206", 12), java.util.Map.entry("5205", 13),
+                    java.util.Map.entry("5204", 15), java.util.Map.entry("5203", 18),
+                    java.util.Map.entry("5207", 22), java.util.Map.entry("5210", 23),
+                    java.util.Map.entry("5208", 24), java.util.Map.entry("5211", 25),
+                    java.util.Map.entry("5301", 32), java.util.Map.entry("5209", 32),
+                    java.util.Map.entry("7201", 40), java.util.Map.entry("7202", 48));
+            java.util.Map<Integer, Long> incomeBook = new java.util.LinkedHashMap<>();
+            List<String> unmappedIncome = new ArrayList<>();
+            for (var row : accountNetCredit(conn,
+                    "a.type IN ('REVENUE', 'EXPENSE')", start, end, true)) {
+                Integer item = incomeMap.get(row.code());
+                if (item == null) {
+                    if (row.netCreditMinor() != 0) {
+                        unmappedIncome.add(row.code());
+                    }
+                    continue;
+                }
+                // 收入欄貸方淨額為正、費用欄借方淨額為正
+                long amount = item == 1 || item == 40
+                        ? row.netCreditMinor() : -row.netCreditMinor();
+                incomeBook.merge(item, amount, Long::sum);
+                if ("5209".equals(row.code())) {
+                    // 所得稅費用另記第 122 欄備忘（單一金額欄）
+                    incomeBook.merge(122, amount, Long::sum);
+                }
+            }
+            if (!unmappedIncome.isEmpty()) {
+                throw new BusinessException("損益科目 " + String.join("、", unmappedIncome)
+                        + " 未對映官方損益欄號且年度金額非零，拒絕組裝營所稅官方格式"
+                        + "（INTERNAL_ESTIMATE_ONLY）");
+            }
+
+            // 030 明細項目：科目代碼 → 資產負債項目代號（系統設計對映）
+            java.util.Map<String, String> balanceMap = java.util.Map.ofEntries(
+                    java.util.Map.entry("1101", "1111"), java.util.Map.entry("1103", "1111"),
+                    java.util.Map.entry("1102", "1112"), java.util.Map.entry("1104", "1113"),
+                    java.util.Map.entry("1125", "1125"), java.util.Map.entry("1122", "1123"),
+                    java.util.Map.entry("1123", "1124"), java.util.Map.entry("1141", "1141"),
+                    java.util.Map.entry("1144", "1141"), java.util.Map.entry("1145", "1141"),
+                    java.util.Map.entry("1142", "1144"), java.util.Map.entry("1143", "1145"),
+                    java.util.Map.entry("1146", "1191"), java.util.Map.entry("1201", "1138"),
+                    java.util.Map.entry("1202", "1137"), java.util.Map.entry("1401", "1491"),
+                    java.util.Map.entry("1511", "1492"), java.util.Map.entry("1512", "1492"),
+                    java.util.Map.entry("1701", "1510"), java.util.Map.entry("1711", "1511"),
+                    java.util.Map.entry("2101", "2119"), java.util.Map.entry("2121", "2120"),
+                    java.util.Map.entry("2122", "2121"), java.util.Map.entry("2123", "2135"),
+                    java.util.Map.entry("2124", "2131"), java.util.Map.entry("2129", "2131"),
+                    java.util.Map.entry("2125", "2132"), java.util.Map.entry("2127", "2132"),
+                    java.util.Map.entry("2128", "2132"), java.util.Map.entry("2126", "2134"),
+                    java.util.Map.entry("2130", "2138"), java.util.Map.entry("2135", "2126"),
+                    java.util.Map.entry("2201", "2220"), java.util.Map.entry("3101", "3110"),
+                    java.util.Map.entry("3201", "3300"), java.util.Map.entry("3301", "3432"),
+                    java.util.Map.entry("3401", "3507"), java.util.Map.entry("3402", "3503"),
+                    java.util.Map.entry("3403", "3505"));
+            java.util.Map<String, Long> balance = new java.util.LinkedHashMap<>();
+            List<String> unmappedBalance = new ArrayList<>();
+            long currentProfitMinor = 0L;
+            for (var row : accountNetCredit(conn,
+                    "a.type IN ('ASSET', 'LIABILITY', 'EQUITY')", null, end, false)) {
+                if ("3302".equals(row.code())) {
+                    currentProfitMinor += row.netCreditMinor();
+                    continue;
+                }
+                String item = balanceMap.get(row.code());
+                if (item == null) {
+                    // 統制科目（is_leaf=0）不得記帳，餘額應為零；非零者拒絕
+                    if (row.netCreditMinor() != 0) {
+                        unmappedBalance.add(row.code());
+                    }
+                    continue;
+                }
+                // 呈現方向：資產借方為正、抵減／負債／權益貸方為正。
+                // 以科目正常方向判斷：ASSET 且非抵減科目（1123/1202/1511/
+                // 1512/1711 為貸方正常）借方為正，其餘貸方為正。
+                boolean debitPresented = "ASSET".equals(row.type())
+                        && !java.util.Set.of("1123", "1202", "1511", "1512", "1711")
+                                .contains(row.code());
+                long amount = debitPresented ? -row.netCreditMinor() : row.netCreditMinor();
+                balance.merge(item, amount, Long::sum);
+            }
+            if (!unmappedBalance.isEmpty()) {
+                throw new BusinessException("資產負債科目 "
+                        + String.join("、", unmappedBalance)
+                        + " 未對映官方資產負債項目且年度末餘額非零，拒絕組裝營所稅官方格式"
+                        + "（INTERNAL_ESTIMATE_ONLY）");
+            }
+            // 3440 本期損益（稅後）＝3302 餘額＋累計損益淨額（含年結結轉
+            // 後歸零之已結轉年度；未結轉年度損益科目餘額在此呈現）
+            long cumulativeProfitMinor = netCredit(conn,
+                    "a.type IN ('REVENUE', 'EXPENSE')", null, end, false);
+            balance.put("3440", currentProfitMinor + cumulativeProfitMinor);
+
+            return new CitOfficialExportService.BookData(gui.trim(), companyName.trim(),
+                    taxYear, bookNetIncome, nonDeductibleExpenseMinor,
+                    taxExemptIncomeMinor, lossCarryforwardAppliedMinor,
+                    taxable, cit.taxPayableMinor(), incomeBook, balance);
+        } catch (SQLException e) {
+            throw new BusinessException("組裝營所稅官方格式帳上資料失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /** 科目彙總列（代碼、類型、貸方淨額分）。 */
+    private record AccountNet(String code, String type, long netCreditMinor) {}
+
+    /**
+     * 逐科目已過帳貸方淨額彙總。excludeYearEnd 為 true 時排除年結
+     * 結轉傳票（010 口徑）；false 時全計（030 累計口徑）。
+     * accountPredicate 為固定字串（程式內常數）。
+     */
+    private List<AccountNet> accountNetCredit(Connection conn, String accountPredicate,
+                                              LocalDate fromInclusive, LocalDate toExclusive,
+                                              boolean excludeYearEnd) throws SQLException {
+        String filter = excludeYearEnd ? POSTED_FILTER : "v.status = 'POSTED' ";
+        String sql = "SELECT a.code, a.type, COALESCE(SUM(e.credit_minor - e.debit_minor), 0) "
+                + "FROM voucher_entries e "
+                + "JOIN vouchers v ON v.id = e.voucher_id "
+                + "JOIN accounts a ON a.id = e.account_id "
+                + "WHERE " + filter + "AND " + accountPredicate + " "
+                + (fromInclusive != null ? "AND v.voucher_date >= ? " : "")
+                + "AND v.voucher_date < ? GROUP BY a.code, a.type ORDER BY a.code";
+        List<AccountNet> rows = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            int idx = 1;
+            if (fromInclusive != null) {
+                ps.setString(idx++, fromInclusive.toString());
+            }
+            ps.setString(idx, toExclusive.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rows.add(new AccountNet(rs.getString(1), rs.getString(2), rs.getLong(3)));
+                }
+            }
+        }
+        return rows;
+    }
+
+    /**
      * 組裝扣繳多筆清單（L3，人工輸入逐行解析；單行即單筆，相容既有
      * 單筆輸入方式）。
      *
@@ -417,11 +596,18 @@ public class TaxExportAssemblyService {
      */
     private long netCredit(Connection conn, String accountPredicate,
                            LocalDate fromInclusive, LocalDate toExclusive) throws SQLException {
+        return netCredit(conn, accountPredicate, fromInclusive, toExclusive, true);
+    }
+
+    private long netCredit(Connection conn, String accountPredicate,
+                           LocalDate fromInclusive, LocalDate toExclusive,
+                           boolean excludeYearEnd) throws SQLException {
+        String filter = excludeYearEnd ? POSTED_FILTER : "v.status = 'POSTED' ";
         String sql = "SELECT COALESCE(SUM(e.credit_minor - e.debit_minor), 0) "
                 + "FROM voucher_entries e "
                 + "JOIN vouchers v ON v.id = e.voucher_id "
                 + "JOIN accounts a ON a.id = e.account_id "
-                + "WHERE " + POSTED_FILTER + "AND " + accountPredicate + " "
+                + "WHERE " + filter + "AND " + accountPredicate + " "
                 + (fromInclusive != null ? "AND v.voucher_date >= ? " : "")
                 + "AND v.voucher_date < ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
