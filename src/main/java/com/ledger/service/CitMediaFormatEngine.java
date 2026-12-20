@@ -165,7 +165,7 @@ public final class CitMediaFormatEngine {
                 lastIndex = index;
                 lastSerialKey = "";
             }
-            String serialKey = record.serial();
+            String serialKey = serialSortKey(record.serial());
             if (!lastSerialKey.isEmpty() && serialKey.compareTo(lastSerialKey) < 0) {
                 throw new BusinessException("表號 " + record.tableNo()
                         + " 流水號未遞增（" + serialKey + " 在 " + lastSerialKey
@@ -178,6 +178,16 @@ public final class CitMediaFormatEngine {
             sb.append(record.line()).append("\r\n");
         }
         return sb.toString();
+    }
+
+    /**
+     * 流水號排序鍵（V 批）：060 耗竭及攤提 02 卡流水號固定為
+     * {@code A011}，官方順序在 {@code 0011} 之後、{@code 0012} 之前；
+     * 字串序 {@code A011} 大於 {@code 0014} 會誤判倒退，故排序時
+     * 正規化為 {@code 0011A}（僅排序用，紀錄內容不變）。
+     */
+    static String serialSortKey(String serial) {
+        return "A011".equals(serial) ? "0011A" : serial;
     }
 
     /** 整檔位元組：UTF-8 無 BOM（官方通則第 1 點）。 */

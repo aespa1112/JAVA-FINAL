@@ -206,9 +206,26 @@ public class TaxExportAssemblyService {
     }
 
     /**
-     * 組裝營所稅官方媒體檔案（.001）帳上資料（U 批）：010 損益明細欄
-     * 帳載金額與 030 資產負債明細項目餘額，科目對映為系統設計
+     * 組裝營所稅官方媒體檔案（.001）帳上資料（U 批 010／030；
+     * V 批加入 040 成本明細、05B 製造費用、05A 其他費用明細、
+     * 110 財產目錄與前年度稅後淨利），科目對映為系統設計
      * （文件揭露，見 docs/tax-and-regulation-note.md §2.7）。
+     *
+     * <p>V 批對映：5101 銷貨成本＋5102 存貨跌價損失＋6101 直接材料
+     * →040 第 8500 欄其他營業成本（存貨進銷拆分帳上無來源，人工以
+     * {@code 成本.<代號>} 重分類）、6102 直接人工→040 第 1808 欄、
+     * 6103 製造費用→040 第 1909 欄且→05B 第 0090 欄其他製造費用、
+     * 6201 勞務成本→040 第 6000 欄；5301 雜項支出、5209 所得稅
+     * 費用→05A 明細（合計＝010 第 32 欄）。05C 研究發展費帳上無
+     * 專屬科目，帳載為 0（調整欄人工明細，勾稽 010 第 29 欄）。
+     * 前年度稅後淨利＝前年度收入－費用（5209 所得稅費用已含於
+     * 費用），供 151 第 07 欄／160 項次 1 預設。前年度無任何
+     * 已過帳損益傳票時回傳 null（未知，人工填列）。110 財產目錄
+     * 自 fixed_assets 登記簿組裝（年度末仍持有者；累計折舊為理論
+     * 試算 {@link FixedAssetService#computeBookValue}，本期提列＝
+     * 年度末累計－前年度末累計；分類預設 10 其他固定資產、數量
+     * 1、單位「式」、地址空白待人工補充鍵覆寫，耐用年數為
+     * 耐用月數無條件進位至年）。</p>
      *
      * <p>與 {@link #assembleCit} 同一組裝輸入（統編／名稱／年度／三項
      * 調整），帳面淨利、課稅所得、應納稅額口徑一致，惟官方格式可
@@ -255,6 +272,10 @@ public class TaxExportAssemblyService {
                     java.util.Map.entry("5301", 32), java.util.Map.entry("5209", 32),
                     java.util.Map.entry("7201", 40), java.util.Map.entry("7202", 48));
             java.util.Map<Integer, Long> incomeBook = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Long> costBook = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Long> manufacturingBook = new java.util.LinkedHashMap<>();
+            List<CitOfficialExportService.OtherExpenseItem> otherExpenses =
+                    new ArrayList<>();
             List<String> unmappedIncome = new ArrayList<>();
             for (var row : accountNetCredit(conn,
                     "a.type IN ('REVENUE', 'EXPENSE')", start, end, true)) {
@@ -269,6 +290,21 @@ public class TaxExportAssemblyService {
                 long amount = item == 1 || item == 40
                         ? row.netCreditMinor() : -row.netCreditMinor();
                 incomeBook.merge(item, amount, Long::sum);
+                // V 批明細對映（040／05B／05A；合計勾稽 010 第 05／32 欄）
+                switch (row.code()) {
+                    case "5101", "5102", "6101" -> costBook.merge("8500", amount, Long::sum);
+                    case "6102" -> costBook.merge("1808", amount, Long::sum);
+                    case "6103" -> {
+                        costBook.merge("1909", amount, Long::sum);
+                        manufacturingBook.merge("0090", amount, Long::sum);
+                    }
+                    case "6201" -> costBook.merge("6000", amount, Long::sum);
+                    case "5301" -> otherExpenses.add(
+                            new CitOfficialExportService.OtherExpenseItem("雜項支出", amount));
+                    case "5209" -> otherExpenses.add(
+                            new CitOfficialExportService.OtherExpenseItem("所得稅費用", amount));
+                    default -> { }
+                }
                 if ("5209".equals(row.code())) {
                     // 所得稅費用另記第 122 欄備忘（單一金額欄）
                     incomeBook.merge(122, amount, Long::sum);
@@ -340,13 +376,94 @@ public class TaxExportAssemblyService {
                     "a.type IN ('REVENUE', 'EXPENSE')", null, end, false);
             balance.put("3440", currentProfitMinor + cumulativeProfitMinor);
 
+            // 前年度稅後淨利（151 第 07 欄／160 項次 1 預設）
+            LocalDate priorStart = start.minusYears(1);
+            long priorRevenue = netCredit(conn, "a.type = 'REVENUE'", priorStart, start);
+            long priorExpense = -netCredit(conn, "a.type = 'EXPENSE'", priorStart, start);
+            Long priorYearAfterTax = (priorRevenue == 0 && priorExpense == 0)
+                    ? null : priorRevenue - priorExpense;
+
             return new CitOfficialExportService.BookData(gui.trim(), companyName.trim(),
                     taxYear, bookNetIncome, nonDeductibleExpenseMinor,
                     taxExemptIncomeMinor, lossCarryforwardAppliedMinor,
-                    taxable, cit.taxPayableMinor(), incomeBook, balance);
+                    taxable, cit.taxPayableMinor(), incomeBook, balance,
+                    costBook, manufacturingBook, otherExpenses,
+                    assemblePropertyItems(conn, taxYear), priorYearAfterTax);
         } catch (SQLException e) {
             throw new BusinessException("組裝營所稅官方格式帳上資料失敗: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 110 財產目錄組裝（V 批）：fixed_assets 登記簿中年度末仍持有
+     * 之資產（取得日不晚於年度末、處分／報廢日在年度末之後或未
+     * 處分）。累計折舊採理論試算（靜態 computeBookValue，不讀
+     * 方法變更／用量歷程，產量／工時法累計為 0，文件揭露）；
+     * 本期提列＝年度末累計－前年度末累計（下限 0）。地址登記簿
+     * 無此欄，留空白由人工補充鍵 {@code 財產地址.<資產編號>} 填列
+     * （方式 2 時引擎必填檢查拒絕空白）。
+     */
+    private List<CitOfficialExportService.PropertyItem> assemblePropertyItems(
+            Connection conn, int taxYear) throws SQLException {
+        LocalDate yearEnd = LocalDate.of(taxYear, 12, 31);
+        LocalDate priorYearEnd = yearEnd.minusYears(1);
+        List<CitOfficialExportService.PropertyItem> items = new ArrayList<>();
+        String sql = "SELECT asset_code, name, cost_minor, salvage_value_minor, "
+                + "useful_life_months, start_date, status, disposal_date, "
+                + "retired_date, depreciation_method FROM fixed_assets "
+                + "ORDER BY asset_code";
+        try (PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                String startDate = rs.getString("start_date");
+                if (startDate == null || LocalDate.parse(startDate).isAfter(yearEnd)) {
+                    continue;
+                }
+                String disposalDate = rs.getString("disposal_date");
+                String retiredDate = rs.getString("retired_date");
+                if (disposalDate != null
+                        && !LocalDate.parse(disposalDate).isAfter(yearEnd)) {
+                    continue;
+                }
+                if (retiredDate != null
+                        && !LocalDate.parse(retiredDate).isAfter(yearEnd)) {
+                    continue;
+                }
+                var asset = new com.ledger.model.FixedAsset(null,
+                        rs.getString("asset_code"), rs.getString("name"), null,
+                        rs.getLong("cost_minor"), rs.getLong("salvage_value_minor"),
+                        rs.getInt("useful_life_months"), null, null, startDate,
+                        rs.getString("status"), disposalDate, null, retiredDate,
+                        null, rs.getString("depreciation_method"), null, null);
+                long accumulated = FixedAssetService
+                        .computeBookValue(asset, yearEnd.toString())
+                        .accumulatedDepreciationMinor();
+                long priorAccumulated = FixedAssetService
+                        .computeBookValue(asset, priorYearEnd.toString())
+                        .accumulatedDepreciationMinor();
+                String method = switch (asset.depreciationMethod() == null
+                        ? "STRAIGHT_LINE" : asset.depreciationMethod()) {
+                    case "DECLINING_BALANCE" -> "2";
+                    case "SUM_OF_YEARS_DIGITS" -> "3";
+                    case "UNITS_OF_PRODUCTION" -> "4";
+                    case "WORKING_HOURS" -> "5";
+                    default -> "1";
+                };
+                LocalDate acquired = LocalDate.parse(startDate);
+                String acquireRoc = String.format("%03d%02d%02d",
+                        acquired.getYear() - 1911, acquired.getMonthValue(),
+                        acquired.getDayOfMonth());
+                int usefulYears = Math.max(1,
+                        (asset.usefulLifeMonths() + 11) / 12);
+                items.add(new CitOfficialExportService.PropertyItem(
+                        asset.assetCode(), asset.name(), "10", "", "1", "式",
+                        acquireRoc, asset.costMinor(), 0L,
+                        asset.salvageValueMinor(), usefulYears,
+                        Math.max(0L, accumulated - priorAccumulated),
+                        accumulated, method, "", 0));
+            }
+        }
+        return items;
     }
 
     /** 科目彙總列（代碼、類型、貸方淨額分）。 */
