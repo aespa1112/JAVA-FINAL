@@ -15,6 +15,7 @@ import com.ledger.service.ReportReconciliationService;
 import com.ledger.service.ReportService;
 import com.ledger.service.TaxExportAssemblyService;
 import com.ledger.service.TaxExportService;
+import com.ledger.service.CitOfficialExportService;
 import com.ledger.service.Vat401TetUExportService;
 import com.ledger.service.WithholdingOfficialExportService;
 import com.ledger.service.VoucherService;
@@ -116,6 +117,8 @@ public class ReportTabController {
 @FXML private TextArea tetuSupplementArea;
 /** 扣繳官方分隔符號格式人工補充輸入（T 批）：證號別／地址／申報欄，鍵=值逐行，不存 DB。 */
 @FXML private TextArea whOfficialSupplementArea;
+/** 營所稅官方媒體檔案人工補充輸入（U 批）：基本資料／調整欄，鍵=值逐行，不存 DB。 */
+@FXML private TextArea citOfficialSupplementArea;
 @FXML private Label taxExportResultLabel;
 
 private TabHost host;
@@ -127,6 +130,7 @@ private TaxExportService taxExportService;
 private TaxExportAssemblyService taxAssemblyService;
 private Vat401TetUExportService tetuExportService;
 private WithholdingOfficialExportService withholdingOfficialExportService;
+private CitOfficialExportService citOfficialExportService;
 /** 版本歷史列對應的附註版本（與 noteHistoryList 逐列對齊）。 */
 private final List<ReportNote> noteHistoryNotes = new ArrayList<>();
 /** 結構化欄位編輯器（欄位 key→輸入框；說明欄位用 noteContentArea，不在此表）。 */
@@ -145,6 +149,7 @@ taxExportService = new TaxExportService();
 taxAssemblyService = new TaxExportAssemblyService();
 tetuExportService = new Vat401TetUExportService();
 withholdingOfficialExportService = new WithholdingOfficialExportService();
+citOfficialExportService = new CitOfficialExportService();
 initReportColumns();
 initTaxExport();
 initNoteEditor();
@@ -917,6 +922,42 @@ host.showError("匯出失敗", e.getMessage());
         } catch (Exception e) {
             taxExportResultLabel.setText("組裝失敗：" + e.getMessage());
             host.showError("營所稅組裝失敗", e.getMessage());
+        }
+    }
+
+    /**
+     * 營所稅官方媒體檔案 .001 匯出（U 批）：基本資料（001）、損益及
+     * 稅額計算表（010）、資產負債表（030）三表，格式對照財政資訊中心
+     * 114 年度本稅檔案格式 Ver114.1；帳載／餘額自動組裝，基本資料與
+     * 調整欄由下方補充文字區人工輸入（鍵=值逐行，見
+     * CitOfficialExportService.parseSupplementalText）；勾稽不一致、
+     * 缺必填、非整元整份拒絕。本批僅三表、檔案不完整，不可作為完整
+     * 申報檔（INTERNAL_ESTIMATE_ONLY）。JavaFX 視覺未驗證。
+     */
+    @FXML
+    public void onExportCitOfficial() {
+        try {
+            int taxYear = parseIntField(citYearField, "營所稅課稅年度");
+            var book = taxAssemblyService.assembleCitOfficialBook(
+                    taxGuiField.getText(), taxCompanyField.getText(), taxYear,
+                    parseMoneyField(citNonDeductibleField, "不可扣抵費用"),
+                    parseMoneyField(citExemptField, "免稅所得"),
+                    parseMoneyField(citLossField, "虧損扣抵"));
+            var supplement = citOfficialExportService.parseSupplementalText(
+                    citOfficialSupplementArea.getText());
+            var result = citOfficialExportService.exportOfficial(book, supplement);
+            String summary = "營所稅官方媒體檔案 " + taxYear + " 年度（001/010/030 三表、共 "
+                    + result.recordCount() + " 筆紀錄）：帳面淨利 " + result.bookNetYuan()
+                    + "、課稅所得額 " + result.taxableYuan() + "、應納稅額 "
+                    + result.taxYuan() + "、資產總額 " + result.balanceTotalYuan() + "（元）";
+            exportTaxFile("匯出營所稅官方媒體檔案 .001", result.fileName(),
+                    "媒體檔案 (*.001)", "*.001", summary,
+                    target -> citOfficialExportService.exportOfficialToFile(
+                            book, supplement, target),
+                    CitOfficialExportService.OFFICIAL_POSITIONING);
+        } catch (Exception e) {
+            taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
+            host.showError("營所稅官方格式匯出失敗", e.getMessage());
         }
     }
 
