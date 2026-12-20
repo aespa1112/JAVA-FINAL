@@ -117,7 +117,7 @@ public class ReportTabController {
 @FXML private TextArea tetuSupplementArea;
 /** 扣繳官方分隔符號格式人工補充輸入（T 批）：證號別／地址／申報欄，鍵=值逐行，不存 DB。 */
 @FXML private TextArea whOfficialSupplementArea;
-/** 營所稅官方媒體檔案人工補充輸入（U 批）：基本資料／調整欄，鍵=值逐行，不存 DB。 */
+/** 營所稅官方媒體檔案人工補充輸入（U／V 批）：基本資料／調整／明細欄，鍵=值逐行，不存 DB。 */
 @FXML private TextArea citOfficialSupplementArea;
 @FXML private Label taxExportResultLabel;
 
@@ -926,12 +926,14 @@ host.showError("匯出失敗", e.getMessage());
     }
 
     /**
-     * 營所稅官方媒體檔案 .001 匯出（U 批）：基本資料（001）、損益及
-     * 稅額計算表（010）、資產負債表（030）三表，格式對照財政資訊中心
+     * 營所稅官方媒體檔案 .001 匯出（U／V 批）：基本資料（001）、損益及
+     * 稅額計算表（010）、資產負債表（030）、營業成本（040）、其他費用
+     * （05A）、製造費用（05B）、研究發展費（05C）、限額表（060）、
+     * 盈餘分配（151）、未分配盈餘（160）、財產目錄（110），格式對照財政資訊中心
      * 114 年度本稅檔案格式 Ver114.1；帳載／餘額自動組裝，基本資料與
      * 調整欄由下方補充文字區人工輸入（鍵=值逐行，見
      * CitOfficialExportService.parseSupplementalText）；勾稽不一致、
-     * 缺必填、非整元整份拒絕。本批僅三表、檔案不完整，不可作為完整
+     * 缺必填、非整元整份拒絕。檔案仍不完整，不可作為完整
      * 申報檔（INTERNAL_ESTIMATE_ONLY）。JavaFX 視覺未驗證。
      */
     @FXML
@@ -946,7 +948,7 @@ host.showError("匯出失敗", e.getMessage());
             var supplement = citOfficialExportService.parseSupplementalText(
                     citOfficialSupplementArea.getText());
             var result = citOfficialExportService.exportOfficial(book, supplement);
-            String summary = "營所稅官方媒體檔案 " + taxYear + " 年度（001/010/030 三表、共 "
+            String summary = "營所稅官方媒體檔案 " + taxYear + " 年度（001/010/030/040/05A/05B/05C/060/151/160/110、共 "
                     + result.recordCount() + " 筆紀錄）：帳面淨利 " + result.bookNetYuan()
                     + "、課稅所得額 " + result.taxableYuan() + "、應納稅額 "
                     + result.taxYuan() + "、資產總額 " + result.balanceTotalYuan() + "（元）";

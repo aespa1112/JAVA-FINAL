@@ -16,11 +16,13 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 營利事業所得稅結算申報媒體檔案（{@code .001}）匯出器（U 批，
- * 2026-12-20）：官方格式引擎基礎＋基本資料（表號 001）、第 1 頁
- * 損益及稅額計算表（010）、第 3 頁資產負債表（030）三張表。
- * 後續 V–AA 批逐表加入其餘表號，本批檔案僅含三表、<b>不完整</b>，
- * 不得作為完整申報檔使用。
+ * 營利事業所得稅結算申報媒體檔案（{@code .001}）匯出器（U 批
+ * 2026-12-20 引擎＋001／010／030；V 批 2026-12-21 加入第 4 頁
+ * 營業成本明細表 040、第 5 頁其他費用 05A／製造費用 05B／研究
+ * 發展費 05C、第 6–7 頁有列支限額之項目標準計算表 060（16 卡）、
+ * 第 10 頁盈餘分配表或盈虧撥補表 151、第 11 頁未分配盈餘申報書
+ * 160、第 C3 頁財產目錄 110）。後續 W–AA 批逐表加入其餘表號，
+ * 本批檔案仍<b>不完整</b>，不得作為完整申報檔使用。
  *
  * <p><b>格式來源：</b>財政部財政資訊中心《114 年度營利事業所得稅電子
  * 結算申報（本稅部分）檔案格式》Ver114.1（115 年 2 月 3 日，官方
@@ -33,7 +35,20 @@ import java.util.Set;
  * 書表，115-02-10 更新）；勾稽公式取自申報書表列公式與 112 年度
  * 電子結算申報檔案審核條件（010 錯誤代號 0101–0117、030 錯誤代號
  * 0301–0334），114 年度審核條件未取得，公式差異以 114 書表為準
- * （如第 59 欄公式含 129、不含 133）。</p>
+ * （如第 59 欄公式含 129、不含 133）。V 批逐卡核對：040 共 3 卡
+ * （01 卡 39 項目 6 筆、02 卡 9 欄、03 卡加減其他名稱最多 10 筆）、
+ * 05A 每筆 2 項目變動筆數、05B 19 項目 3 筆、05C 22 項目 4 筆、
+ * 060 共 16 卡 225 欄（流水號 0001–0012、A011、0014–0016，無
+ * 0013）、151 共 2 卡（01 卡 58 項目 9 筆、02 卡分配日 7 欄）、
+ * 160 共 4 卡（01 卡 24 項目 2 筆、02 卡項目名稱最多 4 筆、03 卡
+ * 分配／提列年度拆分 9 欄、04 卡特別盈餘公積變動 7 欄）、110
+ * 每筆 23 欄變動筆數。項目代號與公式取自 114 年度申報書第 4、5、
+ * 6、7、10、11 頁（臺北國稅局書表，115-02-10 更新）表列公式，
+ * 跨表勾稽另參財政部南區國稅局《營利事業所得稅電子結（決）算及
+ * 清算申報作業要點》媒申審核條件（040 錯誤代號 0401–0411、05
+ * 系列 0501–0514、151 系列 1511–1524、160 系列 1601–1623、110
+ * 系列 1102–1103、缺表／免填 0016、0021–0028）；060 無對應審核
+ * 條件段落，超限調減依表列 (B-A) 衍生（下限 0，見文件揭露）。</p>
  *
  * <p><b>定位（不可退化）：</b>{@value #OFFICIAL_POSITIONING} 與現行
  * 自訂營所稅 CSV 並存，不取代。機關團體、清算、國別報告書格式
@@ -76,17 +91,22 @@ public class CitOfficialExportService {
     public static final String OFFICIAL_POSITIONING =
             "營所稅結算申報媒體檔案（.001）格式已對照財政部財政資訊中心"
             + "《114 年度營利事業所得稅電子結算申報（本稅部分）檔案格式》"
-            + "Ver114.1（115 年 2 月 3 日）；本批僅含基本資料（001）、"
-            + "損益及稅額計算表（010）、資產負債表（030）三張表，整份申報書"
-            + "其餘表（基本稅額、成本費用明細、限額表、投資人、盈餘分配、"
-            + "未分配盈餘、關係人、房地合一、財產目錄、股東轉讓、租稅減免等）"
+            + "Ver114.1（115 年 2 月 3 日）；目前含基本資料（001）、"
+            + "損益及稅額計算表（010）、資產負債表（030）、營業成本明細表"
+            + "（040）、其他費用（05A）、製造費用（05B）、研究發展費（05C）、"
+            + "有列支限額之項目標準計算表（060）、盈餘分配表或盈虧撥補表"
+            + "（151）、未分配盈餘申報書（160）、財產目錄（110），整份申報書"
+            + "其餘表（基本稅額 020、投資人 09A–09D、關係人 B 系列、房地合一"
+            + " C1、股東轉讓 120、租稅減免等）"
             + "尚未實作，本檔不完整、不可作為完整申報檔；機關團體、清算、"
             + "國別報告書不在範圍。仍非申報本身，官方審核程式檢核與遞送"
             + "不在本系統範圍，僅供內部試算（INTERNAL_ESTIMATE_ONLY），"
             + "不宣稱可直接申報。";
 
     /** 已實作表號序（官方目錄順序；V–AA 批逐表加入）。 */
-    static final List<String> TABLE_ORDER = List.of("001", "010", "030");
+    static final List<String> TABLE_ORDER = List.of(
+            "001", "010", "030", "040", "05A", "05B", "05C", "060",
+            "151", "160", "110");
 
     /**
      * 帳上組裝資料（金額以分計）。
@@ -96,15 +116,57 @@ public class CitOfficialExportService {
      * @param balanceMinor     030 明細項目餘額（項目代號→分，抵減項目
      *                         以正數表示，3440 本期損益可為負）
      */
+    /** 05A 其他費用明細一項（帳載金額以分計；調整欄人工補充）。 */
+    public record OtherExpenseItem(String name, long bookMinor) {}
+
+    /**
+     * 110 財產目錄一項（固定資產帳組裝；金額以分計）。
+     * category 為官方財產分類代號（01/06/07/08/09/10/11/02/03/04/05/12），
+     * method 為折舊或攤折方法註記（1 平均 2 定率 3 年數 4 產量 5 工時 6 其他，
+     * 土地可空白），acquireDate 為民國日期 7 位，quantity 為數量文字
+     * （N(10.2)，如 "1" 或 "2.50"）。
+     */
+    public record PropertyItem(String assetCode, String name, String category,
+                               String address, String quantity, String unit,
+                               String acquireDate, long costMinor,
+                               long improvementMinor, long salvageMinor,
+                               int usefulYears, long currentDepreciationMinor,
+                               long accumulatedMinor, String method,
+                               String remark, int priorUsedYears) {}
+
     public record BookData(String gui, String companyName, int taxYear,
                            long bookNetIncomeMinor, long nonDeductibleMinor,
                            long exemptMinor, long lossCarryforwardMinor,
                            long taxableIncomeMinor, long taxPayableMinor,
                            Map<Integer, Long> incomeBookMinor,
-                           Map<String, Long> balanceMinor) {
+                           Map<String, Long> balanceMinor,
+                           Map<String, Long> costBookMinor,
+                           Map<String, Long> manufacturingBookMinor,
+                           List<OtherExpenseItem> otherExpenseItems,
+                           List<PropertyItem> propertyItems,
+                           Long priorYearAfterTaxMinor) {
         public BookData {
             incomeBookMinor = Map.copyOf(incomeBookMinor);
             balanceMinor = Map.copyOf(balanceMinor);
+            costBookMinor = costBookMinor == null ? Map.of() : Map.copyOf(costBookMinor);
+            manufacturingBookMinor = manufacturingBookMinor == null
+                    ? Map.of() : Map.copyOf(manufacturingBookMinor);
+            otherExpenseItems = otherExpenseItems == null
+                    ? List.of() : List.copyOf(otherExpenseItems);
+            propertyItems = propertyItems == null ? List.of() : List.copyOf(propertyItems);
+        }
+
+        /** U 批相容建構子（V 批明細為空、前年度稅後淨利未知）。 */
+        public BookData(String gui, String companyName, int taxYear,
+                        long bookNetIncomeMinor, long nonDeductibleMinor,
+                        long exemptMinor, long lossCarryforwardMinor,
+                        long taxableIncomeMinor, long taxPayableMinor,
+                        Map<Integer, Long> incomeBookMinor,
+                        Map<String, Long> balanceMinor) {
+            this(gui, companyName, taxYear, bookNetIncomeMinor, nonDeductibleMinor,
+                    exemptMinor, lossCarryforwardMinor, taxableIncomeMinor,
+                    taxPayableMinor, incomeBookMinor, balanceMinor,
+                    Map.of(), Map.of(), List.of(), List.of(), null);
         }
     }
 
@@ -173,9 +235,34 @@ public class CitOfficialExportService {
             // 010 03 卡
             "128差異說明", "75說明", "87說明",
             // 030 02 卡
-            "財產目錄方式", "商譽金額");
+            "財產目錄方式", "商譽金額",
+            // V 批：040 02 卡揭露、05A 剔除、060 卡選擇
+            "成本揭露常規增加", "成本揭露常規減少", "成本揭露盤盈",
+            "成本揭露盤損", "成本差異理由", "成本差異金額",
+            "其他費用剔除673", "限額卡",
+            // V 批：151 分配日、160 註記／拆分／特別盈餘公積
+            "盈餘分配日1", "盈餘分配日2", "盈餘分配日3", "盈餘分配日4",
+            "未分配註記",
+            "未分配8分配前年", "未分配8分配當年",
+            "未分配9提列前年", "未分配9提列當年",
+            "未分配11提列前年", "未分配11提列當年",
+            "特別公積期初", "特別公積提列", "特別公積撥充", "特別公積彌補");
 
-    private static final List<String> KEY_PREFIXES = List.of("調整.", "稅額.", "調節.");
+    private static final List<String> KEY_PREFIXES = List.of(
+            "調整.", "稅額.", "調節.",
+            // V 批明細鍵（金額以元計；合計／衍生欄輸入即拒絕）
+            "成本.", "成本調整.", "成本名稱.",
+            "其他費用.", "其他費用調整.",
+            "製造.", "製造調整.", "研發.", "研發調整.",
+            "限額.", "盈餘.", "未分配.", "未分配名稱.",
+            "財產分類.", "財產地址.", "財產單位.", "財產數量.", "財產備註.");
+
+    /** 補充鍵是否已知（固定鍵、前綴鍵、人工財產 財產<序號>.<欄>）。 */
+    private static boolean isKnownKey(String key) {
+        return FIXED_KEYS.contains(key)
+                || KEY_PREFIXES.stream().anyMatch(key::startsWith)
+                || key.matches("財產\\d+\\..+");
+    }
 
     /** 解析補充文字區（每行 鍵=值，# 開頭與空行略過；未知鍵／重複鍵拒絕）。 */
     public SupplementalInput parseSupplementalText(String text) {
@@ -195,8 +282,7 @@ public class CitOfficialExportService {
             }
             String key = line.substring(0, eq).trim();
             String value = line.substring(eq + 1).trim();
-            if (!FIXED_KEYS.contains(key)
-                    && KEY_PREFIXES.stream().noneMatch(key::startsWith)) {
+            if (!isKnownKey(key)) {
                 throw new BusinessException("補充輸入第 " + (i + 1) + " 行未知鍵「" + key + "」");
             }
             if (values.putIfAbsent(key, value) != null) {
@@ -216,8 +302,7 @@ public class CitOfficialExportService {
         }
         Map<String, String> s = supp == null ? Map.of() : supp.values();
         for (String key : s.keySet()) {
-            if (!FIXED_KEYS.contains(key)
-                    && KEY_PREFIXES.stream().noneMatch(key::startsWith)) {
+            if (!isKnownKey(key)) {
                 throw new BusinessException("補充輸入未知鍵「" + key + "」");
             }
         }
@@ -238,6 +323,21 @@ public class CitOfficialExportService {
         records.addAll(income.records());
         BalanceResult balance = buildBalance(book, s, gui, rocYear);
         records.addAll(balance.records());
+        // V 批（官方表號序：040、05A、05B、05C、060、151、160、110）
+        records.addAll(buildCostAndExpenses(book, s, gui, income));
+        records.addAll(buildLimitTable(book, s, gui, income));
+        boolean earningsExempt = isEarningsExempt(s, orgType, rocYear);
+        Map<String, Long> earnings = Map.of();
+        if (earningsExempt) {
+            rejectEarningsKeys(s);
+        } else {
+            EarningsResult earningsResult = buildEarnings(book, s, gui, orgType, balance);
+            records.addAll(earningsResult.records());
+            earnings = earningsResult.values();
+            records.addAll(buildUndistributed(book, s, gui, income, earnings));
+        }
+        records.addAll(buildPropertyCatalogue(book, s, gui, rocYear,
+                balance.propertyMethod()));
 
         String content = CitMediaFormatEngine.assembleFile(records, TABLE_ORDER);
         return new ExportResult(content, fileName, records.size(),
@@ -558,7 +658,9 @@ public class CitOfficialExportService {
             68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 86, 80, 81, 82, 83, 84, 85,
             88, 100, 98, 87);
 
-    private record IncomeResult(List<MediaRecord> records, long taxableYuan, long taxYuan) {}
+    private record IncomeResult(List<MediaRecord> records, long taxableYuan, long taxYuan,
+                                Map<Integer, Long> bookYuan, Map<Integer, Long> adjYuan,
+                                Map<Integer, Long> single) {}
 
     private IncomeResult buildIncome(BookData book, Map<String, String> s,
                                      String gui, String orgType) {
@@ -743,7 +845,7 @@ public class CitOfficialExportService {
                 List.of(gui, "010", "0018",
                         optional(s, "128差異說明"), optional(s, "75說明"),
                         optional(s, "87說明"))));
-        return new IncomeResult(records, taxableYuan, taxYuan);
+        return new IncomeResult(records, taxableYuan, taxYuan, bookYuan, adjYuan, single);
     }
 
     private String bookColumnValue(int item, Map<Integer, Long> bookYuan,
@@ -905,7 +1007,8 @@ public class CitOfficialExportService {
     private static final Set<String> BALANCE_NEGATIVE_ALLOWED = Set.of(
             "3432", "3434", "3435", "3440", "3502", "3503", "3505", "3507");
 
-    private record BalanceResult(List<MediaRecord> records, long totalYuan) {}
+    private record BalanceResult(List<MediaRecord> records, long totalYuan,
+                                 Map<String, Long> values, String propertyMethod) {}
 
     private BalanceResult buildBalance(BookData book, Map<String, String> s,
                                        String gui, int rocYear) {
@@ -1020,7 +1123,1204 @@ public class CitOfficialExportService {
                         propertyMethod,
                         s.containsKey("商譽金額")
                                 ? String.valueOf(requiredAmount(s, "商譽金額")) : "")));
-        return new BalanceResult(records, v.get("1000"));
+        return new BalanceResult(records, v.get("1000"), v, propertyMethod);
+    }
+
+    // ------------------------------------------------------------------
+    // V 批：040 營業成本／05A 其他費用／05B 製造費用／05C 研究發展費
+    // ------------------------------------------------------------------
+
+    /** 040 項目代號（申報書第 4 頁表列順序，39 項目）。 */
+    static final List<String> COST_ITEMS = List.of(
+            "0101", "0202", "0303", "0304", "0305", "0900",
+            "1000", "1100", "1200", "1201", "1202", "1306",
+            "1400", "1500", "1600", "1601", "1602", "1707",
+            "1808", "1909", "2000", "2110", "2211", "2212", "2213", "3000",
+            "3114", "3215", "3216", "3217", "3318", "4019", "5000",
+            "6000", "7000", "8000", "8100", "8500", "9000");
+
+    /** 040 合計欄（公式衍生，人工輸入拒絕）。 */
+    private static final Set<String> COST_DERIVED = Set.of(
+            "0900", "1306", "1707", "2000", "3000", "5000", "9000");
+
+    /** 040 加／減：其他項目（03 卡存放名稱，僅此 10 代號）。 */
+    private static final List<String> COST_OTHER_ITEMS = List.of(
+            "0304", "0305", "1201", "1202", "1601", "1602",
+            "2212", "2213", "3216", "3217");
+
+    /** 05B 製造費用項目代號（申報書第 5 頁，19 項目；0099 合計衍生）。 */
+    static final List<String> MANUFACTURING_ITEMS = List.of(
+            "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008",
+            "0009", "0010", "0011", "0012", "0013", "0014", "0015", "0016",
+            "0090", "0091", "0099");
+
+    /** 05C 研究發展費項目代號（申報書第 5 頁，22 項目；2900 合計衍生）。 */
+    static final List<String> RESEARCH_ITEMS = List.of(
+            "2901", "2902", "2903", "2904", "2905", "2906", "2907", "2908",
+            "2909", "2910", "2911", "2912", "2913", "2914", "2915", "2916",
+            "2917", "2918", "2919", "2920", "2991", "2900");
+
+    /**
+     * 040／05A／05B／05C 組裝與跨表勾稽（審核條件 0408、0502、0511、
+     * 0513）：040 第 9000 欄＝010 第 05 欄、05B 第 0099 欄＝040 第
+     * 1909 欄、05A 明細合計＝010 第 32 欄（調整欄減 67 條第 3 項
+     * 剔除數）、05C 第 2900 欄＝010 第 29 欄，帳載與調整雙欄分別
+     * 勾稽，不符整份拒絕。帳載明細由組裝對映帶入，人工以
+     * {@code 成本.<代號>} 等鍵覆寫／重分類，調整欄預設等於帳載、
+     * 以 {@code 成本調整.<代號>} 等鍵調整；合計欄一律公式衍生。
+     */
+    private List<MediaRecord> buildCostAndExpenses(BookData book, Map<String, String> s,
+                                                   String gui, IncomeResult income) {
+        // 040 帳載／調整
+        Map<String, Long> costBook = detailColumn(s, "成本.", COST_ITEMS, COST_DERIVED,
+                book.costBookMinor(), "營業成本");
+        Map<String, Long> costAdj = adjustedColumn(s, "成本調整.", COST_ITEMS,
+                COST_DERIVED, costBook, "營業成本");
+        computeCostTotals(costBook);
+        computeCostTotals(costAdj);
+        requireEqual("營業成本明細表 040 第 9000 欄帳載金額", costBook.get("9000"),
+                "損益表 010 第 05 欄營業成本帳載金額", income.bookYuan().get(5));
+        requireEqual("營業成本明細表 040 第 9000 欄調整後金額", costAdj.get("9000"),
+                "損益表 010 第 05 欄營業成本調整後金額", income.adjYuan().get(5));
+        for (String total : List.of("0900", "1306", "1707", "2000", "3000", "5000", "9000")) {
+            if (costBook.get(total) < 0 || costAdj.get(total) < 0) {
+                throw new BusinessException("營業成本明細表 040 第 " + total
+                        + " 欄合計為負，拒絕匯出（請核對成本明細）");
+            }
+        }
+
+        // 05B 製造費用（0099＝明細合計－0091 剔除數；勾稽 040 第 1909 欄）
+        Map<String, Long> mfgBook = detailColumn(s, "製造.", MANUFACTURING_ITEMS,
+                Set.of("0099"), book.manufacturingBookMinor(), "製造費用");
+        Map<String, Long> mfgAdj = adjustedColumn(s, "製造調整.", MANUFACTURING_ITEMS,
+                Set.of("0099"), mfgBook, "製造費用");
+        mfgBook.put("0099", sumExcept(mfgBook, "0099", "0091") - mfgBook.get("0091"));
+        mfgAdj.put("0099", sumExcept(mfgAdj, "0099", "0091") - mfgAdj.get("0091"));
+        requireEqual("製造費用明細表 05B 第 0099 欄帳載金額", mfgBook.get("0099"),
+                "營業成本明細表 040 第 1909 欄製造費用帳載金額", costBook.get("1909"));
+        requireEqual("製造費用明細表 05B 第 0099 欄調整後金額", mfgAdj.get("0099"),
+                "營業成本明細表 040 第 1909 欄製造費用調整後金額", costAdj.get("1909"));
+
+        // 05C 研究發展費（2900＝明細合計，調整欄減 2991；勾稽 010 第 29 欄）
+        Map<String, Long> rdBook = detailColumn(s, "研發.", RESEARCH_ITEMS,
+                Set.of("2900"), Map.of(), "研究發展費");
+        Map<String, Long> rdAdj = adjustedColumn(s, "研發調整.", RESEARCH_ITEMS,
+                Set.of("2900"), rdBook, "研究發展費");
+        rdBook.put("2900", sumExcept(rdBook, "2900", "2991") - rdBook.get("2991"));
+        rdAdj.put("2900", sumExcept(rdAdj, "2900", "2991") - rdAdj.get("2991"));
+        requireEqual("研究發展費明細表 05C 第 2900 欄帳載金額", rdBook.get("2900"),
+                "損益表 010 第 29 欄研究發展費帳載金額", income.bookYuan().get(29));
+        requireEqual("研究發展費明細表 05C 第 2900 欄調整後金額", rdAdj.get("2900"),
+                "損益表 010 第 29 欄研究發展費調整後金額", income.adjYuan().get(29));
+
+        List<MediaRecord> records = new ArrayList<>();
+        records.addAll(tripleRecords(gui, "040", COST_ITEMS, costBook, costAdj, 7, 4));
+        // 040 02 卡揭露事項（9 欄；差異理由／金額選填）
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("040", "0007", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("040"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0007"),
+                        FieldDef.n(4, "揭露一、依常規交易方法調整增加金額", 14, true, false),
+                        FieldDef.n(5, "揭露一、依常規交易方法調整減少金額", 14, true, false),
+                        FieldDef.n(6, "揭露二、本期商品盤盈金額", 14, true, false),
+                        FieldDef.n(7, "揭露二、本期商品盤損金額", 14, true, false),
+                        FieldDef.nv(8, "附註三差異理由", 100, false),
+                        FieldDef.n(9, "附註三差異金額", 14, false, false))),
+                List.of(gui, "040", "0007",
+                        String.valueOf(manualAmount(s, "成本揭露常規增加", 0L)),
+                        String.valueOf(manualAmount(s, "成本揭露常規減少", 0L)),
+                        String.valueOf(manualAmount(s, "成本揭露盤盈", 0L)),
+                        String.valueOf(manualAmount(s, "成本揭露盤損", 0L)),
+                        optional(s, "成本差異理由"),
+                        s.containsKey("成本差異金額")
+                                ? String.valueOf(requiredAmount(s, "成本差異金額")) : "")));
+        // 040 03 卡加／減：其他項目名稱（金額非零須填名稱，推定口徑）
+        int otherSerial = 8;
+        for (String code : COST_OTHER_ITEMS) {
+            String name = optional(s, "成本名稱." + code);
+            boolean nonzero = costBook.get(code) != 0 || costAdj.get(code) != 0;
+            if (nonzero && name.isBlank()) {
+                throw new BusinessException("補充輸入缺少「成本名稱." + code
+                        + "」（040 加／減：其他項目金額非零須填項目名稱）");
+            }
+            if (!name.isBlank()) {
+                String serial = String.format("%04d", otherSerial++);
+                records.add(CitMediaFormatEngine.buildRecord(
+                        new CardDef("040", serial, List.of(
+                                FieldDef.v(1, "營利事業統一編號", 8, true),
+                                FieldDef.v(2, "表號", 3, true).fixed("040"),
+                                FieldDef.v(3, "流水號", 4, true),
+                                FieldDef.v(4, "項目代號", 4, true).allowed(code),
+                                FieldDef.nv(5, "加/減：其他項目名稱", 20, true))),
+                        List.of(gui, "040", serial, code, name)));
+            }
+        }
+        for (String key : s.keySet()) {
+            if (key.startsWith("成本名稱.")
+                    && !COST_OTHER_ITEMS.contains(key.substring("成本名稱.".length()))) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」代號不在 040 加／減：其他項目內");
+            }
+        }
+        records.addAll(buildOtherExpenses(book, s, gui, income));
+        records.addAll(tripleRecords(gui, "05B", MANUFACTURING_ITEMS, mfgBook, mfgAdj, 7, 4));
+        records.addAll(tripleRecords(gui, "05C", RESEARCH_ITEMS, rdBook, rdAdj, 7, 4));
+        return records;
+    }
+
+    /** 040 合計公式（申報書第 4 頁表列；審核條件 0401–0407）。 */
+    private static void computeCostTotals(Map<String, Long> v) {
+        v.put("0900", v.get("0101") + v.get("0202") - v.get("0303")
+                + v.get("0304") - v.get("0305"));
+        v.put("1306", v.get("1000") + v.get("1100") - v.get("1200")
+                + v.get("1201") - v.get("1202"));
+        v.put("1707", v.get("1400") + v.get("1500") - v.get("1600")
+                + v.get("1601") - v.get("1602"));
+        v.put("2000", v.get("1306") + v.get("1707") + v.get("1808") + v.get("1909"));
+        v.put("3000", v.get("2000") + v.get("2110") - v.get("2211")
+                + v.get("2212") - v.get("2213"));
+        v.put("5000", v.get("3000") + v.get("3114") - v.get("3215")
+                + v.get("3216") - v.get("3217") - v.get("3318") - v.get("4019"));
+        v.put("9000", v.get("0900") + v.get("5000") + v.get("6000") + v.get("7000")
+                + v.get("8000") + v.get("8100") + v.get("8500"));
+    }
+
+    /**
+     * 05A 其他費用明細表：每筆 2 項目（名稱 NV(15)＋帳載＋調整）。
+     * 明細合計勾稽 010 第 32 欄（審核條件 0511）；查核準則第 67 條
+     * 第 3 項小規模營利事業收據剔除數以官方特殊項目名稱
+     * {@code ＊＊＊６７３} 列示（帳載 0、調整欄填剔除數，勾稽時自
+     * 調整合計扣除）。第 32 欄雙欄皆 0 且無明細時不產生 05A 紀錄
+     * （官方目錄：其他費用非零至少 1 筆）。
+     */
+    private List<MediaRecord> buildOtherExpenses(BookData book, Map<String, String> s,
+                                                 String gui, IncomeResult income) {
+        Map<String, Long> bookByName = new LinkedHashMap<>();
+        for (OtherExpenseItem item : book.otherExpenseItems()) {
+            bookByName.merge(item.name(),
+                    yuan(item.bookMinor(), "其他費用明細「" + item.name() + "」帳載金額"),
+                    Long::sum);
+        }
+        for (String key : s.keySet()) {
+            if (key.startsWith("其他費用.")) {
+                bookByName.put(key.substring("其他費用.".length()),
+                        requiredAmount(s, key));
+            }
+        }
+        Map<String, Long> adjByName = new LinkedHashMap<>();
+        for (var entry : bookByName.entrySet()) {
+            adjByName.put(entry.getKey(),
+                    manualAmount(s, "其他費用調整." + entry.getKey(), entry.getValue()));
+        }
+        for (String key : s.keySet()) {
+            if (key.startsWith("其他費用調整.")) {
+                String name = key.substring("其他費用調整.".length());
+                if (!adjByName.containsKey(name)) {
+                    adjByName.put(name, requiredAmount(s, key));
+                    bookByName.putIfAbsent(name, 0L);
+                }
+            }
+        }
+        long deduction673 = manualAmount(s, "其他費用剔除673", 0L);
+        if (deduction673 < 0) {
+            throw new BusinessException("補充輸入「其他費用剔除673」不得為負");
+        }
+        long bookTotal = bookByName.values().stream().mapToLong(Long::longValue).sum();
+        long adjTotal = adjByName.values().stream().mapToLong(Long::longValue).sum();
+        requireEqual("其他費用明細表 05A 帳載合計", bookTotal,
+                "損益表 010 第 32 欄其他費用帳載金額", income.bookYuan().get(32));
+        requireEqual("其他費用明細表 05A 調整後合計減 67 條第 3 項剔除數",
+                adjTotal - deduction673,
+                "損益表 010 第 32 欄其他費用調整後金額", income.adjYuan().get(32));
+        List<String[]> items = new ArrayList<>();
+        for (String name : bookByName.keySet()) {
+            if (name.isBlank()) {
+                throw new BusinessException("其他費用明細項目名稱不可為空");
+            }
+            items.add(new String[]{name, String.valueOf(bookByName.get(name)),
+                    String.valueOf(adjByName.getOrDefault(name, 0L))});
+        }
+        if (deduction673 > 0) {
+            items.add(new String[]{"＊＊＊６７３", "0", String.valueOf(deduction673)});
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        for (int r = 0; r * 2 < items.size(); r++) {
+            List<String[]> chunk = items.subList(r * 2, Math.min(items.size(), (r + 1) * 2));
+            List<FieldDef> fields = new ArrayList<>(List.of(
+                    FieldDef.v(1, "營利事業統一編號", 8, true),
+                    FieldDef.v(2, "表號", 3, true).fixed("05A"),
+                    FieldDef.v(3, "流水號", 4, true)));
+            List<String> values = new ArrayList<>(List.of(
+                    gui, "05A", String.format("%04d", r + 1)));
+            int seq = 4;
+            for (int i = 0; i < chunk.size(); i++) {
+                fields.add(FieldDef.nv(seq++, "項目名稱(" + (i + 1) + ")", 15, true));
+                fields.add(FieldDef.n(seq++, "帳載結算金額(" + (i + 1) + ")", 14, true, true));
+                fields.add(FieldDef.n(seq++, "自行依法調整金額(" + (i + 1) + ")", 14, true, true));
+                values.add(chunk.get(i)[0]);
+                values.add(chunk.get(i)[1]);
+                values.add(chunk.get(i)[2]);
+            }
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef("05A", String.format("%04d", r + 1), fields), values));
+        }
+        return records;
+    }
+
+    // ------------------------------------------------------------------
+    // V 批：060 有列支限額之項目標準計算表（16 卡，225 欄）
+    // ------------------------------------------------------------------
+
+    /** 060 卡片流水號（官方順序；無 0013，A011 為耗竭及攤提 02 卡）。 */
+    static final List<String> LIMIT_SERIALS = List.of(
+            "0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008",
+            "0009", "0010", "0011", "A011", "0012", "0014", "0015", "0016");
+
+    /** 060 各卡欄位數（逐卡核對 Ver114.1，合計 225 欄）。 */
+    private static final Map<String, Integer> LIMIT_FIELD_COUNTS = Map.ofEntries(
+            Map.entry("0001", 5), Map.entry("0002", 20), Map.entry("0003", 5),
+            Map.entry("0004", 28), Map.entry("0005", 16), Map.entry("0006", 16),
+            Map.entry("0007", 14), Map.entry("0008", 12), Map.entry("0009", 14),
+            Map.entry("0010", 17), Map.entry("0011", 17), Map.entry("A011", 13),
+            Map.entry("0012", 9), Map.entry("0014", 17), Map.entry("0015", 12),
+            Map.entry("0016", 10));
+
+    /**
+     * 060 組裝：官方 0–16 筆，人工以 {@code 限額卡=0001,0016} 或任一
+     * {@code 限額.<流水號>.<序號>=值} 指定納入之卡，未指定之卡不產生
+     * 紀錄（視為不適用）。規定限額 (A) 與計算基礎帳上無來源，一律
+     * 人工輸入（未填視為 0 之約定）；帳載有合法憑證 (B) 單一欄者
+     * 預設帶 010 對應費用欄帳載（旅費 13、交際費 20），多欄拆分者
+     * （捐贈 21、職工福利 28、伙食費 27、利息 46）人工拆分且合計
+     * 須等於 010 對應欄，不符拒絕。超限調減金額依表列 (B-A) 衍生
+     * （下限 0：超限欄官方未標可為負值），人工輸入衍生序號拒絕；
+     * 0016 說明一（序號 10）為各卡超限合計（(2)~(39) 合計，含
+     * 0001 加班費、0003 旅費、0016 團體保險無獨立超限欄者之
+     * max(0,B-A)，推定口徑），超限合計非零而未納入 0016 卡拒絕。
+     * 交際費 0005（簽證、藍色）與 0006（普通）互斥（推定口徑）。
+     * 限額本身之法定計算公式不發明：(A) 由申報人依第 6–7 頁限制
+     * 標準人工計算填入，本系統僅衍生超限與合計。
+     */
+    private List<MediaRecord> buildLimitTable(BookData book, Map<String, String> s,
+                                              String gui, IncomeResult income) {
+        java.util.TreeSet<String> included = new java.util.TreeSet<>(
+                (a, b) -> CitMediaFormatEngine.serialSortKey(a)
+                        .compareTo(CitMediaFormatEngine.serialSortKey(b)));
+        String cardList = optional(s, "限額卡");
+        if (!cardList.isBlank()) {
+            for (String serial : cardList.split(",")) {
+                String trimmed = serial.trim();
+                if (!LIMIT_SERIALS.contains(trimmed)) {
+                    throw new BusinessException("補充輸入「限額卡」流水號不在 060 十六卡內");
+                }
+                included.add(trimmed);
+            }
+        }
+        Map<String, Map<Integer, String>> manual = new LinkedHashMap<>();
+        for (String key : s.keySet()) {
+            if (!key.startsWith("限額.")) {
+                continue;
+            }
+            String[] parts = key.split("\\.", -1);
+            if (parts.length != 3 || !LIMIT_SERIALS.contains(parts[1])
+                    || !parts[2].matches("\\d+")) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」格式錯誤（須為 限額.<流水號>.<序號>）");
+            }
+            int seq = Integer.parseInt(parts[2]);
+            if (seq < 4 || seq > LIMIT_FIELD_COUNTS.get(parts[1])) {
+                throw new BusinessException("補充輸入「" + key + "」序號超出該卡欄位數");
+            }
+            if (limitDerivedSeqs(parts[1]).contains(seq)) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」為超限調減／合計衍生欄，依公式重算，不得人工覆寫");
+            }
+            included.add(parts[1]);
+            manual.computeIfAbsent(parts[1], k -> new LinkedHashMap<>())
+                    .put(seq, s.get(key).trim());
+        }
+        if (included.contains("0005") && included.contains("0006")) {
+            throw new BusinessException("限額表 060 交際費 0005 卡（簽證、藍色申報）"
+                    + "與 0006 卡（普通申報）互斥，不得同時填列，拒絕匯出");
+        }
+        if (included.isEmpty()) {
+            return List.of();
+        }
+
+        Map<String, long[]> amounts = new LinkedHashMap<>();
+        long excessTotal = 0;
+        for (String serial : included) {
+            int count = LIMIT_FIELD_COUNTS.get(serial);
+            long[] v = new long[count + 1];
+            Map<Integer, String> cardManual = manual.getOrDefault(serial, Map.of());
+            for (var entry : cardManual.entrySet()) {
+                if (isLimitAmountSeq(serial, entry.getKey())) {
+                    v[entry.getKey()] = parseYuan(
+                            "限額." + serial + "." + entry.getKey(), entry.getValue());
+                }
+            }
+            // (B) 預設帶 010 帳載（單一欄）／合計勾稽（多欄拆分）
+            switch (serial) {
+                case "0003" -> {
+                    if (!cardManual.containsKey(5)) {
+                        v[5] = income.bookYuan().get(13);
+                    }
+                }
+                case "0005", "0006" -> {
+                    if (!cardManual.containsKey(15)) {
+                        v[15] = income.bookYuan().get(20);
+                    }
+                    v[14] = v[5] + v[7] + v[9] + v[11] + v[13];
+                    v[16] = Math.max(0L, v[15] - v[14]);
+                }
+                case "0004" -> requireEqual("限額表 060 捐贈卡帳載 (B) 合計",
+                        v[4] + v[6] + v[9] + v[12] + v[15] + v[24] + v[26] + v[27] + v[28],
+                        "損益表 010 第 21 欄捐贈帳載金額", income.bookYuan().get(21));
+                case "0007" -> requireEqual("限額表 060 職工福利卡帳載 (B) 合計",
+                        v[7] + v[13],
+                        "損益表 010 第 28 欄職工福利帳載金額", income.bookYuan().get(28));
+                case "0008" -> requireEqual("限額表 060 伙食費卡帳載 (B) 合計",
+                        v[9] + v[11],
+                        "損益表 010 第 27 欄伙食費帳載金額", income.bookYuan().get(27));
+                case "0012" -> requireEqual("限額表 060 利息支出卡帳載 (B) 合計",
+                        v[5] + v[8],
+                        "損益表 010 第 46 欄利息支出帳載金額", income.bookYuan().get(46));
+                case "0016" -> {
+                    if (!cardManual.containsKey(9)) {
+                        v[9] = v[5] + v[7];
+                    }
+                }
+                default -> { }
+            }
+            excessTotal += computeLimitExcess(serial, v);
+            amounts.put(serial, v);
+        }
+        if (excessTotal > 0 && !included.contains("0016")) {
+            throw new BusinessException("限額表 060 超限調減合計 " + excessTotal
+                    + " 元非零，須納入 0016 卡填列說明一（已自本期損費項下"
+                    + "減除金額），拒絕匯出");
+        }
+        if (included.contains("0016")) {
+            amounts.get("0016")[10] = excessTotal;
+        }
+
+        List<MediaRecord> records = new ArrayList<>();
+        for (String serial : included) {
+            records.add(buildLimitRecord(gui, serial, amounts.get(serial),
+                    manual.getOrDefault(serial, Map.of())));
+        }
+        return records;
+    }
+
+    /** 060 各卡超限調減／合計衍生序號（人工輸入拒絕）。 */
+    private static Set<Integer> limitDerivedSeqs(String serial) {
+        return switch (serial) {
+            case "0002" -> Set.of(7, 11, 15, 20);
+            case "0004" -> Set.of(7, 10, 13, 16, 25);
+            case "0005", "0006" -> Set.of(14, 16);
+            case "0007" -> Set.of(8, 14);
+            case "0008" -> Set.of(12);
+            case "0009" -> Set.of(14);
+            case "0010" -> Set.of(6, 9, 12, 17);
+            case "0011" -> Set.of(10, 17);
+            case "A011" -> Set.of(10, 13);
+            case "0012" -> Set.of(6, 9);
+            case "0014" -> Set.of(5, 7, 9, 11, 13, 15, 17);
+            case "0015" -> Set.of(5, 8, 11);
+            case "0016" -> Set.of(10);
+            default -> Set.of();
+        };
+    }
+
+    /** 060 非金額序號（比率、統編、日期、人數、文字）以外皆為金額欄。 */
+    private static boolean isLimitAmountSeq(String serial, int seq) {
+        return switch (serial) {
+            case "0002" -> seq != 17;
+            case "0007" -> seq != 9 && seq != 11;
+            case "0008" -> seq >= 8;
+            case "0011" -> seq != 5 && seq != 6 && seq != 7
+                    && seq != 12 && seq != 13 && seq != 14;
+            case "A011" -> seq != 5 && seq != 6 && seq != 7;
+            case "0015" -> seq != 12;
+            case "0016" -> seq != 4 && seq != 6;
+            default -> true;
+        };
+    }
+
+    /**
+     * 060 超限調減衍生（表列 (B-A)，下限 0）並回傳本卡超限合計。
+     * 0014 不得列為損費與 0015（一）未實現費用限額為 0（申報書
+     * 代號欄 0），超限即 (B) 全額。0008 伙食代金／實際供伙、
+     * 0009 呆帳三組 (A)/(B)、0010（四）（五）乘人小客車各共用
+     * 一超限欄，採合計 (B) 減合計 (A)（系統設計，文件揭露）。
+     * 0001／0003／0016 無獨立超限欄，其 max(0,B-A) 計入說明一合計。
+     */
+    private static long computeLimitExcess(String serial, long[] v) {
+        long total = 0;
+        switch (serial) {
+            case "0001", "0003" -> total = Math.max(0L, v[5] - v[4]);
+            case "0002" -> {
+                v[7] = Math.max(0L, v[6] - v[5]);
+                v[11] = Math.max(0L, v[10] - v[9]);
+                v[15] = Math.max(0L, v[14] - v[13]);
+                v[20] = Math.max(0L, v[19] - v[18]);
+                total = v[7] + v[11] + v[15] + v[20];
+            }
+            case "0004" -> {
+                v[7] = Math.max(0L, v[6] - v[5]);
+                v[10] = Math.max(0L, v[9] - v[8]);
+                v[13] = Math.max(0L, v[12] - v[11]);
+                v[16] = Math.max(0L, v[15] - v[14]);
+                v[25] = Math.max(0L, v[24] - v[23]);
+                total = v[7] + v[10] + v[13] + v[16] + v[25];
+            }
+            case "0005", "0006" -> total = v[16];
+            case "0007" -> {
+                v[8] = Math.max(0L, v[7] - v[6]);
+                v[14] = Math.max(0L, v[13] - v[12]);
+                total = v[8] + v[14];
+            }
+            case "0008" -> {
+                v[12] = Math.max(0L, (v[9] + v[11]) - (v[8] + v[10]));
+                total = v[12];
+            }
+            case "0009" -> {
+                v[14] = Math.max(0L, (v[9] + v[11] + v[13]) - (v[8] + v[10] + v[12]));
+                total = v[14];
+            }
+            case "0010" -> {
+                v[6] = Math.max(0L, v[5] - v[4]);
+                v[9] = Math.max(0L, v[8] - v[7]);
+                v[12] = Math.max(0L, v[11] - v[10]);
+                v[17] = Math.max(0L, (v[14] + v[16]) - (v[13] + v[15]));
+                total = v[6] + v[9] + v[12] + v[17];
+            }
+            case "0011" -> {
+                v[10] = Math.max(0L, v[9] - v[8]);
+                v[17] = Math.max(0L, v[16] - v[15]);
+                total = v[10] + v[17];
+            }
+            case "A011" -> {
+                v[10] = Math.max(0L, v[9] - v[8]);
+                v[13] = Math.max(0L, v[12] - v[11]);
+                total = v[10] + v[13];
+            }
+            case "0012" -> {
+                v[6] = Math.max(0L, v[5] - v[4]);
+                v[9] = Math.max(0L, v[8] - v[7]);
+                total = v[6] + v[9];
+            }
+            case "0014" -> {
+                for (int seq : List.of(5, 7, 9, 11, 13, 15, 17)) {
+                    v[seq] = v[seq - 1];
+                    total += v[seq];
+                }
+            }
+            case "0015" -> {
+                v[5] = v[4];
+                v[8] = Math.max(0L, v[7] - v[6]);
+                v[11] = Math.max(0L, v[10] - v[9]);
+                total = v[5] + v[8] + v[11];
+            }
+            case "0016" -> total = Math.max(0L, v[9] - v[8]);
+            default -> { }
+        }
+        return total;
+    }
+
+    private MediaRecord buildLimitRecord(String gui, String serial, long[] v,
+                                         Map<Integer, String> cardManual) {
+        int count = LIMIT_FIELD_COUNTS.get(serial);
+        List<FieldDef> fields = new ArrayList<>();
+        List<String> values = new ArrayList<>();
+        fields.add(FieldDef.v(1, "營利事業統一編號", 8, true));
+        fields.add(FieldDef.v(2, "表號", 3, true).fixed("060"));
+        fields.add(FieldDef.v(3, "流水號", 4, true).fixed(serial));
+        values.add(gui);
+        values.add("060");
+        values.add(serial);
+        for (int seq = 4; seq <= count; seq++) {
+            fields.add(limitFieldDef(serial, seq));
+            values.add(limitFieldValue(serial, seq, v, cardManual));
+        }
+        return CitMediaFormatEngine.buildRecord(new CardDef("060", serial, fields), values);
+    }
+
+    /** 060 欄位定義（金額 N(14)；可為負值僅 0004 序號 17–21 與交際費淨額欄）。 */
+    private static FieldDef limitFieldDef(String serial, int seq) {
+        boolean negative = ("0004".equals(serial) && seq >= 17 && seq <= 21)
+                || (("0005".equals(serial) || "0006".equals(serial))
+                        && (seq == 4 || seq == 6 || seq == 8 || seq == 12));
+        return switch (serial + "." + seq) {
+            case "0002.17" -> FieldDef.n(seq, "提繳率", 2, true, false).withScale(2);
+            case "0007.9" -> FieldDef.v(seq, "職工福利委員會統一編號", 10, true);
+            case "0007.11" -> FieldDef.n(seq, "百分比", 3, true, false).withScale(2);
+            case "0008.4", "0008.5", "0008.6", "0008.7" ->
+                    FieldDef.n(seq, "全年人數月次／天次合計", 8, true, false);
+            case "0011.5", "A011.5" -> FieldDef.n(seq, "月數", 2, true, false);
+            case "0011.12" -> FieldDef.n(seq, "期限年數", 2, true, false);
+            case "0011.6", "0011.13", "A011.6" -> FieldDef.d(seq, "起年月", 5, true);
+            case "0011.7", "0011.14", "A011.7" -> FieldDef.d(seq, "迄年月", 5, true);
+            case "0015.12" -> FieldDef.nv(seq, "限制標準內容", 30, false);
+            case "0016.4", "0016.6" -> FieldDef.n(seq, "全年人數月次合計", 8, true, false);
+            case "0004.22" -> FieldDef.n(seq, "其他法律規定費用加成或加倍減除金額",
+                    14, false, false);
+            default -> FieldDef.n(seq, "限額表金額", 14, true, negative);
+        };
+    }
+
+    private static String limitFieldValue(String serial, int seq, long[] v,
+                                          Map<Integer, String> cardManual) {
+        String manualValue = cardManual.get(seq);
+        if (isLimitAmountSeq(serial, seq)) {
+            if ("0004".equals(serial) && seq == 22 && manualValue == null) {
+                return "";
+            }
+            return String.valueOf(v[seq]);
+        }
+        return switch (serial + "." + seq) {
+            case "0002.17" -> ratioValue(manualValue, "限額.0002.17 提繳率", "6");
+            case "0007.11" -> ratioValue(manualValue, "限額.0007.11 百分比", "5");
+            case "0007.9" -> {
+                if (manualValue == null || manualValue.isBlank()) {
+                    throw new BusinessException("補充輸入缺少「限額.0007.9」"
+                            + "（職工福利委員會統一編號，納入 0007 卡時必要）");
+                }
+                yield manualValue;
+            }
+            case "0015.12" -> manualValue == null ? "" : manualValue;
+            case "0011.6", "0011.7", "0011.13", "0011.14", "A011.6", "A011.7" ->
+                    manualValue == null ? "00000" : manualValue;
+            default -> String.valueOf(parseYuan(
+                    "限額." + serial + "." + seq,
+                    manualValue == null ? "0" : manualValue));
+        };
+    }
+
+    /** 比率欄（未填 0.00；超過官方上限拒絕）。 */
+    private static String ratioValue(String manualValue, String label, String max) {
+        if (manualValue == null || manualValue.isBlank()) {
+            return "0.00";
+        }
+        BigDecimal ratio;
+        try {
+            ratio = new BigDecimal(manualValue);
+        } catch (NumberFormatException e) {
+            throw new BusinessException("補充輸入「" + label + "」須為數字比率", e);
+        }
+        if (ratio.signum() < 0 || ratio.compareTo(new BigDecimal(max)) > 0) {
+            throw new BusinessException("補充輸入「" + label + "」須在 0 至 " + max + " 之間");
+        }
+        return manualValue;
+    }
+
+    // ------------------------------------------------------------------
+    // V 批：151 盈餘分配表或盈虧撥補表／160 未分配盈餘申報書
+    // ------------------------------------------------------------------
+
+    /** 151 項目代號（申報書第 10 頁表列順序，58 項目）。 */
+    static final List<String> EARNINGS_ITEMS = List.of(
+            "01", "02", "03", "04", "05", "05b", "06", "07", "07a", "08", "09",
+            "47", "48", "48b", "49", "10", "11", "11b", "12", "13",
+            "15", "16", "16b", "17", "18", "19", "20", "20b", "21", "22",
+            "23", "24", "24b", "25", "26", "31", "32", "33", "34",
+            "35", "36", "37", "38", "38b", "39", "40", "14", "50",
+            "41", "42", "42b", "42c", "43", "44", "45", "45b", "45c", "46");
+
+    /** 151 合計／期末欄（公式衍生或自 030 帶入，人工輸入拒絕）。 */
+    private static final Set<String> EARNINGS_DERIVED = Set.of(
+            "03", "06", "49", "10", "11", "11b", "12", "13", "18", "22",
+            "26", "34", "37", "38", "38b", "39", "40", "50", "43",
+            "44", "45", "45b", "45c", "46");
+
+    /** 160 項目代號（申報書第 11 頁；2-1→201、2-2→202、22-1→221、22-2→222）。 */
+    static final List<String> UNDISTRIBUTED_ITEMS = List.of(
+            "1", "201", "202", "3", "4", "5", "6", "7", "8", "9", "10", "11",
+            "12", "13", "14", "15", "22", "221", "222", "23", "24", "25",
+            "26", "27");
+
+    /** 160 衍生／自動帶入項目（22、222、23、27 公式；8、9 自 151；26 自 010-116）。 */
+    private static final Set<String> UNDISTRIBUTED_DERIVED = Set.of(
+            "8", "9", "22", "222", "23", "26", "27");
+
+    private record EarningsResult(List<MediaRecord> records, Map<String, Long> values) {}
+
+    /**
+     * 151／160 免填情形（申報書第 10 頁附註與審核條件 0027–0028）：
+     * 獨資（6）、合夥（5）、外國分公司（7）、外國辦事處（8）、
+     * 開業年度等於所得年度之新設立事業、適用產創條例第 23 條之 1
+     * 有限合夥創投。免填時不產生 151／160 紀錄，人工填入盈餘／
+     * 未分配鍵即拒絕（不靜默忽略）。
+     */
+    private static boolean isEarningsExempt(Map<String, String> s, String orgType,
+                                            int rocYear) {
+        if (Set.of("5", "6", "7", "8").contains(orgType)) {
+            return true;
+        }
+        if ("Y".equalsIgnoreCase(optional(s, "產創23-1適用"))) {
+            return true;
+        }
+        String openDate = optional(s, "開業日期");
+        return openDate.matches("\\d{7}")
+                && Integer.parseInt(openDate.substring(0, 3)) == rocYear;
+    }
+
+    private static void rejectEarningsKeys(Map<String, String> s) {
+        for (String key : s.keySet()) {
+            if (key.startsWith("盈餘.") || key.startsWith("未分配.")
+                    || key.startsWith("未分配名稱.")
+                    || key.startsWith("盈餘分配日")
+                    || key.startsWith("未分配8") || key.startsWith("未分配9")
+                    || key.startsWith("未分配11") || key.startsWith("特別公積")) {
+                throw new BusinessException("本組織／年度免填盈餘分配表（151）與"
+                        + "未分配盈餘申報書（160），補充輸入「" + key
+                        + "」與免填情形矛盾，拒絕匯出");
+            }
+        }
+    }
+
+    /**
+     * 151 組裝：前年度盈餘分配（114 年度申報為 113 年度分配表）。
+     * 明細人工補充（未填視為 0），第 07 欄前年度稅後淨利預設帶
+     * 組裝之前年度帳面淨利（人工可覆寫，須與 160 項次 1 一致）；
+     * 可供分配盈餘 10–13 依表結構衍生（10＝01+04+47、11＝02+05+48、
+     * 11b＝05b+48b、12＝07+07a-08-09、13 合計，推定口徑，文件
+     * 揭露）；期末累積虧 44／45／45b／45c／46 自 030 項目
+     * 3431／3432／3434／3435／3430 帶入（申報書表列勾稽，審核條件
+     * 1518–1523），且 46 須等於 50+43（結構勾稽，推定口徑），
+     * 不符拒絕。分配股息合計 26 非零時第 1 次分配日必填
+     * （審核條件 1524）；無分配時分配日填 0000000（推定口徑）。
+     * 項目代號以 3 字元內原樣輸出（官方範例「16b 」含尾空白且
+     * 超出 V(3)，本系統輸出 16b，文件揭露）。
+     */
+    private EarningsResult buildEarnings(BookData book, Map<String, String> s, String gui,
+                                         String orgType, BalanceResult balance) {
+        Map<String, Long> v = new LinkedHashMap<>();
+        for (String code : EARNINGS_ITEMS) {
+            v.put(code, 0L);
+        }
+        long priorAfterTax = book.priorYearAfterTaxMinor() == null ? 0L
+                : yuan(book.priorYearAfterTaxMinor(), "前年度稅後淨利");
+        v.put("07", priorAfterTax);
+        for (String key : s.keySet()) {
+            if (!key.startsWith("盈餘.")) {
+                continue;
+            }
+            String code = key.substring("盈餘.".length());
+            if (!EARNINGS_ITEMS.contains(code)) {
+                throw new BusinessException("補充輸入「" + key + "」代號不在 151 項目內");
+            }
+            if (EARNINGS_DERIVED.contains(code)) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」為合計／期末衍生欄，依公式重算或自資產負債表帶入，"
+                        + "不得人工覆寫");
+            }
+            v.put(code, requiredAmount(s, key));
+        }
+        if (Set.of("1", "2", "3", "4", "M").contains(orgType)
+                && (v.get("31") != 0 || v.get("32") != 0 || v.get("33") != 0)) {
+            throw new BusinessException("盈餘分配表 151 合作社酬勞金項目 31／32／33"
+                    + "僅合作社適用，本組織種類應為 0，拒絕匯出");
+        }
+        v.put("03", v.get("01") + v.get("02"));
+        v.put("06", v.get("04") + v.get("05") + v.get("05b"));
+        v.put("49", v.get("47") + v.get("48") + v.get("48b"));
+        v.put("10", v.get("01") + v.get("04") + v.get("47"));
+        v.put("11", v.get("02") + v.get("05") + v.get("48"));
+        v.put("11b", v.get("05b") + v.get("48b"));
+        v.put("12", v.get("07") + v.get("07a") - v.get("08") - v.get("09"));
+        v.put("13", v.get("10") + v.get("11") + v.get("11b") + v.get("12"));
+        v.put("18", v.get("15") + v.get("16") + v.get("16b") + v.get("17"));
+        v.put("22", v.get("19") + v.get("20") + v.get("20b") + v.get("21"));
+        v.put("26", v.get("23") + v.get("24") + v.get("24b") + v.get("25"));
+        v.put("34", v.get("31") + v.get("32") + v.get("33"));
+        v.put("37", v.get("10") - v.get("15") - v.get("19") - v.get("23") - v.get("31"));
+        v.put("38", v.get("11") - v.get("16") - v.get("20") - v.get("24") - v.get("32"));
+        v.put("38b", v.get("11b") - v.get("16b") - v.get("20b") - v.get("24b"));
+        v.put("39", v.get("12") - v.get("17") - v.get("21") - v.get("25")
+                - v.get("33") - v.get("35") - v.get("36"));
+        v.put("40", v.get("37") + v.get("38") + v.get("38b") + v.get("39"));
+        v.put("50", v.get("40") + v.get("14"));
+        v.put("43", v.get("41") + v.get("42") + v.get("42b") + v.get("42c"));
+        v.put("44", balance.values().get("3431"));
+        v.put("45", balance.values().get("3432"));
+        v.put("45b", balance.values().get("3434"));
+        v.put("45c", balance.values().get("3435"));
+        v.put("46", balance.values().get("3430"));
+        requireEqual("盈餘分配表 151 第 46 欄累積盈虧合計（自 030 第 3430 欄帶入）",
+                v.get("46"),
+                "盈餘分配表 151 第 50 欄加第 43 欄（分配後餘額加次年度保留盈餘調整）",
+                v.get("50") + v.get("43"));
+
+        List<MediaRecord> records = new ArrayList<>(
+                pairRecords(gui, "151", EARNINGS_ITEMS, v, 7, 3, null));
+        String[] dates = new String[4];
+        for (int i = 0; i < 4; i++) {
+            dates[i] = optional(s, "盈餘分配日" + (i + 1));
+            if (dates[i].isBlank()) {
+                dates[i] = "0000000";
+            }
+        }
+        if (v.get("26") > 0 && "0000000".equals(dates[0])) {
+            throw new BusinessException("盈餘分配表 151 第 26 欄分配股息及股利或盈餘合計"
+                    + "非零，補充輸入「盈餘分配日1」必填（第 1 次分配日）");
+        }
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("151", "0012", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("151"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0012"),
+                        FieldDef.d(4, "第 1 次分配日", 7, true),
+                        FieldDef.d(5, "第 2 次分配日", 7, true),
+                        FieldDef.d(6, "第 3 次分配日", 7, true),
+                        FieldDef.d(7, "第 4 次分配日", 7, true))),
+                List.of(gui, "151", "0012", dates[0], dates[1], dates[2], dates[3])));
+        return new EarningsResult(records, v);
+    }
+
+    /**
+     * 160 組裝：前年度未分配盈餘（114 年度申報為 113 年度申報書）。
+     * 項次 1 預設帶前年度稅後淨利（人工可覆寫，須與 151 第 07 欄
+     * 一致）；項次 8＝151 第 24b+25 欄、項次 9＝151 第 16b+17+35+36
+     * 欄、項次 26＝010 第 116 欄抵繳金額（審核條件 1604–1606），
+     * 自動帶入不得覆寫；項次 22／222／23／27 依申報書公式衍生
+     * （23 為 222 之 5%，四捨五入至元，推定口徑；27 下限 0，
+     * 推定口徑）。項次 221 實質投資減除（A30 頁）與 24 投資抵減
+     * （租稅減免）本批無跨表勾稽，人工輸入並揭露。02 卡項目
+     * 3／4／5／15 金額非零須填中文名稱；03 卡分配／提列年度拆分
+     * 合計須等於對應項次；04 卡特別盈餘公積變動人工輸入（未填
+     * 視為 0）。連結稅制免填 23／26／27 之情形本系統不區分
+     * （無連結稅制旗標，文件揭露）；免申報 {@code ****} 流水號
+     * 情形僅組織／新設立／產創 23-1 以整表免填處理，其餘免申報
+     * 類別不支援（文件揭露）。
+     */
+    private List<MediaRecord> buildUndistributed(BookData book, Map<String, String> s,
+                                                 String gui, IncomeResult income,
+                                                 Map<String, Long> earnings) {
+        Map<String, Long> v = new LinkedHashMap<>();
+        for (String code : UNDISTRIBUTED_ITEMS) {
+            v.put(code, 0L);
+        }
+        long priorAfterTax = book.priorYearAfterTaxMinor() == null ? 0L
+                : yuan(book.priorYearAfterTaxMinor(), "前年度稅後淨利");
+        v.put("1", priorAfterTax);
+        for (String key : s.keySet()) {
+            if (!key.startsWith("未分配.")) {
+                continue;
+            }
+            String code = key.substring("未分配.".length());
+            if (!UNDISTRIBUTED_ITEMS.contains(code)) {
+                throw new BusinessException("補充輸入「" + key + "」代號不在 160 項目內");
+            }
+            if (UNDISTRIBUTED_DERIVED.contains(code)) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」為衍生／自動帶入欄，依公式重算或自 151／010 帶入，"
+                        + "不得人工覆寫");
+            }
+            v.put(code, requiredAmount(s, key));
+        }
+        requireEqual("未分配盈餘申報書 160 項次 1 前年度稅後淨利", v.get("1"),
+                "盈餘分配表 151 第 07 欄前年度稅後淨利", earnings.get("07"));
+        v.put("8", earnings.get("24b") + earnings.get("25"));
+        v.put("9", earnings.get("16b") + earnings.get("17")
+                + earnings.get("35") + earnings.get("36"));
+        v.put("26", income.single().getOrDefault(116, 0L));
+        v.put("22", (v.get("1") + v.get("201") + v.get("202") + v.get("3")
+                + v.get("4") + v.get("5"))
+                - (v.get("6") + v.get("7") + v.get("8") + v.get("9") + v.get("10")
+                        + v.get("11") + v.get("12") + v.get("13") + v.get("14")
+                        + v.get("15")));
+        v.put("222", v.get("22") - v.get("221"));
+        v.put("23", v.get("222") <= 0 ? 0L
+                : BigDecimal.valueOf(v.get("222")).multiply(new BigDecimal("0.05"))
+                        .setScale(0, RoundingMode.HALF_UP).longValueExact());
+        v.put("27", Math.max(0L, v.get("23") - v.get("24") - v.get("25") - v.get("26")));
+
+        String note = required(s, "未分配註記");
+        List<MediaRecord> records = new ArrayList<>(
+                pairRecords(gui, "160", UNDISTRIBUTED_ITEMS, v, 15, 3, note));
+        int nameSerial = 3;
+        for (String code : List.of("3", "4", "5", "15")) {
+            String name = optional(s, "未分配名稱." + code);
+            if (v.get(code) != 0 && name.isBlank()) {
+                throw new BusinessException("補充輸入缺少「未分配名稱." + code
+                        + "」（160 項次 " + code + " 金額非零須填項目中文名稱）");
+            }
+            if (!name.isBlank()) {
+                String serial = String.format("%04d", nameSerial++);
+                records.add(CitMediaFormatEngine.buildRecord(
+                        new CardDef("160", serial, List.of(
+                                FieldDef.v(1, "營利事業統一編號", 8, true),
+                                FieldDef.v(2, "表號", 3, true).fixed("160"),
+                                FieldDef.v(3, "流水號", 4, true),
+                                FieldDef.v(4, "項目代號", 2, true).allowed(code),
+                                FieldDef.nv(5, "項目中文名稱", 100, true))),
+                        List.of(gui, "160", serial, code, name)));
+            }
+        }
+        for (String key : s.keySet()) {
+            if (key.startsWith("未分配名稱.")
+                    && !List.of("3", "4", "5", "15")
+                            .contains(key.substring("未分配名稱.".length()))) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」代號不在 160 項目名稱卡（3／4／5／15）內");
+            }
+        }
+        // 03 卡年度拆分（合計勾稽對應項次，推定口徑）
+        long split8a = manualAmount(s, "未分配8分配前年", 0L);
+        long split8b = manualAmount(s, "未分配8分配當年", 0L);
+        long split9a = manualAmount(s, "未分配9提列前年", 0L);
+        long split9b = manualAmount(s, "未分配9提列當年", 0L);
+        long split11a = manualAmount(s, "未分配11提列前年", 0L);
+        long split11b = manualAmount(s, "未分配11提列當年", 0L);
+        requireEqual("未分配盈餘申報書 160 項次 8 分配年度拆分合計", split8a + split8b,
+                "160 項次 8（自 151 帶入）", v.get("8"));
+        requireEqual("未分配盈餘申報書 160 項次 9 提列年度拆分合計", split9a + split9b,
+                "160 項次 9（自 151 帶入）", v.get("9"));
+        requireEqual("未分配盈餘申報書 160 項次 11 提列年度拆分合計", split11a + split11b,
+                "160 項次 11", v.get("11"));
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("160", "0007", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("160"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0007"),
+                        FieldDef.n(4, "項次8分配日在前年度之股利或盈餘", 14, false, false),
+                        FieldDef.n(5, "項次8分配日在當年度之股利或盈餘", 14, false, false),
+                        FieldDef.n(6, "項次9提列日在前年度之金額", 14, false, false),
+                        FieldDef.n(7, "項次9提列日在當年度之金額", 14, false, false),
+                        FieldDef.n(8, "項次11提列日在前年度之金額", 14, false, false),
+                        FieldDef.n(9, "項次11提列日在當年度之金額", 14, false, false))),
+                List.of(gui, "160", "0007",
+                        String.valueOf(split8a), String.valueOf(split8b),
+                        String.valueOf(split9a), String.valueOf(split9b),
+                        String.valueOf(split11a), String.valueOf(split11b))));
+        // 04 卡特別盈餘公積變動（期末餘額非媒體欄位）
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("160", "0008", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("160"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0008"),
+                        FieldDef.n(4, "特別盈餘公積期初餘額", 14, true, false),
+                        FieldDef.n(5, "特別盈餘公積提列金額", 14, true, false),
+                        FieldDef.n(6, "特別盈餘公積撥充資本、分配現金股利或轉回盈餘金額",
+                                14, true, false),
+                        FieldDef.n(7, "特別盈餘公積彌補虧損金額", 14, true, false))),
+                List.of(gui, "160", "0008",
+                        String.valueOf(manualAmount(s, "特別公積期初", 0L)),
+                        String.valueOf(manualAmount(s, "特別公積提列", 0L)),
+                        String.valueOf(manualAmount(s, "特別公積撥充", 0L)),
+                        String.valueOf(manualAmount(s, "特別公積彌補", 0L)))));
+        return records;
+    }
+
+    // ------------------------------------------------------------------
+    // V 批：110 財產目錄（第 C3 頁）
+    // ------------------------------------------------------------------
+
+    /** 110 財產分類代號（格式文件備註 2）。 */
+    private static final Set<String> PROPERTY_CATEGORIES = Set.of(
+            "01", "06", "07", "08", "09", "10", "11", "02", "03", "04", "05", "12");
+
+    /**
+     * 110 組裝：030 財產目錄方式 1（採附件申報）不產生紀錄，人工
+     * 財產鍵與之矛盾即拒絕；方式 2（另填 C3）須至少一項財產，
+     * 自固定資產帳組裝帶入（分類／地址／數量／單位／備註以
+     * {@code 財產分類.<資產編號>} 等鍵覆寫），或人工以
+     * {@code 財產<序號>.<欄>} 逐項輸入（欄：名稱、分類、地址、
+     * 數量、單位、取得日期、原價、改良費、殘值、耐用年數、
+     * 本期提列、累計、方法、備註、已使用年數）。序號 14 取得原價
+     * 減預留殘值衍生為原價＋改良費－殘值、序號 20 未折減餘額
+     * 衍生為原價＋改良費－累計數（推定口徑，文件揭露）；土地
+     * （分類 01）折舊方法可免填（格式文件備註），其餘必填。
+     * 未折減餘額合計與 030 固定資產淨額不做等額勾稽（資產帳
+     * 可能未涵蓋全部固定資產，文件揭露）。
+     */
+    private List<MediaRecord> buildPropertyCatalogue(BookData book, Map<String, String> s,
+                                                     String gui, int rocYear,
+                                                     String propertyMethod) {
+        boolean hasManualProperty = s.keySet().stream().anyMatch(key ->
+                key.matches("財產\\d+\\..+") || key.startsWith("財產分類.")
+                        || key.startsWith("財產地址.") || key.startsWith("財產單位.")
+                        || key.startsWith("財產數量.") || key.startsWith("財產備註."));
+        if ("1".equals(propertyMethod)) {
+            if (hasManualProperty) {
+                throw new BusinessException("財產目錄方式為 1（採附件申報），"
+                        + "補充輸入財產明細與之矛盾，拒絕匯出");
+            }
+            return List.of();
+        }
+        List<PropertyItem> items = new ArrayList<>();
+        for (PropertyItem item : book.propertyItems()) {
+            String code = item.assetCode();
+            items.add(new PropertyItem(code, item.name(),
+                    optional(s, "財產分類." + code).isBlank()
+                            ? item.category() : optional(s, "財產分類." + code),
+                    optional(s, "財產地址." + code).isBlank()
+                            ? item.address() : optional(s, "財產地址." + code),
+                    optional(s, "財產數量." + code).isBlank()
+                            ? item.quantity() : optional(s, "財產數量." + code),
+                    optional(s, "財產單位." + code).isBlank()
+                            ? item.unit() : optional(s, "財產單位." + code),
+                    item.acquireDate(), item.costMinor(), item.improvementMinor(),
+                    item.salvageMinor(), item.usefulYears(),
+                    item.currentDepreciationMinor(), item.accumulatedMinor(),
+                    item.method(),
+                    optional(s, "財產備註." + code).isBlank()
+                            ? item.remark() : optional(s, "財產備註." + code),
+                    item.priorUsedYears()));
+        }
+        java.util.TreeSet<Integer> manualIndexes = new java.util.TreeSet<>();
+        for (String key : s.keySet()) {
+            if (key.matches("財產\\d+\\..+")) {
+                manualIndexes.add(Integer.parseInt(
+                        key.substring(2, key.indexOf('.'))));
+            }
+        }
+        for (int index : manualIndexes) {
+            String prefix = "財產" + index + ".";
+            items.add(new PropertyItem(prefix,
+                    required(s, prefix + "名稱"),
+                    required(s, prefix + "分類"),
+                    required(s, prefix + "地址"),
+                    optional(s, prefix + "數量").isBlank()
+                            ? "1" : optional(s, prefix + "數量"),
+                    optional(s, prefix + "單位").isBlank()
+                            ? "式" : optional(s, prefix + "單位"),
+                    required(s, prefix + "取得日期"),
+                    requiredAmount(s, prefix + "原價") * 100L,
+                    manualAmount(s, prefix + "改良費", 0L) * 100L,
+                    manualAmount(s, prefix + "殘值", 0L) * 100L,
+                    (int) requiredAmount(s, prefix + "耐用年數"),
+                    manualAmount(s, prefix + "本期提列", 0L) * 100L,
+                    manualAmount(s, prefix + "累計", 0L) * 100L,
+                    optional(s, prefix + "方法").isBlank()
+                            ? ("01".equals(required(s, prefix + "分類")) ? "" : "1")
+                            : optional(s, prefix + "方法"),
+                    optional(s, prefix + "備註"),
+                    (int) manualAmount(s, prefix + "已使用年數", 0L)));
+        }
+        if (items.isEmpty()) {
+            throw new BusinessException("財產目錄方式為 2（另填第 C3 頁財產目錄），"
+                    + "但固定資產帳無財產且未人工輸入財產明細，拒絕匯出");
+        }
+        String catalogueDate = String.format("%03d1231", rocYear);
+        List<MediaRecord> records = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            PropertyItem item = items.get(i);
+            if (!PROPERTY_CATEGORIES.contains(item.category())) {
+                throw new BusinessException("財產目錄分類代號不在官方分類內（財產序號 "
+                        + (i + 1) + "）");
+            }
+            boolean land = "01".equals(item.category());
+            String method = item.method() == null ? "" : item.method().trim();
+            if (!land && method.isBlank()) {
+                throw new BusinessException("財產目錄折舊或攤折方法註記必填（財產序號 "
+                        + (i + 1) + "，土地除外）");
+            }
+            long cost = yuan(item.costMinor(), "財產目錄取得原價");
+            long improvement = yuan(item.improvementMinor(), "財產目錄改良或修理費");
+            long salvage = yuan(item.salvageMinor(), "財產目錄預留殘值");
+            long current = yuan(item.currentDepreciationMinor(), "財產目錄本期提列數");
+            long accumulated = yuan(item.accumulatedMinor(), "財產目錄累計數");
+            long net = cost + improvement - accumulated;
+            if (net < 0) {
+                throw new BusinessException("財產目錄未折減餘額為負（財產序號 "
+                        + (i + 1) + "），拒絕匯出");
+            }
+            String serial = String.format("%04d", i + 1);
+            List<FieldDef> fields = List.of(
+                    FieldDef.v(1, "營利事業統一編號", 8, true),
+                    FieldDef.v(2, "表號", 3, true).fixed("110"),
+                    FieldDef.v(3, "流水號", 4, true),
+                    FieldDef.d(4, "日期", 7, true),
+                    FieldDef.v(5, "折舊或攤折方法註記", 1, !land)
+                            .allowed("1", "2", "3", "4", "5", "6"),
+                    FieldDef.nv(6, "財產名稱", 20, true),
+                    FieldDef.nv(7, "所在地址", 50, true),
+                    FieldDef.n(8, "數量", 10, true, false).withScale(2),
+                    FieldDef.nv(9, "單位", 2, true),
+                    FieldDef.d(10, "取得時間", 7, true),
+                    FieldDef.n(11, "取得原價", 14, true, false),
+                    FieldDef.n(12, "改良或修理／裝修費／重大檢查費", 14, true, false),
+                    FieldDef.n(13, "預留殘值", 14, true, false),
+                    FieldDef.n(14, "取得原價減預留殘值", 14, true, false),
+                    FieldDef.n(15, "耐用或攤折年數原表", 2, true, false),
+                    FieldDef.n(16, "耐用或攤折年數新表", 2, true, false),
+                    FieldDef.n(17, "耐用或攤折年數換算", 2, true, false),
+                    FieldDef.n(18, "本期提列數", 14, true, false),
+                    FieldDef.n(19, "截至本期止累計數", 14, true, false),
+                    FieldDef.n(20, "未折減餘額", 14, true, false),
+                    FieldDef.nv(21, "備註", 60, false),
+                    FieldDef.v(22, "財產分類", 2, true),
+                    FieldDef.n(23, "取得前已使用年數", 2, true, false));
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef("110", serial, fields),
+                    List.of(gui, "110", serial, catalogueDate, method,
+                            item.name(), item.address() == null ? "" : item.address(),
+                            item.quantity(), item.unit(), item.acquireDate(),
+                            String.valueOf(cost), String.valueOf(improvement),
+                            String.valueOf(salvage),
+                            String.valueOf(cost + improvement - salvage),
+                            String.valueOf(item.usefulYears()),
+                            String.valueOf(item.usefulYears()),
+                            String.valueOf(item.usefulYears()),
+                            String.valueOf(current), String.valueOf(accumulated),
+                            String.valueOf(net),
+                            item.remark() == null ? "" : item.remark(),
+                            item.category(),
+                            String.valueOf(item.priorUsedYears()))));
+        }
+        return records;
+    }
+
+    // ------------------------------------------------------------------
+    // V 批共用小工具
+    // ------------------------------------------------------------------
+
+    /** 明細帳載欄：組裝帶入（分→元）＋人工覆寫；衍生欄人工輸入拒絕。 */
+    private static Map<String, Long> detailColumn(Map<String, String> s, String prefix,
+                                                  List<String> items, Set<String> derived,
+                                                  Map<String, Long> bookMinor,
+                                                  String label) {
+        Map<String, Long> v = new LinkedHashMap<>();
+        for (String code : items) {
+            v.put(code, yuan(bookMinor.getOrDefault(code, 0L),
+                    label + "明細第 " + code + " 欄帳載金額"));
+        }
+        for (String key : s.keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String code = key.substring(prefix.length());
+            if (!items.contains(code)) {
+                throw new BusinessException("補充輸入「" + key + "」代號不在"
+                        + label + "明細項目內");
+            }
+            if (derived.contains(code)) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」為合計衍生欄，依公式重算，不得人工覆寫");
+            }
+            v.put(code, requiredAmount(s, key));
+        }
+        return v;
+    }
+
+    /** 明細調整欄：預設等於帳載，人工逐欄調整；衍生欄人工輸入拒絕。 */
+    private static Map<String, Long> adjustedColumn(Map<String, String> s, String prefix,
+                                                    List<String> items,
+                                                    Set<String> derived,
+                                                    Map<String, Long> bookColumn,
+                                                    String label) {
+        Map<String, Long> v = new LinkedHashMap<>(bookColumn);
+        for (String key : s.keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String code = key.substring(prefix.length());
+            if (!items.contains(code)) {
+                throw new BusinessException("補充輸入「" + key + "」代號不在"
+                        + label + "明細項目內");
+            }
+            if (derived.contains(code)) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」為合計衍生欄，依公式重算，不得人工覆寫");
+            }
+            v.put(code, requiredAmount(s, key));
+        }
+        return v;
+    }
+
+    private static long sumExcept(Map<String, Long> v, String... excluded) {
+        Set<String> skip = Set.of(excluded);
+        long total = 0;
+        for (var entry : v.entrySet()) {
+            if (!skip.contains(entry.getKey())) {
+                total += entry.getValue();
+            }
+        }
+        return total;
+    }
+
+    /** 跨表勾稽：不一致整份拒絕並指出差額。 */
+    private static void requireEqual(String leftLabel, long left,
+                                     String rightLabel, long right) {
+        if (left != right) {
+            throw new BusinessException("跨表勾稽不一致：" + leftLabel + " " + left
+                    + " 元與" + rightLabel + " " + right + " 元不一致（差額 "
+                    + (left - right) + " 元），拒絕匯出");
+        }
+    }
+
+    /**
+     * 代號／帳載／調整三欄重複紀錄（040／05B／05C 01 卡型）：每筆
+     * perRecord 項目，末筆僅含剩餘項目（比照 U 批 010／030 口徑）。
+     */
+    private static List<MediaRecord> tripleRecords(String gui, String table,
+                                                   List<String> items,
+                                                   Map<String, Long> bookColumn,
+                                                   Map<String, Long> adjColumn,
+                                                   int perRecord, int codeLength) {
+        List<MediaRecord> records = new ArrayList<>();
+        for (int r = 0; r * perRecord < items.size(); r++) {
+            List<String> chunk = items.subList(r * perRecord,
+                    Math.min(items.size(), (r + 1) * perRecord));
+            List<FieldDef> fields = new ArrayList<>(List.of(
+                    FieldDef.v(1, "營利事業統一編號", 8, true),
+                    FieldDef.v(2, "表號", 3, true).fixed(table),
+                    FieldDef.v(3, "流水號", 4, true)));
+            List<String> values = new ArrayList<>(List.of(
+                    gui, table, String.format("%04d", r + 1)));
+            int seq = 4;
+            for (int i = 0; i < chunk.size(); i++) {
+                fields.add(FieldDef.v(seq++, "項目代號(" + (i + 1) + ")", codeLength, true));
+                fields.add(FieldDef.n(seq++, "帳載結算金額(" + (i + 1) + ")", 14, true, true));
+                fields.add(FieldDef.n(seq++, "自行依法調整後金額(" + (i + 1) + ")",
+                        14, true, true));
+                values.add(chunk.get(i));
+                values.add(String.valueOf(bookColumn.get(chunk.get(i))));
+                values.add(String.valueOf(adjColumn.get(chunk.get(i))));
+            }
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef(table, String.format("%04d", r + 1), fields), values));
+        }
+        return records;
+    }
+
+    /**
+     * 代號／金額兩欄重複紀錄（151／160 01 卡型）；note 非 null 時
+     * 序號 4 為項次註記（160），每筆 perRecord 項目。
+     */
+    private static List<MediaRecord> pairRecords(String gui, String table,
+                                                 List<String> items,
+                                                 Map<String, Long> valuesByCode,
+                                                 int perRecord, int codeLength,
+                                                 String note) {
+        List<MediaRecord> records = new ArrayList<>();
+        for (int r = 0; r * perRecord < items.size(); r++) {
+            List<String> chunk = items.subList(r * perRecord,
+                    Math.min(items.size(), (r + 1) * perRecord));
+            List<FieldDef> fields = new ArrayList<>(List.of(
+                    FieldDef.v(1, "營利事業統一編號", 8, true),
+                    FieldDef.v(2, "表號", 3, true).fixed(table),
+                    FieldDef.v(3, "流水號", 4, true)));
+            List<String> values = new ArrayList<>(List.of(
+                    gui, table, String.format("%04d", r + 1)));
+            int seq = 4;
+            if (note != null) {
+                fields.add(FieldDef.v(seq++, "項次註記", 1, true).allowed("1", "2"));
+                values.add(note);
+            }
+            for (int i = 0; i < chunk.size(); i++) {
+                fields.add(FieldDef.v(seq++, "項目代號(" + (i + 1) + ")", codeLength, true));
+                fields.add(FieldDef.n(seq++, "金額(" + (i + 1) + ")", 14, true, true));
+                values.add(chunk.get(i));
+                values.add(String.valueOf(valuesByCode.get(chunk.get(i))));
+            }
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef(table, String.format("%04d", r + 1), fields), values));
+        }
+        return records;
     }
 
     // ------------------------------------------------------------------
