@@ -165,7 +165,7 @@ public final class CitMediaFormatEngine {
                 lastIndex = index;
                 lastSerialKey = "";
             }
-            String serialKey = serialSortKey(record.serial());
+            String serialKey = serialSortKey(record.tableNo(), record.serial());
             if (!lastSerialKey.isEmpty() && serialKey.compareTo(lastSerialKey) < 0) {
                 throw new BusinessException("表號 " + record.tableNo()
                         + " 流水號未遞增（" + serialKey + " 在 " + lastSerialKey
@@ -186,8 +186,16 @@ public final class CitMediaFormatEngine {
      * 字串序 {@code A011} 大於 {@code 0014} 會誤判倒退，故排序時
      * 正規化為 {@code 0011A}（僅排序用，紀錄內容不變）。
      */
-    static String serialSortKey(String serial) {
-        return "A011".equals(serial) ? "0011A" : serial;
+    static String serialSortKey(String tableNo, String serial) {
+        if ("A011".equals(serial)) {
+            return "0011A";
+        }
+        // X 批：B70 合計卡流水號固定 0000，官方目錄序在明細
+        // （0001–9999）之後，排序正規化為 9999A（僅排序用）。
+        if ("B70".equals(tableNo) && "0000".equals(serial)) {
+            return "9999A";
+        }
+        return serial;
     }
 
     /** 整檔位元組：UTF-8 無 BOM（官方通則第 1 點）。 */

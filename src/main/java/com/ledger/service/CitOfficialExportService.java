@@ -23,10 +23,14 @@ import java.util.Set;
  * 第 10 頁盈餘分配表或盈虧撥補表 151、第 11 頁未分配盈餘申報書
  * 160、第 C3 頁財產目錄 110；W 批 2026-12-21 加入第 2 頁所得
  * 基本稅額申報表 020、第 8 頁表一／表二扣繳調節 09A／09B
- * （表三 09C、表四 09D 未實作）、第 9 頁投資人明細及分配盈餘表
+ * （表三 09C、表四 09D 於 X 批補齊）、第 9 頁投資人明細及分配盈餘表
  * 130、第 13 頁直接劃撥退稅同意書 05D、第 C4 頁股東股份轉讓
- * 通報表 120 本稅內表號，另採媒申獨立檔待 AA 批）。後續 X–AA 批
- * 逐表加入其餘表號，
+ * 通報表 120 本稅內表號，另採媒申獨立檔待 AA 批；X 批
+ * 2026-12-21 加入第 8 頁表三外籍專業人士 09C、表四關係人
+ * 揭露檢核 09D、B1–B7 關係人／移轉訂價／跨國揭露／CFC
+ * （B10／B20／B30／B40／B50／B51／B60／B61／B70–B73）、
+ * C1 房地合一（C10／C11／C12／C20））。後續 Y–AA 批
+ * 逐表加入其餘表號（租稅減免與另採媒申），
  * 本批檔案仍<b>不完整</b>，不得作為完整申報檔使用。
  *
  * <p><b>格式來源：</b>財政部財政資訊中心《114 年度營利事業所得稅電子
@@ -62,7 +66,16 @@ import java.util.Set;
  * 19 欄、02 卡 7 欄、03 卡 26 欄多筆）、05D 1 卡 8 欄（0 至
  * 1 筆）、120 共 2 卡（01 卡 10 欄、02 卡 21 欄多筆）。W 批
  * 跨表勾稽格式文件未明定者一律標推定口徑（見各 builder 註解與
- * docs §2.7），不冒充官方審核條件。</p>
+ * docs §2.7），不冒充官方審核條件。X 批逐卡核對：09C 16 欄、
+ * 09D 18 欄、B10 兩卡 17／48 欄、B20 三卡 26／10／11 欄、B30
+ * 43 欄、B40 兩卡 27／5 欄（01 卡序號 10–21 官方以省略號
+ * 表示，依每筆 4 種交易類型重複結構組裝）、B50 57 欄、B51
+ * 7 欄、B60 兩卡 10／7 欄、B61 兩卡 26／7 欄、B70 兩卡
+ * 37／4 欄、B71 10 欄、B72 6 欄、B73 16 欄、C10 9 欄、C11
+ * 47 欄、C12 20 欄、C20 30 欄，合計 518 欄。X 批幾乎全欄
+ * 人工補充（序號鍵），是否須填由使用者宣告、系統不做門檻／
+ * 適用性判斷，宣告與明細鍵矛盾整份拒絕（見 X 批 builder
+ * 註解）。</p>
  *
  * <p><b>定位（不可退化）：</b>{@value #OFFICIAL_POSITIONING} 與現行
  * 自訂營所稅 CSV 並存，不取代。機關團體、清算、國別報告書格式
@@ -110,11 +123,16 @@ public class CitOfficialExportService {
             + "資產負債表（030）、營業成本明細表"
             + "（040）、其他費用（05A）、製造費用（05B）、研究發展費（05C）、"
             + "有列支限額之項目標準計算表（060）、扣繳調節表一／表二"
-            + "（09A／09B）、投資人明細及分配盈餘表（130）、盈餘分配表或"
+            + "（09A／09B）、外籍專業人士費用明細（09C）、關係人揭露檢核"
+            + "（09D）、投資人明細及分配盈餘表（130）、盈餘分配表或"
             + "盈虧撥補表（151）、未分配盈餘申報書（160）、直接劃撥退稅"
-            + "同意書（05D）、財產目錄（110）、股東股份轉讓通報表（120），"
-            + "整份申報書其餘表（外籍專業人士 09C、關係人揭露檢核 09D、"
-            + "關係人 B 系列、房地合一 C1、租稅減免等）"
+            + "同意書（05D）、關係人負債及業主權益明細表（B10）、關係人"
+            + "基本資料及結構圖（B20）、關係人明細表（B30）、關係人交易"
+            + "彙總表（B40）、關係人交易明細表（B50／B51）、跨國企業集團"
+            + "揭露（B60／B61）、受控外國企業所得明細表（B70–B73）、"
+            + "房地合一明細表（C10／C11／C12／C20）、財產目錄（110）、"
+            + "股東股份轉讓通報表（120），"
+            + "整份申報書其餘表（租稅減免、另採媒申等）"
             + "尚未實作，本檔不完整、不可作為完整申報檔；機關團體、清算、"
             + "國別報告書不在範圍。仍非申報本身，官方審核程式檢核與遞送"
             + "不在本系統範圍，僅供內部試算（INTERNAL_ESTIMATE_ONLY），"
@@ -123,7 +141,10 @@ public class CitOfficialExportService {
     /** 已實作表號序（官方目錄順序；V–AA 批逐表加入）。 */
     static final List<String> TABLE_ORDER = List.of(
             "001", "010", "020", "030", "040", "05A", "05B", "05C", "060",
-            "09A", "09B", "130", "151", "160", "05D", "110", "120");
+            "09A", "09B", "09C", "09D", "130", "151", "160", "05D",
+            "B10", "B20", "B30", "B40", "B50", "B51", "B60", "B61",
+            "B70", "B71", "B72", "B73", "C10", "C11", "C12", "C20",
+            "110", "120");
 
     /**
      * 帳上組裝資料（金額以分計）。
@@ -272,7 +293,10 @@ public class CitOfficialExportService {
             "退稅註記", "退稅金融機構類別", "退稅金融機構代號", "退稅帳號",
             "退稅存款類別",
             "股東轉讓情形", "股東另採方式", "股東發行代號", "股東每股面額",
-            "股東每股淨值", "股東已發行股數");
+            "股東每股淨值", "股東已發行股數",
+            // X 批宣告鍵（是否須填由使用者宣告，不判斷門檻）
+            "表三填寫", "關係人明細填寫", "關係人彙總填寫",
+            "關係人交易明細填寫", "跨國揭露填寫", "房地44填寫", "房地245填寫");
 
     private static final List<String> KEY_PREFIXES = List.of(
             "調整.", "稅額.", "調節.",
@@ -284,7 +308,10 @@ public class CitOfficialExportService {
             "財產分類.", "財產地址.", "財產單位.", "財產數量.", "財產備註.",
             // W 批明細鍵（金額以元計；合計／衍生欄輸入即拒絕）
             "基本稅額.", "基本稅額明細.", "基本稅額證券.", "基本稅額國際.",
-            "基本稅額其他.", "表一.", "表二.", "投資人資本.");
+            "基本稅額其他.", "表一.", "表二.", "投資人資本.",
+            // X 批序號鍵（<前綴>.<官方序號>）
+            "表四.", "關係人負債.", "關係人基本.", "關係人彙總調整.",
+            "交易表頭.", "集團主檔.", "國別揭露.", "CFC合計.", "房地合計.");
 
     /**
      * 補充鍵是否已知（固定鍵、前綴鍵、人工明細 財產／投資人／轉讓
@@ -293,7 +320,11 @@ public class CitOfficialExportService {
     private static boolean isKnownKey(String key) {
         return FIXED_KEYS.contains(key)
                 || KEY_PREFIXES.stream().anyMatch(key::startsWith)
-                || key.matches("(財產|投資人|轉讓)\\d+\\..+");
+                || key.matches("(財產|投資人|轉讓)\\d+\\..+")
+                || key.matches("(外籍|關係人負債明細|關係人基本細項|一次性調整"
+                        + "|關係人|關係人彙總|關係人交易|集團成員|國別成員"
+                        + "|CFC|CFC虧損|CFC獲配|CFC收益|房地44|房地表五"
+                        + "|房地245)\\d+\\..+");
     }
 
     /** 解析補充文字區（每行 鍵=值，# 開頭與空行略過；未知鍵／重複鍵拒絕）。 */
@@ -360,8 +391,9 @@ public class CitOfficialExportService {
         // V 批（官方表號序：040、05A、05B、05C、060、151、160、110）
         records.addAll(buildCostAndExpenses(book, s, gui, income));
         records.addAll(buildLimitTable(book, s, gui, income));
-        // W 批 09A／09B（060 之後、130 之前；09C／09D 未實作）
+        // W 批 09A／09B＋X 批 09C／09D（060 之後、130 之前）
         records.addAll(buildWithholdingReconciliation(s, gui, income));
+        records.addAll(buildForeignAndDisclosure(s, gui));
         boolean earningsExempt = isEarningsExempt(s, orgType, rocYear);
         Map<String, Long> earnings = Map.of();
         List<MediaRecord> earningsRecords = List.of();
@@ -379,8 +411,12 @@ public class CitOfficialExportService {
         records.addAll(investors.records());
         records.addAll(earningsRecords);
         records.addAll(undistributedRecords);
-        // W 批 05D（160 之後、110 之前；0 至 1 筆）
+        // W 批 05D（160 之後；0 至 1 筆）
         records.addAll(buildRefundConsent(s, gui, income));
+        // X 批 B1–B7／C1（05D 之後、110 之前；全手動宣告制）
+        records.addAll(buildRelatedParty(s, gui));
+        records.addAll(buildMultinationalAndCfc(s, gui, rocYear));
+        records.addAll(buildRealEstate(s, gui));
         records.addAll(buildPropertyCatalogue(book, s, gui, rocYear,
                 balance.propertyMethod()));
         // W 批 120（110 之後；是否需填 C4 與 130 01 卡序號 16 一致）
@@ -1452,8 +1488,8 @@ public class CitOfficialExportService {
     private List<MediaRecord> buildLimitTable(BookData book, Map<String, String> s,
                                               String gui, IncomeResult income) {
         java.util.TreeSet<String> included = new java.util.TreeSet<>(
-                (a, b) -> CitMediaFormatEngine.serialSortKey(a)
-                        .compareTo(CitMediaFormatEngine.serialSortKey(b)));
+                (a, b) -> CitMediaFormatEngine.serialSortKey("060", a)
+                        .compareTo(CitMediaFormatEngine.serialSortKey("060", b)));
         String cardList = optional(s, "限額卡");
         if (!cardList.isBlank()) {
             for (String serial : cardList.split(",")) {
@@ -2405,7 +2441,7 @@ public class CitOfficialExportService {
     }
 
     // ------------------------------------------------------------------
-    // W 批：09A／09B 扣繳調節（第 8 頁表一／表二；09C／09D 未實作）
+    // W 批：09A／09B 扣繳調節（第 8 頁表一／表二；09C／09D 見 X 批）
     // ------------------------------------------------------------------
 
     /** 09A 類別代號（01 卡流水號 0001–0009 依序）。 */
@@ -2593,6 +2629,1404 @@ public class CitOfficialExportService {
                 throw new BusinessException("補充輸入「" + key + "」欄名不在"
                         + label + "欄位內");
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // X 批：09C／09D、B 系列、C1 房地合一（全手動補充、宣告制）
+    // ------------------------------------------------------------------
+
+    /**
+     * X 批共用口徑：帳上無關係人／跨國／CFC／房地交易資料來源，
+     * 幾乎全欄人工補充，鍵為 {@code <前綴>.<官方序號>}（明細為
+     * {@code <前綴><序號>.<官方序號>}），序號對照 Ver114.1 格式
+     * 文件各卡欄項序號。是否須填各表由使用者宣告（表三填寫／
+     * 關係人明細填寫／關係人彙總填寫／關係人交易明細填寫／
+     * 跨國揭露填寫／房地44填寫／房地245填寫，及 09D 表四序號
+     * 15／16／18），系統<b>不做門檻／適用性判斷</b>；宣告與
+     * 明細鍵矛盾、缺官方必填欄、非整元金額、合計／衍生欄人工
+     * 輸入，整份拒絕。X 批人工金額必填欄未填不視為 0（與 W 批
+     * 未填視為 0 口徑不同，因本批為逐卡宣告填寫，缺欄即缺
+     * 必填）。關係人名稱／稅務識別碼、外籍人士姓名／統一證號、
+     * 房地坐落等識別資料僅匯出時輸入，不存 DB、不寫 log，錯誤
+     * 訊息只指表號／序號／欄名／補充鍵，不回顯其值。官方未明定
+     * 之勾稽一律標推定口徑，不冒充官方審核條件。
+     */
+
+    /** 人工卡欄位規格解析：{@code 序號,欄名,型態,長度[.小數位],必填Y/N[可負V][+允許值...]}，以 {@code ;} 分隔。 */
+    private static List<FieldDef> parseSpec(String spec) {
+        List<FieldDef> fields = new ArrayList<>();
+        for (String entry : spec.split(";")) {
+            if (entry.isBlank()) {
+                continue;
+            }
+            String[] p = entry.split(",", -1);
+            int seq = Integer.parseInt(p[0]);
+            CitMediaFormatEngine.FieldType type =
+                    CitMediaFormatEngine.FieldType.valueOf(p[2]);
+            int length = Integer.parseInt(p[3].split("\\.")[0]);
+            int scale = p[3].contains(".")
+                    ? Integer.parseInt(p[3].split("\\.")[1]) : 0;
+            String req = p[4];
+            boolean required = req.startsWith("Y");
+            boolean negative = req.length() > 1 && req.charAt(1) == 'V';
+            Set<String> allowed = null;
+            int plus = req.indexOf('+');
+            if (plus >= 0) {
+                allowed = Set.of(req.substring(plus + 1).split("\\+"));
+            }
+            fields.add(new FieldDef(seq, p[1], type, length, scale,
+                    required, negative, null, allowed));
+        }
+        return fields;
+    }
+
+    /** 人工卡欄位定義（序號 1–3 統編／表號／流水號自動帶入）。 */
+    private static List<FieldDef> manualCardFields(String table, String serial,
+                                                   boolean fixedSerial,
+                                                   List<FieldDef> body) {
+        List<FieldDef> fields = new ArrayList<>(List.of(
+                FieldDef.v(1, "營利事業統一編號", 8, true),
+                FieldDef.v(2, "表號", 3, true).fixed(table),
+                fixedSerial
+                        ? FieldDef.v(3, "流水號", 4, true).fixed(serial)
+                        : FieldDef.v(3, "流水號", 4, true)));
+        fields.addAll(body);
+        return fields;
+    }
+
+    private static List<FieldDef> manualCardFields(String table, String serial,
+                                                   boolean fixedSerial, String spec) {
+        return manualCardFields(table, serial, fixedSerial, parseSpec(spec));
+    }
+
+    /** 與本營利事業之關係 25 種勾選欄（B10 序號 9–33／B30 序號 17–41，官方共 25 種可複選）。 */
+    private static List<FieldDef> relationFields(int startSeq) {
+        String[] labels = {"1a", "1b", "2", "3a", "3b", "4", "5", "6", "7a", "7b",
+                "8", "9", "10", "11", "12", "13", "14a", "14b", "15", "16", "17",
+                "18", "19", "20", "21"};
+        List<FieldDef> fields = new ArrayList<>();
+        for (int i = 0; i < labels.length; i++) {
+            fields.add(FieldDef.v(startSeq + i, "與本營利事業之關係" + labels[i],
+                    1, true).allowed("Y", "N"));
+        }
+        return fields;
+    }
+
+    private static List<FieldDef> concatFields(List<FieldDef>... parts) {
+        List<FieldDef> fields = new ArrayList<>();
+        for (List<FieldDef> part : parts) {
+            fields.addAll(part);
+        }
+        return fields;
+    }
+
+    /**
+     * 人工卡組裝：補充鍵 {@code <prefix><官方序號>}；序號 1–3 自動
+     * 帶入、derived 衍生欄人工輸入拒絕、未知序號拒絕、必填缺欄
+     * 拒絕（optionalSeqs 為條件免填、requiredSeqs 為條件必填，
+     * 依據見各 builder 註解）。金額 N 型整數欄須整元並正規化。
+     */
+    private static MediaRecord manualRecord(Map<String, String> s, String gui,
+                                            String table, String serial,
+                                            String prefix, List<FieldDef> fields,
+                                            Map<Integer, String> derived,
+                                            Set<Integer> optionalSeqs,
+                                            Set<Integer> requiredSeqs) {
+        Set<Integer> seqs = new java.util.HashSet<>();
+        for (FieldDef field : fields) {
+            seqs.add(field.seq());
+        }
+        for (String key : s.keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String suffix = key.substring(prefix.length());
+            if (!suffix.matches("\\d+")) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」序號格式錯誤（須為 " + prefix + "<官方序號>）");
+            }
+            int seq = Integer.parseInt(suffix);
+            if (seq <= 3 || !seqs.contains(seq)) {
+                throw new BusinessException("補充輸入「" + key + "」序號不在表號 "
+                        + table + " 官方欄位內（序號 1–3 自動帶入）");
+            }
+            if (derived.containsKey(seq)) {
+                throw new BusinessException("補充輸入「" + key + "」為表號 " + table
+                        + " 合計／衍生欄，依公式重算，不得人工覆寫");
+            }
+        }
+        List<String> values = new ArrayList<>();
+        for (FieldDef field : fields) {
+            int seq = field.seq();
+            if (seq == 1) {
+                values.add(gui);
+                continue;
+            }
+            if (seq == 2) {
+                values.add(table);
+                continue;
+            }
+            if (seq == 3) {
+                values.add(serial);
+                continue;
+            }
+            if (derived.containsKey(seq)) {
+                values.add(derived.get(seq));
+                continue;
+            }
+            String key = prefix + seq;
+            String value = optional(s, key);
+            boolean required = requiredSeqs.contains(seq)
+                    || (field.required() && !optionalSeqs.contains(seq));
+            if (value.isBlank()) {
+                if (required) {
+                    throw new BusinessException("補充輸入缺少「" + key + "」（表號 "
+                            + table + " 序號 " + seq + "「" + field.name()
+                            + "」必要欄位）");
+                }
+                values.add("");
+                continue;
+            }
+            if (field.type() == CitMediaFormatEngine.FieldType.N) {
+                if (field.scale() == 0) {
+                    value = String.valueOf(parseYuan(key, value));
+                } else if (!value.matches("-?\\d+(\\.\\d+)?")) {
+                    throw new BusinessException("補充輸入「" + key
+                            + "」須為數字（可含小數）");
+                }
+            }
+            values.add(value);
+        }
+        // 條件免填欄以 optional 變體送引擎（官方必填欄免填依據
+        // 見各 builder 註解）；條件必填已由上方缺欄檢核強制。
+        List<FieldDef> effectiveFields = fields.stream()
+                .map(field -> optionalSeqs.contains(field.seq())
+                        ? field.optional() : field)
+                .toList();
+        return CitMediaFormatEngine.buildRecord(
+                new CardDef(table, serial, effectiveFields), values);
+    }
+
+    private static MediaRecord manualRecord(Map<String, String> s, String gui,
+                                            String table, String serial,
+                                            String prefix, List<FieldDef> fields) {
+        return manualRecord(s, gui, table, serial, prefix, fields,
+                Map.of(), Set.of(), Set.of());
+    }
+
+    /** 宣告鍵（必填 Y／N；是否須填由使用者宣告，系統不判斷門檻）。 */
+    private static boolean declaration(Map<String, String> s, String key) {
+        String value = required(s, key);
+        if (!Set.of("Y", "N").contains(value)) {
+            throw new BusinessException("補充輸入「" + key
+                    + "」須為 Y（應填）或 N（免填）");
+        }
+        return "Y".equals(value);
+    }
+
+    private static String seqValue(Map<String, String> s, String prefix, int seq) {
+        return optional(s, prefix + seq);
+    }
+
+    private static void requireSeq(Map<String, String> s, String prefix, int seq,
+                                   String label) {
+        if (seqValue(s, prefix, seq).isBlank()) {
+            throw new BusinessException("補充輸入缺少「" + prefix + seq + "」（"
+                    + label + "）");
+        }
+    }
+
+    private static void rejectSeq(Map<String, String> s, String prefix, int seq,
+                                  String label) {
+        if (!seqValue(s, prefix, seq).isBlank()) {
+            throw new BusinessException("補充輸入「" + prefix + seq + "」與"
+                    + label + "矛盾（此情形應免填），拒絕匯出");
+        }
+    }
+
+    /** 宣告免填時明細鍵矛盾拒絕（訊息只指鍵名，不回顯值）。 */
+    private static void rejectDetailKeys(Map<String, String> s, String regex,
+                                         String label) {
+        for (String key : s.keySet()) {
+            if (key.matches(regex)) {
+                throw new BusinessException(label + "，補充輸入「" + key
+                        + "」與之矛盾，拒絕匯出");
+            }
+        }
+    }
+
+    private static void rejectPrefixKeys(Map<String, String> s, String prefix,
+                                         String label) {
+        for (String key : s.keySet()) {
+            if (key.startsWith(prefix)) {
+                throw new BusinessException(label + "，補充輸入「" + key
+                        + "」與之矛盾，拒絕匯出");
+            }
+        }
+    }
+
+    /** 百分比欄上限檢核（推定口徑：比率 % 不得超過 100）。 */
+    private static void checkPercent(Map<String, String> s, String prefix, int seq,
+                                     String label) {
+        String value = seqValue(s, prefix, seq);
+        if (!value.isBlank() && !value.matches("-?\\d+(\\.\\d+)?")) {
+            throw new BusinessException("補充輸入「" + prefix + seq
+                    + "」須為數字（可含小數）");
+        }
+        if (!value.isBlank()
+                && new BigDecimal(value).compareTo(new BigDecimal("100")) > 0) {
+            throw new BusinessException(label + "序號 " + seq
+                    + " 比率（%）超過 100（推定口徑），拒絕匯出");
+        }
+    }
+
+    /**
+     * 09C 表三外籍專業人士費用明細（16 欄多筆，官方目錄 0001–9999）
+     * ＋09D 表四關係人揭露檢核（18 欄單筆，流水號固定 0001，
+     * 恆產出）。09C 是否須填由 {@code 表三填寫} 宣告；09D 序號
+     * 15（無關係人負債免填 B1）、16（無關係人及交易免填二／三）、
+     * 18（低稅負關係企業持股達 50% 或控制）官方必填，為 B 系列
+     * 宣告核心；其餘勾選官方可免填。外籍人士姓名／統一證號為
+     * 個資，錯誤不回顯。
+     */
+    private List<MediaRecord> buildForeignAndDisclosure(Map<String, String> s,
+                                                        String gui) {
+        List<MediaRecord> records = new ArrayList<>();
+        boolean fill09C = declaration(s, "表三填寫");
+        if (!fill09C) {
+            rejectDetailKeys(s, "外籍\\d+\\..+",
+                    "表三外籍專業人士費用明細 09C 宣告免填（表三填寫=N）");
+        } else {
+            java.util.TreeSet<Integer> indexes = detailIndexes(s, "外籍");
+            if (indexes.isEmpty()) {
+                throw new BusinessException("表三外籍專業人士費用明細 09C 宣告應填"
+                        + "（表三填寫=Y），須至少一筆明細（外籍1.4 等），拒絕匯出");
+            }
+            int order = 0;
+            for (int index : indexes) {
+                String serial = String.format("%04d", ++order);
+                records.add(manualRecord(s, gui, "09C", serial, "外籍" + index + ".",
+                        manualCardFields("09C", serial, false,
+                                "4,外籍人士姓名,NV,40,Y;5,統一證號,V,10,Y;"
+                                + "6,身分證號註記,V,1,Y+2+8;"
+                                + "7,本人眷屬來回旅費,N,14,YV;8,返國渡假旅費,N,14,YV;"
+                                + "9,搬家費,N,14,YV;10,水電瓦斯費,N,14,YV;"
+                                + "11,清潔費,N,14,YV;12,電話費,N,14,YV;"
+                                + "13,租金,N,14,YV;14,租賃物修繕費,N,14,YV;"
+                                + "15,子女獎學金,N,14,YV;16,備註,NV,50,N")));
+            }
+        }
+        records.add(manualRecord(s, gui, "09D", "0001", "表四.",
+                manualCardFields("09D", "0001", true,
+                        "4,一第1題銀行信用合作社等,V,1,N+Y+N;"
+                        + "5,一第2題結算申報符合規定,V,1,N+Y+N;"
+                        + "6,一2-1營業收入及非營業收入合計3千萬元以下,V,1,N+Y+N;"
+                        + "7,一2-2利息支出及關係人利息支出4百萬元以下,V,1,N+Y+N;"
+                        + "8,一2-2本年度列報利息支出合計數,N,14,N;"
+                        + "9,一2-3未減除利息支出前課稅所得為負數,V,1,N+Y+N;"
+                        + "10,二收入總額3千萬元以上且符合下列情形之一,V,1,N+Y+N;"
+                        + "11,二第1題境外有關係人,V,1,N+Y+N;"
+                        + "12,二第2題租稅優惠抵減合計超過50萬元,V,1,N+Y+N;"
+                        + "13,二第3題扣除前10年虧損超過2百萬元,V,1,N+Y+N;"
+                        + "14,二第4題收入總額3億元以上,V,1,N+Y+N;"
+                        + "15,無直接或間接對關係人之負債免填一及B1頁,V,1,Y+Y+N;"
+                        + "16,無關係人及關係人交易免填二三,V,1,Y+Y+N;"
+                        + "17,三會計年度結算前一次性移轉訂價調整,V,1,N+Y+N;"
+                        + "18,四低稅負關係企業持股合計達50%或具控制能力,V,1,Y+Y+N")));
+        if ("Y".equals(seqValue(s, "表四.", 16))
+                && "Y".equals(seqValue(s, "表四.", 18))) {
+            throw new BusinessException("表四序號 16=Y（無關係人及關係人交易）"
+                    + "與序號 18=Y（持有低稅負關係企業達 50% 或控制）矛盾"
+                    + "（推定口徑），拒絕匯出");
+        }
+        return records;
+    }
+
+    /**
+     * B1–B5 關係人／移轉訂價（B10 兩卡 17／48 欄、B20 三卡
+     * 26／10／11 欄、B30 一卡 43 欄、B40 兩卡 27／5 欄、B50
+     * 一卡 57 欄、B51 一卡 7 欄）。產出由 09D 序號 15／16 與
+     * 使用者宣告決定：15=Y 免填 B10、15=N 產出 B10（01 卡＋
+     * 02 卡至少一筆，推定口徑）；16=Y 免填 B20／B30／B40／
+     * B50／B51 且三宣告須為 N、16=N 產出 B20（01 卡恆產出，
+     * 02 卡依第 9 題、03 卡依表四序號 17）並依宣告產出 B30／
+     * B40／B50＋B51。B20 條件必填依官方附註：表四第二點
+     * （序號 10=Y）第 1–7 題須勾選、第 7 題（序號 19=Y）續填
+     * 第 8／9 題、表四第三點（序號 17=Y）填第 10 題組及 03 卡、
+     * 表四第四點（序號 18=Y）填第 2 題；第 10 題（序號 22=Y）
+     * 續填 10-1–10-3。B30 關係人項號（序號 4）依明細序號自動
+     * 帶入不得覆寫；B40 24 種交易類型（含合計）排列依官方
+     * 備註代號推定（1:a/b/c/d、2–5:a/b、6:a–h、7:a/b、9:a/b），
+     * 合計（9）金額依關係企業／以外分組加總衍生（推定口徑，
+     * 格式文件未列公式）、人工輸入拒絕，02 卡調整所得額／稅額
+     * 有鍵才產出（官方 0 至 1 筆）。B50 關係人項號須對應 B30
+     * 明細序號或 YY／ZZ 加總彙列（官方附註；B30 未宣告時不
+     * 驗證對應，推定口徑）；B50 金額合計與 B40 之勾稽格式文件
+     * 未明定，不做等額勾稽（已知限制）。B51 序號 5 官方列必填
+     * 與備註（序號 4=N 才填依據）不一致，以備註為準；序號 6=N
+     * 須填未備妥理由（官方備註）。關係人名稱／稅務識別碼為
+     * 識別資料，錯誤不回顯。
+     */
+    private List<MediaRecord> buildRelatedParty(Map<String, String> s, String gui) {
+        List<MediaRecord> records = new ArrayList<>();
+        boolean noDebt = "Y".equals(seqValue(s, "表四.", 15));
+        boolean noRelated = "Y".equals(seqValue(s, "表四.", 16));
+        boolean fillB30 = declaration(s, "關係人明細填寫");
+        boolean fillB40 = declaration(s, "關係人彙總填寫");
+        boolean fillB50 = declaration(s, "關係人交易明細填寫");
+        // B1 關係人負債及業主權益明細表 B10
+        if (noDebt) {
+            rejectPrefixKeys(s, "關係人負債.",
+                    "表四序號 15=Y（無關係人負債，免填 B1 頁）");
+            rejectDetailKeys(s, "關係人負債明細\\d+\\..+",
+                    "表四序號 15=Y（無關係人負債，免填 B1 頁）");
+        } else {
+            List<FieldDef> equity = new ArrayList<>(parseSpec(
+                    "4,第1題關係人負債佔業主權益比率超過3比1,V,1,Y+Y+N"));
+            String[] months = {"1月初", "1月底", "2月底", "3月底", "4月底", "5月底",
+                    "6月底", "7月底", "8月底", "9月底", "10月底", "11月底", "12月底"};
+            for (int i = 0; i < months.length; i++) {
+                equity.add(FieldDef.n(5 + i, "每月平均業主權益" + months[i],
+                        14, true, false));
+            }
+            records.add(manualRecord(s, gui, "B10", "0001", "關係人負債.",
+                    manualCardFields("B10", "0001", true, equity)));
+            java.util.TreeSet<Integer> indexes = detailIndexes(s, "關係人負債明細");
+            if (indexes.isEmpty()) {
+                throw new BusinessException("關係人負債明細表 B10 02 卡須至少一筆"
+                        + "（表四序號 15=N 應填 B1 頁，推定口徑），拒絕匯出");
+            }
+            List<FieldDef> debtBody = concatFields(
+                    parseSpec("4,關係人中文名稱,NV,30,Y;5,關係人英文名稱,V,200,Y;"
+                            + "6,稅務識別碼或其他識別碼,V,30,Y;"
+                            + "7,國家或地區,NV,30,Y;8,國家代碼,V,2,Y"),
+                    relationFields(9));
+            for (int i = 0; i < months.length; i++) {
+                debtBody.add(FieldDef.n(34 + i, "每月平均之負債" + months[i],
+                        14, true, false));
+            }
+            debtBody.addAll(parseSpec(
+                    "47,本年度各關係人之利息支出,N,14,Y;"
+                    + "48,免列入計算公式之關係人負債,N,14,Y"));
+            int order = 1;
+            for (int index : indexes) {
+                String serial = String.format("%04d", ++order);
+                records.add(manualRecord(s, gui, "B10", serial,
+                        "關係人負債明細" + index + ".",
+                        manualCardFields("B10", serial, false, debtBody)));
+            }
+        }
+        if (noRelated) {
+            if (fillB30 || fillB40 || fillB50) {
+                throw new BusinessException("表四序號 16=Y（無關係人及關係人交易，"
+                        + "免填二／三），關係人明細／彙總／交易明細宣告須為 N，"
+                        + "拒絕匯出");
+            }
+            rejectPrefixKeys(s, "關係人基本.",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectDetailKeys(s, "關係人基本細項\\d+\\..+",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectDetailKeys(s, "一次性調整\\d+\\..+",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectDetailKeys(s, "關係人\\d+\\..+",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectDetailKeys(s, "關係人彙總\\d+\\..+",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectPrefixKeys(s, "關係人彙總調整.",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectDetailKeys(s, "關係人交易\\d+\\..+",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            rejectPrefixKeys(s, "交易表頭.",
+                    "表四序號 16=Y（無關係人及關係人交易）");
+            return records;
+        }
+        // B2 關係人基本資料及結構圖 B20
+        String prefixB20 = "關係人基本.";
+        Set<Integer> requiredB20 = new java.util.HashSet<>();
+        if ("Y".equals(seqValue(s, "表四.", 10))) {
+            requiredB20.addAll(List.of(4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 19));
+        }
+        if ("Y".equals(seqValue(s, "表四.", 17))) {
+            requiredB20.addAll(List.of(22, 23, 24, 25));
+        }
+        if ("Y".equals(seqValue(s, "表四.", 18))) {
+            requiredB20.add(9);
+        }
+        if ("Y".equals(seqValue(s, prefixB20, 19))) {
+            requiredB20.addAll(List.of(20, 21));
+        }
+        if ("Y".equals(seqValue(s, prefixB20, 22))) {
+            requiredB20.addAll(List.of(23, 24, 25));
+        }
+        boolean apaDetail = List.of(15, 16, 17, 18).stream()
+                .anyMatch(seq -> !seqValue(s, prefixB20, seq).isBlank());
+        if (apaDetail || "Y".equals(seqValue(s, prefixB20, 14))) {
+            requiredB20.addAll(List.of(15, 16, 17, 18));
+        }
+        if ("N".equals(seqValue(s, prefixB20, 14))) {
+            for (int seq = 15; seq <= 18; seq++) {
+                rejectSeq(s, prefixB20, seq,
+                        "未於我國以外簽訂預先定價協議（序號 14=N）");
+            }
+        }
+        records.add(manualRecord(s, gui, "B20", "0001", prefixB20,
+                manualCardFields("B20", "0001", true,
+                        "4,1是否符合揭露標準第二點規定,V,1,N+Y+N;"
+                        + "5,1-1與同一關係企業全年交易總額1千2百萬元以上,V,1,N+Y+N;"
+                        + "6,1-2與所有關係企業全年交易總額5千萬元以上,V,1,N+Y+N;"
+                        + "7,1-3與同一關係企業以外關係人全年交易總額6百萬元以上,V,1,N+Y+N;"
+                        + "8,1-4與所有關係企業以外關係人全年交易總額2千5百萬元以上,V,1,N+Y+N;"
+                        + "9,2持有受控外國企業,V,1,N+Y+N;"
+                        + "10,依所得稅法43條之3認列CFC投資收益金額,N,14,N;"
+                        + "11,3境外有關係人,V,1,N+Y+N;"
+                        + "12,4金融控股公司法公司或其子公司,V,1,N+Y+N;"
+                        + "13,5企業併購法公司或其子公司,V,1,N+Y+N;"
+                        + "14,6我國以外國家或地區簽訂預先定價協議,V,1,N+Y+N;"
+                        + "15,6a簽署國家代碼,V,2,N;16,6b簽署年度,D,3,N;"
+                        + "17,6c適用期間起年,D,3,N;18,6c適用期間迄年,D,3,N;"
+                        + "19,7相互間交易符合規定情形,V,1,N+Y+N;"
+                        + "20,8符合免備妥文據規定,V,1,N+Y+N;"
+                        + "21,9申請確認無實質控制或從屬關係,V,1,N+Y+N;"
+                        + "22,10符合台財稅字第10804629000號令規定,V,1,N+Y+N;"
+                        + "23,10-1參與人協議調整價款已計入帳載數,V,1,N+Y+N;"
+                        + "24,10-2其他參與人同時相對應調整,V,1,N+Y+N;"
+                        + "25,10-3已繳納相關稅捐費,V,1,N+Y+N;"
+                        + "26,第二部分採附件申報,V,1,N+Y+N"),
+                Map.of(), Set.of(), requiredB20));
+        java.util.TreeSet<Integer> detail02 = detailIndexes(s, "關係人基本細項");
+        if ("Y".equals(seqValue(s, prefixB20, 21))) {
+            if (detail02.isEmpty() || detail02.size() > 3) {
+                throw new BusinessException("關係人基本資料 B20 02 卡（第 9 題細項）"
+                        + "須 1 至 3 筆（官方附註），拒絕匯出");
+            }
+        } else if (!detail02.isEmpty()) {
+            throw new BusinessException("關係人基本資料 B20 第 9 題（序號 21）非 Y，"
+                    + "02 卡細項鍵與之矛盾，拒絕匯出");
+        }
+        int order02 = 1;
+        for (int index : detail02) {
+            String serial = String.format("%04d", ++order02);
+            records.add(manualRecord(s, gui, "B20", serial,
+                    "關係人基本細項" + index + ".",
+                    manualCardFields("B20", serial, false,
+                            "4,第9題勾選項目,V,2,Y+01+02+03;"
+                            + "5,交易對象名稱,NV,50,Y;6,統一編號,V,10,Y;"
+                            + "7,申請日期,D,7,Y;8,申請文號,NV,30,Y;"
+                            + "9,核准日期,D,7,Y;10,核准文號,NV,30,Y")));
+        }
+        java.util.TreeSet<Integer> detail03 = detailIndexes(s, "一次性調整");
+        if ("Y".equals(seqValue(s, "表四.", 17)) && detail03.isEmpty()) {
+            throw new BusinessException("表四序號 17=Y（一次性移轉訂價調整），"
+                    + "關係人基本資料 B20 03 卡明細須至少一筆（官方附註），"
+                    + "拒絕匯出");
+        }
+        if ("N".equals(seqValue(s, "表四.", 17)) && !detail03.isEmpty()) {
+            throw new BusinessException("表四序號 17=N（未進行一次性移轉訂價調整），"
+                    + "B20 03 卡明細鍵與之矛盾，拒絕匯出");
+        }
+        int order03 = 4;
+        for (int index : detail03) {
+            String serial = String.format("%04d", ++order03);
+            records.add(manualRecord(s, gui, "B20", serial,
+                    "一次性調整" + index + ".",
+                    manualCardFields("B20", serial, false,
+                            "4,受控交易參與人中文名稱,NV,30,N;"
+                            + "5,受控交易參與人英文名稱,V,200,N;"
+                            + "6,交易類型,NV,30,Y;7,調整前交易價格,N,14,Y;"
+                            + "8,調整後交易價格,N,14,Y;9,調整總額,N,14,Y;"
+                            + "10,調整之會計項目,NV,50,Y;"
+                            + "11,交易價格變動理由,NV,300,N")));
+        }
+        // B3 關係人明細表 B30
+        java.util.TreeSet<Integer> relatedIndexes = new java.util.TreeSet<>();
+        if (!fillB30) {
+            rejectDetailKeys(s, "關係人\\d+\\..+",
+                    "關係人明細表 B30 宣告免填（關係人明細填寫=N）");
+        } else {
+            relatedIndexes = detailIndexes(s, "關係人");
+            if (relatedIndexes.isEmpty()) {
+                throw new BusinessException("關係人明細表 B30 宣告應填"
+                        + "（關係人明細填寫=Y），須至少一筆明細（關係人1.5 等），"
+                        + "拒絕匯出");
+            }
+            List<FieldDef> body = concatFields(
+                    parseSpec("4,關係人項號,V,4,Y;"
+                            + "5,關係人中文名稱,NV,30,Y;6,關係人英文名稱,V,200,Y;"
+                            + "7,稅務識別碼或其他識別碼,V,30,Y;"
+                            + "8,國家或地區,NV,30,Y;9,國家代碼,V,2,Y;"
+                            + "10,主要營業項目,NV,30,Y;"
+                            + "11,直接最高持股股數,N,14,Y;"
+                            + "12,直接最高出資額,N,14,Y;"
+                            + "13,直接或間接最高持股或出資額比率,N,3.2,Y;"
+                            + "14,期末原始投資成本,N,14,Y;"
+                            + "15,期末帳面金額,N,14,YV;"
+                            + "16,低稅負區直接或間接持有比率,N,3.2,N"),
+                    relationFields(17),
+                    parseSpec("42,屬受控外國企業,V,1,Y+Y+N;"
+                            + "43,屬跨國企業集團成員,V,1,Y+Y+N"));
+            int order = 0;
+            for (int index : relatedIndexes) {
+                String serial = String.format("%04d", ++order);
+                String prefix = "關係人" + index + ".";
+                checkPercent(s, prefix, 13, "關係人明細表 B30 ");
+                checkPercent(s, prefix, 16, "關係人明細表 B30 ");
+                records.add(manualRecord(s, gui, "B30", serial, prefix,
+                        manualCardFields("B30", serial, false, body),
+                        Map.of(4, String.format("%04d", index)),
+                        Set.of(), Set.of()));
+            }
+        }
+        // B4 關係人交易彙總表 B40
+        if (!fillB40) {
+            rejectDetailKeys(s, "關係人彙總\\d+\\..+",
+                    "關係人交易彙總表 B40 宣告免填（關係人彙總填寫=N）");
+            rejectPrefixKeys(s, "關係人彙總調整.",
+                    "關係人交易彙總表 B40 宣告免填（關係人彙總填寫=N）");
+        } else {
+            records.addAll(buildRelatedSummary(s, gui));
+        }
+        // B5 關係人交易明細表 B50／B51
+        if (!fillB50) {
+            rejectDetailKeys(s, "關係人交易\\d+\\..+",
+                    "關係人交易明細表 B50 宣告免填（關係人交易明細填寫=N）");
+            rejectPrefixKeys(s, "交易表頭.",
+                    "關係人交易明細表 B50 宣告免填（關係人交易明細填寫=N）");
+        } else {
+            java.util.TreeSet<Integer> indexes = detailIndexes(s, "關係人交易");
+            if (indexes.isEmpty()) {
+                throw new BusinessException("關係人交易明細表 B50 宣告應填"
+                        + "（關係人交易明細填寫=Y），須至少一筆明細"
+                        + "（關係人交易1.4 等），拒絕匯出");
+            }
+            int order = 0;
+            for (int index : indexes) {
+                String serial = String.format("%04d", ++order);
+                String prefix = "關係人交易" + index + ".";
+                String item = seqValue(s, prefix, 4);
+                if (!item.matches("\\d{4}|YY|ZZ") || "0000".equals(item)) {
+                    throw new BusinessException("補充輸入「" + prefix
+                            + "4」關係人項號須為 0001–9999 或 YY／ZZ（官方備註）");
+                }
+                if (fillB30 && item.matches("\\d{4}")
+                        && !relatedIndexes.contains(Integer.parseInt(item))) {
+                    throw new BusinessException("關係人交易明細表 B50 明細序號 "
+                            + index + " 關係人項號未對應 B30 明細，拒絕匯出");
+                }
+                records.add(manualRecord(s, gui, "B50", serial, prefix,
+                        manualCardFields("B50", serial, false, relatedDetailSpec())));
+            }
+            String headerPrefix = "交易表頭.";
+            Set<Integer> optional = new java.util.HashSet<>();
+            Set<Integer> requiredSeqs = new java.util.HashSet<>();
+            if ("Y".equals(seqValue(s, headerPrefix, 4))) {
+                optional.add(5);
+                rejectSeq(s, headerPrefix, 5,
+                        "應備妥移轉訂價報告（序號 4=Y）");
+            }
+            if ("N".equals(seqValue(s, headerPrefix, 6))) {
+                requiredSeqs.add(7);
+            } else if ("Y".equals(seqValue(s, headerPrefix, 6))) {
+                rejectSeq(s, headerPrefix, 7,
+                        "已備妥移轉訂價報告（序號 6=Y）");
+            }
+            records.add(manualRecord(s, gui, "B51", "0001", headerPrefix,
+                    manualCardFields("B51", "0001", true,
+                            "4,是否屬應備妥移轉訂價報告之營利事業,V,1,Y+Y+N;"
+                            + "5,不需移轉訂價報告之依據,V,1,Y+1+2+3;"
+                            + "6,屬應備妥者是否已備妥移轉訂價報告,V,1,Y+Y+N;"
+                            + "7,未備妥之理由,NV,30,N"),
+                    Map.of(), optional, requiredSeqs));
+        }
+        return records;
+    }
+
+    /** B50 01 卡欄位規格（57 欄；文據代號 A–D 官方備註）。 */
+    private static String relatedDetailSpec() {
+        StringBuilder spec = new StringBuilder(
+                "4,關係人項號,V,4,Y;5,未能取得關係人損益資料,V,1,Y+Y+N;"
+                + "6,會計年度起日,D,7,Y;7,會計年度迄日,D,7,Y;"
+                + "8,營業收入淨額,N,14,YV;9,營業毛利,N,14,YV;"
+                + "10,營業淨利,N,14,YV;11,非營業收益,N,14,YV;"
+                + "12,非營業損失,N,14,YV;13,稅前淨利,N,14,YV;"
+                + "14,所得稅費用,N,14,YV;");
+        String[] groups = {"有形資產移轉銷貨收入", "有形資產移轉其他收入",
+                "有形資產移轉進貨支出", "有形資產移轉其他支出"};
+        int seq = 15;
+        for (String group : groups) {
+            spec.append(seq++).append(',').append(group)
+                    .append("實際交易金額,N,14,YV;");
+            spec.append(seq++).append(',').append(group)
+                    .append("結算申報交易金額,N,14,YV;");
+        }
+        spec.append("23,是否已備妥移轉訂價文據有形資產移轉,V,1,Y+A+B+C+D;");
+        String[] pairs = {"有形資產使用收入", "有形資產使用支出",
+                "無形資產移轉收入", "無形資產移轉支出",
+                "無形資產使用收入", "無形資產使用支出",
+                "服務提供收入", "服務提供支出"};
+        seq = 24;
+        String[] docLabels = {"有形資產使用", "無形資產移轉", "無形資產使用", "服務提供"};
+        for (int g = 0; g < 4; g++) {
+            for (int p = 0; p < 2; p++) {
+                String group = pairs[g * 2 + p];
+                spec.append(seq++).append(',').append(group)
+                        .append("實際交易金額,N,14,YV;");
+                spec.append(seq++).append(',').append(group)
+                        .append("結算申報交易金額,N,14,YV;");
+            }
+            spec.append(seq++).append(",是否已備妥移轉訂價文據")
+                    .append(docLabels[g]).append(",V,1,Y+A+B+C+D;");
+        }
+        String[] funds = {"資金提供金額", "利息收入", "資金使用金額", "利息支出"};
+        for (String group : funds) {
+            spec.append(seq++).append(',').append(group)
+                    .append("實際交易金額,N,14,YV;");
+            spec.append(seq++).append(',').append(group)
+                    .append("結算申報交易金額,N,14,YV;");
+        }
+        spec.append(seq++).append(",是否已備妥移轉訂價文據資金使用,V,1,Y+A+B+C+D;");
+        spec.append("53,其他收入實際交易金額,N,14,YV;"
+                + "54,其他收入結算申報交易金額,N,14,YV;"
+                + "55,其他支出實際交易金額,N,14,YV;"
+                + "56,其他支出結算申報交易金額,N,14,YV;"
+                + "57,是否已備妥移轉訂價文據其他,V,1,Y+A+B+C+D");
+        return spec.toString();
+    }
+
+    /** B40 01 卡 6 筆（24 種交易類型）＋02 卡調整（有鍵才產出）。 */
+    private List<MediaRecord> buildRelatedSummary(Map<String, String> s, String gui) {
+        // 交易類型／對象註記／屬關係企業（官方備註代號；排列推定）
+        String[][] entries = {
+                {"1", "a", "Y"}, {"1", "b", "N"}, {"1", "c", "Y"}, {"1", "d", "N"},
+                {"2", "a", "Y"}, {"2", "b", "N"}, {"3", "a", "Y"}, {"3", "b", "N"},
+                {"4", "a", "Y"}, {"4", "b", "N"}, {"5", "a", "Y"}, {"5", "b", "N"},
+                {"6", "a", "Y"}, {"6", "b", "Y"}, {"6", "c", "Y"}, {"6", "d", "Y"},
+                {"6", "e", "N"}, {"6", "f", "N"}, {"6", "g", "N"}, {"6", "h", "N"},
+                {"7", "a", "Y"}, {"7", "b", "N"}, {"9", "a", "Y"}, {"9", "b", "N"}};
+        long[][] totals = new long[2][4];
+        for (int e = 0; e < 22; e++) {
+            int record = e / 4 + 1;
+            int base = 4 + (e % 4) * 6;
+            String prefix = "關係人彙總" + record + ".";
+            int group = "Y".equals(entries[e][2]) ? 0 : 1;
+            for (int c = 0; c < 4; c++) {
+                requireSeq(s, prefix, base + 2 + c,
+                        "關係人交易彙總表 B40 實際／結算申報交易金額必要欄位");
+                totals[group][c] += requiredAmount(s, prefix + (base + 2 + c));
+            }
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        for (int record = 1; record <= 6; record++) {
+            String serial = String.format("%04d", record);
+            StringBuilder spec = new StringBuilder();
+            Map<Integer, String> derived = new LinkedHashMap<>();
+            for (int slot = 0; slot < 4; slot++) {
+                int e = (record - 1) * 4 + slot;
+                int base = 4 + slot * 6;
+                spec.append(base).append(",交易類型代號,V,1,Y;")
+                        .append(base + 1).append(",交易對象註記,V,1,Y;")
+                        .append(base + 2).append(",實際交易收入,N,14,YV;")
+                        .append(base + 3).append(",實際交易支出,N,14,YV;")
+                        .append(base + 4).append(",結算申報收入,N,14,YV;")
+                        .append(base + 5).append(",結算申報支出,N,14,YV;");
+                derived.put(base, entries[e][0]);
+                derived.put(base + 1, entries[e][1]);
+                if (e >= 22) {
+                    int group = e - 22;
+                    for (int c = 0; c < 4; c++) {
+                        derived.put(base + 2 + c, String.valueOf(totals[group][c]));
+                    }
+                }
+            }
+            records.add(manualRecord(s, gui, "B40", serial,
+                    "關係人彙總" + record + ".",
+                    manualCardFields("B40", serial, false, spec.toString()),
+                    derived, Set.of(), Set.of()));
+        }
+        for (int record : detailIndexes(s, "關係人彙總")) {
+            if (record < 1 || record > 6) {
+                throw new BusinessException("補充輸入關係人彙總明細序號 " + record
+                        + " 不在 B40 01 卡 1–6 筆內，拒絕匯出");
+            }
+        }
+        boolean adjustment = s.keySet().stream()
+                .anyMatch(key -> key.startsWith("關係人彙總調整."));
+        if (adjustment) {
+            records.add(manualRecord(s, gui, "B40", "0007", "關係人彙總調整.",
+                    manualCardFields("B40", "0007", true,
+                            "4,調整所得額,N,14,Y;5,調整稅額,N,14,Y")));
+        }
+        return records;
+    }
+
+    /**
+     * B6 跨國企業集團揭露（B60 兩卡 10／7 欄、B61 兩卡 26／7 欄）
+     * ＋B7 受控外國企業 CFC（B70 兩卡 37／4 欄、B71 一卡 10 欄、
+     * B72 一卡 6 欄、B73 一卡 16 欄）。B6 是否須填由
+     * {@code 跨國揭露填寫} 宣告（不判斷集團主檔／國別報告門檻；
+     * 國別報告書本身不在範圍，B61 僅本稅檔內揭露卡）；宣告應填
+     * 時 B60 0000 與 B61 0000 各產出一筆，成員明細依官方附註
+     * 條件（B60 序號 10=Y、B61 序號 22=Y）產出。B60 序號 5／6
+     * 官方列必填與備註條件不一致，以備註為準。001 跨國企業集團
+     * 成員註記為 N 而宣告應填 B6 者矛盾拒絕（推定口徑）。B7 由
+     * 09D 序號 18 決定：N 免填且明細鍵矛盾拒絕、Y 產出 B70
+     * 明細至少一筆＋0000 合計卡（官方目錄序在明細之後），
+     * B71／B72／B73 有明細才產出（是否須填由使用者以明細鍵
+     * 宣告，不判斷實質營運／虧損扣除適用性）。B70 條件必填依
+     * 官方備註語意（備註所指序號與欄位位置差一，以欄位名稱
+     * 為準並揭露：固定營業場所地址依序號 6、僱用人數依序號 8、
+     * 所得占比依序號 10、申請狀態依序號 14、FVPL 欄依序號 29）。
+     * B70 合計卡 B11 合計數之 B11 欄公式不在格式文件內，人工
+     * 輸入不衍生、不與明細勾稽（已知限制）；CFC 歸課所得與
+     * 010／B20 序號 10 之勾稽格式文件未明定，不做等額勾稽
+     * （已知限制）。B71 申報／核定盈餘與虧損擇一（官方備註）；
+     * 年度不可填欄依官方備註以課稅年度判斷。成員名稱／稅務
+     * 識別碼為識別資料，錯誤不回顯。
+     */
+    private List<MediaRecord> buildMultinationalAndCfc(Map<String, String> s,
+                                                       String gui, int rocYear) {
+        List<MediaRecord> records = new ArrayList<>();
+        boolean fillB6 = declaration(s, "跨國揭露填寫");
+        if (!fillB6) {
+            rejectPrefixKeys(s, "集團主檔.",
+                    "跨國企業集團揭露 B6 宣告免填（跨國揭露填寫=N）");
+            rejectDetailKeys(s, "集團成員\\d+\\..+",
+                    "跨國企業集團揭露 B6 宣告免填（跨國揭露填寫=N）");
+            rejectPrefixKeys(s, "國別揭露.",
+                    "跨國企業集團揭露 B6 宣告免填（跨國揭露填寫=N）");
+            rejectDetailKeys(s, "國別成員\\d+\\..+",
+                    "跨國企業集團揭露 B6 宣告免填（跨國揭露填寫=N）");
+        } else {
+            if ("N".equals(optional(s, "跨國集團成員"))) {
+                throw new BusinessException("基本資料跨國企業集團成員註記為 N，"
+                        + "與跨國揭露填寫=Y 矛盾（推定口徑），拒絕匯出");
+            }
+            String master = "集團主檔.";
+            Set<Integer> optional60 = new java.util.HashSet<>();
+            Set<Integer> required60 = new java.util.HashSet<>();
+            if ("Y".equals(seqValue(s, master, 4))) {
+                required60.add(5);
+                if ("1".equals(seqValue(s, master, 5))) {
+                    required60.add(6);
+                    rejectSeq(s, master, 7, "符合1-1（序號 5=1）");
+                    rejectSeq(s, master, 8, "符合1-1（序號 5=1）");
+                    if ("2".equals(seqValue(s, master, 6))) {
+                        required60.add(9);
+                    } else {
+                        rejectSeq(s, master, 9, "符合1-1-1（序號 6 非 2）");
+                    }
+                } else if ("2".equals(seqValue(s, master, 5))) {
+                    required60.addAll(List.of(7, 8));
+                    rejectSeq(s, master, 6, "符合1-2（序號 5=2）");
+                    rejectSeq(s, master, 9, "符合1-2（序號 5=2）");
+                }
+            } else if ("N".equals(seqValue(s, master, 4))) {
+                for (int seq = 5; seq <= 9; seq++) {
+                    rejectSeq(s, master, seq, "非應送交集團主檔報告者（序號 4=N）");
+                }
+            }
+            optional60.addAll(List.of(5, 6));
+            records.add(manualRecord(s, gui, "B60", "0000", master,
+                    manualCardFields("B60", "0000", true,
+                            "4,是否屬應送交集團主檔報告者,V,1,Y+Y+N;"
+                            + "5,符合1-1或1-2,V,1,Y+1+2;"
+                            + "6,符合1-1-1或1-1-2,V,1,Y+1+2;"
+                            + "7,1-2成員名稱,NV,30,N;8,1-2統一編號,V,8,N;"
+                            + "9,1-1-2理由,NV,30,N;"
+                            + "10,其他成員依居住地規定是否應備妥或送交集團主檔報告,"
+                            + "V,1,N+Y+N"),
+                    Map.of(), optional60, required60));
+            java.util.TreeSet<Integer> masterMembers = detailIndexes(s, "集團成員");
+            if ("Y".equals(seqValue(s, master, 10)) && masterMembers.isEmpty()) {
+                throw new BusinessException("集團主檔報告 B60 序號 10=Y，02 卡成員"
+                        + "明細須至少一筆（官方附註），拒絕匯出");
+            }
+            if (!"Y".equals(seqValue(s, master, 10)) && !masterMembers.isEmpty()) {
+                throw new BusinessException("集團主檔報告 B60 序號 10 非 Y，02 卡"
+                        + "成員明細鍵與之矛盾，拒絕匯出");
+            }
+            int order = 0;
+            for (int index : masterMembers) {
+                String serial = String.format("%04d", ++order);
+                records.add(manualRecord(s, gui, "B60", serial,
+                        "集團成員" + index + ".",
+                        manualCardFields("B60", serial, false,
+                                "4,成員名稱,NV,30,N;5,居住地國或地區名稱,NV,13,N;"
+                                + "6,國家代碼,V,2,N;7,稅務識別碼或其他識別碼,V,30,N")));
+            }
+            String country = "國別揭露.";
+            Set<Integer> required61 = new java.util.HashSet<>();
+            if ("Y".equals(seqValue(s, country, 18))) {
+                required61.addAll(List.of(19, 22));
+                for (int seq = 23; seq <= 26; seq++) {
+                    rejectSeq(s, country, seq, "免送交國別報告（序號 18=Y）");
+                }
+                if (Set.of("2", "3").contains(seqValue(s, country, 19))) {
+                    required61.addAll(List.of(20, 21));
+                } else {
+                    rejectSeq(s, country, 20, "序號 19 非 2／3");
+                    rejectSeq(s, country, 21, "序號 19 非 2／3");
+                }
+            } else if ("N".equals(seqValue(s, country, 18))) {
+                required61.addAll(List.of(23, 24));
+                for (int seq = 19; seq <= 22; seq++) {
+                    rejectSeq(s, country, seq, "非免送交國別報告（序號 18=N）");
+                }
+                if ("1".equals(seqValue(s, country, 23))
+                        && !Set.of("1", "2", "3")
+                                .contains(seqValue(s, country, 24))) {
+                    throw new BusinessException("國別報告揭露 B61 序號 23=1 時序號 24"
+                            + " 須為 1／2／3（官方備註）");
+                }
+                if ("2".equals(seqValue(s, country, 23))
+                        && "4".equals(seqValue(s, country, 24))) {
+                    required61.addAll(List.of(25, 26));
+                } else {
+                    rejectSeq(s, country, 25, "非2-2-4（序號 23／24）");
+                    rejectSeq(s, country, 26, "非2-2-4（序號 23／24）");
+                }
+            }
+            records.add(manualRecord(s, gui, "B61", "0000", country,
+                    manualCardFields("B61", "0000", true,
+                            "4,前一年度合併收入幣別,V,3,N;"
+                            + "5,前一年度合併收入總額,N,16,N;"
+                            + "6,最終母公司名稱,NV,30,N;"
+                            + "7,最終母公司稅務識別碼或其他識別碼,V,30,N;"
+                            + "8,最終母公司居住地國或地區,NV,13,N;"
+                            + "9,最終母公司國家代碼,V,2,N;"
+                            + "10,最終母公司會計年度期間起,D,7,N;"
+                            + "11,最終母公司會計年度期間迄,D,7,N;"
+                            + "12,代理母公司送交成員名稱,NV,30,N;"
+                            + "13,代理母公司稅務識別碼或其他識別碼,V,30,N;"
+                            + "14,代理母公司居住地國或地區,NV,13,N;"
+                            + "15,代理母公司國家代碼,V,2,N;"
+                            + "16,代理母公司會計年度期間起,D,7,N;"
+                            + "17,代理母公司會計年度期間迄,D,7,N;"
+                            + "18,是否符合免送交國別報告規定,V,1,Y+Y+N;"
+                            + "19,符合1-1或1-2-1或1-2-2-1或1-2-2-2或1-2-3,"
+                            + "V,1,N+1+2+3+4+5;"
+                            + "20,前一年度合併收入總額幣別,V,3,N;"
+                            + "21,前一年度合併收入總額,N,16,N;"
+                            + "22,集團依其他成員居住地規定是否應送交國別報告,"
+                            + "V,1,N+Y+N;"
+                            + "23,符合2-1或2-2,V,1,N+1+2;"
+                            + "24,符合2-1細項或2-2細項,V,1,N+1+2+3+4;"
+                            + "25,2-2-4成員名稱,NV,30,N;26,2-2-4統一編號,V,8,N"),
+                    Map.of(), Set.of(), required61));
+            java.util.TreeSet<Integer> countryMembers = detailIndexes(s, "國別成員");
+            if ("Y".equals(seqValue(s, country, 22)) && countryMembers.isEmpty()) {
+                throw new BusinessException("國別報告揭露 B61 序號 22=Y，04 卡成員"
+                        + "明細須至少一筆（官方附註），拒絕匯出");
+            }
+            if (!"Y".equals(seqValue(s, country, 22)) && !countryMembers.isEmpty()) {
+                throw new BusinessException("國別報告揭露 B61 序號 22 非 Y，04 卡"
+                        + "成員明細鍵與之矛盾，拒絕匯出");
+            }
+            order = 0;
+            for (int index : countryMembers) {
+                String serial = String.format("%04d", ++order);
+                records.add(manualRecord(s, gui, "B61", serial,
+                        "國別成員" + index + ".",
+                        manualCardFields("B61", serial, false,
+                                "4,成員名稱,NV,30,N;5,居住地國或地區名稱,NV,13,N;"
+                                + "6,國家代碼,V,2,N;7,稅務識別碼或其他識別碼,V,30,N")));
+            }
+        }
+        // B7 受控外國企業 CFC B70–B73
+        boolean fillCfc = "Y".equals(seqValue(s, "表四.", 18));
+        if (!fillCfc) {
+            rejectDetailKeys(s, "CFC\\d+\\..+",
+                    "表四序號 18=N（未持有低稅負關係企業達 50% 或控制）");
+            rejectPrefixKeys(s, "CFC合計.",
+                    "表四序號 18=N（未持有低稅負關係企業達 50% 或控制）");
+            rejectDetailKeys(s, "CFC虧損\\d+\\..+",
+                    "表四序號 18=N（未持有低稅負關係企業達 50% 或控制）");
+            rejectDetailKeys(s, "CFC獲配\\d+\\..+",
+                    "表四序號 18=N（未持有低稅負關係企業達 50% 或控制）");
+            rejectDetailKeys(s, "CFC收益\\d+\\..+",
+                    "表四序號 18=N（未持有低稅負關係企業達 50% 或控制）");
+            return records;
+        }
+        java.util.TreeSet<Integer> cfcIndexes = detailIndexes(s, "CFC");
+        if (cfcIndexes.isEmpty()) {
+            throw new BusinessException("受控外國企業 CFC 明細表 B70 須至少一筆"
+                    + "（表四序號 18=Y，CFC1.4 等），拒絕匯出");
+        }
+        Set<String> cfcItems = new java.util.HashSet<>();
+        int order = 0;
+        for (int index : cfcIndexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "CFC" + index + ".";
+            String item = seqValue(s, prefix, 4);
+            if (!item.matches("\\d{4}") || "0000".equals(item)) {
+                throw new BusinessException("補充輸入「" + prefix
+                        + "4」關係人項號須為 0001–9999（對應 B3 頁序號 4）");
+            }
+            if ("Y".equals(optional(s, "關係人明細填寫"))
+                    && !detailIndexes(s, "關係人")
+                            .contains(Integer.parseInt(item))) {
+                throw new BusinessException("受控外國企業 CFC 明細表 B70 明細序號 "
+                        + index + " 關係人項號未對應 B30 明細，拒絕匯出");
+            }
+            cfcItems.add(item);
+            Set<Integer> requiredSeqs = new java.util.HashSet<>();
+            conditionalPair(s, prefix, 6, 7, requiredSeqs);
+            conditionalPair(s, prefix, 8, 9, requiredSeqs);
+            conditionalPair(s, prefix, 10, 11, requiredSeqs);
+            if ("Y".equals(seqValue(s, prefix, 14))) {
+                requiredSeqs.add(15);
+                if ("1".equals(seqValue(s, prefix, 15))) {
+                    requiredSeqs.addAll(List.of(16, 17, 18, 19));
+                    rejectSeq(s, prefix, 20, "申請狀態為已申請（序號 15=1）");
+                } else if ("2".equals(seqValue(s, prefix, 15))) {
+                    requiredSeqs.add(20);
+                    for (int seq = 16; seq <= 19; seq++) {
+                        rejectSeq(s, prefix, seq, "併同申報申請延期（序號 15=2）");
+                    }
+                }
+            } else if ("N".equals(seqValue(s, prefix, 14))) {
+                for (int seq = 15; seq <= 20; seq++) {
+                    rejectSeq(s, prefix, seq, "未申請延期提示文據（序號 14=N）");
+                }
+            }
+            if ("Y".equals(seqValue(s, prefix, 29))) {
+                requiredSeqs.addAll(List.of(30, 31, 32));
+            } else {
+                for (int seq = 30; seq <= 32; seq++) {
+                    rejectSeq(s, prefix, seq, "未選擇 FVPL 評價損益遞延（序號 29 非 Y）");
+                }
+            }
+            checkPercent(s, prefix, 11, "受控外國企業 CFC 明細表 B70 ");
+            checkPercent(s, prefix, 37, "受控外國企業 CFC 明細表 B70 ");
+            boolean allYes = "Y".equals(seqValue(s, prefix, 6))
+                    && "Y".equals(seqValue(s, prefix, 8))
+                    && "Y".equals(seqValue(s, prefix, 10));
+            if (!seqValue(s, prefix, 21).equals(allYes ? "2" : "1")) {
+                throw new BusinessException("受控外國企業 CFC 明細表 B70 明細"
+                        + "序號 " + index + " 第 A5–A7 欄勾選狀態（序號 21）"
+                        + "與序號 6／8／10 不一致（官方備註），拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "B70", serial, prefix,
+                    manualCardFields("B70", serial, false, cfcSpec()),
+                    Map.of(), Set.of(), requiredSeqs));
+        }
+        records.add(manualRecord(s, gui, "B70", "0000", "CFC合計.",
+                manualCardFields("B70", "0000", true,
+                        "4,不符合實質營運活動要件各CFC第B11欄合計數,N,14,YV")));
+        // B71 前十年虧損扣除表
+        order = 0;
+        for (int index : detailIndexes(s, "CFC虧損")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "CFC虧損" + index + ".";
+            requireCfcItem(s, prefix, cfcItems, "B71");
+            boolean hasProfit = !seqValue(s, prefix, 6).isBlank();
+            boolean hasLoss = !seqValue(s, prefix, 7).isBlank();
+            if (hasProfit == hasLoss) {
+                throw new BusinessException("CFC 前十年虧損扣除表 B71 明細序號 "
+                        + index + " 申報／核定盈餘（序號 6）與虧損（序號 7）"
+                        + "須擇一填寫（官方備註），拒絕匯出");
+            }
+            int year = cfcYear(s, prefix, rocYear, "B71");
+            if (year >= rocYear - 1) {
+                rejectSeq(s, prefix, 8, "本年度與前一年度（序號 8 官方備註不可填寫）");
+            }
+            if (year == rocYear) {
+                rejectSeq(s, prefix, 10, "本年度（序號 10 官方備註不可填寫）");
+            }
+            records.add(manualRecord(s, gui, "B71", serial, prefix,
+                    manualCardFields("B71", serial, false,
+                            "4,關係人項號,V,4,Y;5,年度,D,3,Y;"
+                            + "6,申報或核定盈餘,N,14,N;7,申報或核定虧損,N,14,N;"
+                            + "8,截至上年度已扣除金額,N,14,N;"
+                            + "9,本年度減資彌補虧損,N,14,N;"
+                            + "10,本年度扣除金額,N,14,N")));
+        }
+        // B72 認列 CFC 投資收益及境外可扣抵稅額（獲配）
+        order = 0;
+        for (int index : detailIndexes(s, "CFC獲配")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "CFC獲配" + index + ".";
+            requireCfcItem(s, prefix, cfcItems, "B72");
+            records.add(manualRecord(s, gui, "B72", serial, prefix,
+                    manualCardFields("B72", serial, false,
+                            "4,關係人項號,V,4,Y;"
+                            + "5,本年度實際獲配股利或盈餘,N,14,Y;"
+                            + "6,獲配股利或盈餘已繳納所得稅,N,14,Y")));
+        }
+        // B73 認列 CFC 投資收益及境外可扣抵稅額（收益明細）
+        order = 0;
+        for (int index : detailIndexes(s, "CFC收益")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "CFC收益" + index + ".";
+            requireCfcItem(s, prefix, cfcItems, "B73");
+            int year = cfcYear(s, prefix, rocYear, "B73");
+            if (year == rocYear) {
+                rejectSeq(s, prefix, 7, "本年度（序號 7 官方備註不可填寫）");
+            }
+            records.add(manualRecord(s, gui, "B73", serial, prefix,
+                    manualCardFields("B73", serial, false,
+                            "4,關係人項號,V,4,Y;5,CFC盈餘所屬年度,D,3,Y;"
+                            + "6,已認列CFC投資收益,N,14,N;"
+                            + "7,截至上年度累積已實際獲配或處分金額,N,14,N;"
+                            + "8,本年度實際獲配非源自大陸地區,N,14,N;"
+                            + "9,本年度實際獲配源自大陸地區,N,14,N;"
+                            + "10,處分日已認列餘額按處分比率計算金額,N,14,N;"
+                            + "11,未曾計入所得額非源自大陸地區,N,14,N;"
+                            + "12,未曾計入所得額源自大陸地區,N,14,N;"
+                            + "13,已認列非源自大陸地區已繳納所得稅,N,14,N;"
+                            + "14,已認列源自大陸地區已繳納所得稅,N,14,N;"
+                            + "15,未曾計入非源自大陸地區已繳納所得稅,N,14,N;"
+                            + "16,未曾計入源自大陸地區已繳納所得稅,N,14,N")));
+        }
+        return records;
+    }
+
+    /** 條件欄對：註記 Y 須填細項、N 不得填細項（官方備註語意）。 */
+    private static void conditionalPair(Map<String, String> s, String prefix,
+                                        int noteSeq, int detailSeq,
+                                        Set<Integer> requiredSeqs) {
+        if ("Y".equals(seqValue(s, prefix, noteSeq))) {
+            requiredSeqs.add(detailSeq);
+        } else if ("N".equals(seqValue(s, prefix, noteSeq))) {
+            rejectSeq(s, prefix, detailSeq, "序號 " + noteSeq + "=N");
+        }
+    }
+
+    private static void requireCfcItem(Map<String, String> s, String prefix,
+                                       Set<String> cfcItems, String table) {
+        String item = seqValue(s, prefix, 4);
+        if (!cfcItems.contains(item)) {
+            throw new BusinessException("受控外國企業 CFC 明細表 " + table
+                    + " 關係人項號未對應 B70 明細（補充鍵「" + prefix
+                    + "4」），拒絕匯出");
+        }
+    }
+
+    private static int cfcYear(Map<String, String> s, String prefix,
+                               int rocYear, String table) {
+        String value = seqValue(s, prefix, 5);
+        if (!value.matches("\\d{3}")) {
+            throw new BusinessException("補充輸入「" + prefix
+                    + "5」年度須為民國年度 3 位（表號 " + table + "）");
+        }
+        int year = Integer.parseInt(value);
+        if (year > rocYear) {
+            throw new BusinessException("受控外國企業 CFC 明細表 " + table
+                    + " 年度超過課稅年度（推定口徑），拒絕匯出");
+        }
+        return year;
+    }
+
+    /** B70 01 卡欄位規格（37 欄）。 */
+    private static String cfcSpec() {
+        return "4,關係人項號,V,4,Y;5,其他,NV,20,N;"
+                + "6,設立登記地是否有固定營業場所,V,1,Y+Y+N;"
+                + "7,設立登記地固定營業場所地址,NV,50,N;"
+                + "8,設立登記地是否有僱用員工實際經營業務,V,1,Y+Y+N;"
+                + "9,僱用員工實際經營業務人數,N,14,N;"
+                + "10,所得占比小於10%,V,1,Y+Y+N;11,所得占比,N,3.2,N;"
+                + "12,財務報表是否經會計師查核簽證,V,1,Y+Y+N;"
+                + "13,提供其他文據,NV,50,N;"
+                + "14,是否申請延期提示查核簽證財務報表或其他文據,V,1,Y+Y+N;"
+                + "15,申請狀態,V,1,N+1+2;16,申請日期,D,7,N;"
+                + "17,申請文號,NV,30,N;18,核准日期,D,7,N;"
+                + "19,核准文號,NV,30,N;20,理由,NV,30,N;"
+                + "21,第A5欄至第A7欄勾選狀態,V,1,Y+1+2;"
+                + "22,當年度稅後淨利或淨損,N,14,NV;"
+                + "23,稅後淨利以外純益項目計入未分配盈餘數額,N,14,NV;"
+                + "24,源自非低稅負區投資損益,N,14,NV;"
+                + "25,決議盈餘分配數源自大陸地區以外,N,14,N;"
+                + "26,決議盈餘分配數源自大陸地區,N,14,N;"
+                + "27,投資損失已實現數,N,14,N;"
+                + "28,處分股權之調整數,N,14,NV;"
+                + "29,選擇評價損益遞延至實現時計入,V,1,N+Y+N;"
+                + "30,FVPL公允價值變動數,N,14,NV;"
+                + "31,處分FVPL調整數,N,14,NV;"
+                + "32,重分類FVPL調整數,N,14,NV;"
+                + "33,以前年度已遞延FVPL評價損益計入本年度盈餘數,N,14,N;"
+                + "34,營業月數,N,2,N;"
+                + "35,符合免填第四部分表格情形,V,1,N+1+2;"
+                + "36,法定盈餘公積或限制分配項目,N,14,N;"
+                + "37,直接持有比率按持有期間加權平均計算,N,3.2,N";
+    }
+
+    /**
+     * C1 房地合一（C1-1：C10 合計 9 欄、C11 表一～表三 47 欄、
+     * C12 表五 20 欄；C1-2：C20 30 欄）。是否須填由 010 房地
+     * 合一適用註記與 {@code 房地44填寫}／{@code 房地245填寫}
+     * 宣告決定（不判斷交易是否符合所得稅法 4 條之 4／24 條之 5
+     * 適用性）；適用註記 N 而宣告應填、或 Y 而兩宣告皆 N，矛盾
+     * 拒絕（推定口徑）。C11 交易所得或損失（序號 44）依成交
+     * 價額－取得成本－必要費用衍生（推定口徑，格式文件僅列
+     * (a1)/(a2)/(a3) 欄名未列公式）、人工輸入拒絕；C20 交易
+     * 所得額（序號 26）依成交價額－取得成本－相關費用衍生
+     * （推定口徑）。C10 合計項目（表四 B1–B3／C1–C3）與 C11
+     * 明細之勾稽公式不在格式文件內，人工輸入不勾稽（已知
+     * 限制）；房地交易所得與 010 稅額欄之勾稽同樣未明定，不做
+     * 等額勾稽（已知限制）。C11 條件必填依官方備註（交易項目
+     * 代號決定取得日期／預售屋／股份欄組，股份被投資事業中／
+     * 英文名稱擇一）；不適用欄組人工填入矛盾拒絕（推定口徑）。
+     * C12 股份或出資額序號須對應 C11 序號 29（官方備註所指
+     * 02 卡序號 26 與欄位位置不一致，以欄位名稱為準並揭露），
+     * 且每筆股份交易至少一筆表五（推定口徑）。C20 官方全欄
+     * 必填（含土地與房屋欄組），不依交易項目放寬。土地坐落／
+     * 房屋地址／被投資事業識別資料錯誤不回顯。
+     */
+    private List<MediaRecord> buildRealEstate(Map<String, String> s, String gui) {
+        List<MediaRecord> records = new ArrayList<>();
+        String applicable = required(s, "房地合一適用");
+        boolean fill44 = declaration(s, "房地44填寫");
+        boolean fill245 = declaration(s, "房地245填寫");
+        if ("N".equals(applicable)) {
+            if (fill44 || fill245) {
+                throw new BusinessException("房地合一適用註記為 N，與房地44／"
+                        + "房地245 填寫宣告矛盾，拒絕匯出");
+            }
+            rejectPrefixKeys(s, "房地合計.", "房地合一適用註記為 N");
+            rejectDetailKeys(s, "房地44\\d+\\..+", "房地合一適用註記為 N");
+            rejectDetailKeys(s, "房地表五\\d+\\..+", "房地合一適用註記為 N");
+            rejectDetailKeys(s, "房地245\\d+\\..+", "房地合一適用註記為 N");
+            return records;
+        }
+        if (!fill44 && !fill245) {
+            throw new BusinessException("房地合一適用註記為 Y，房地44／房地245"
+                    + " 至少一項須宣告應填（推定口徑），拒絕匯出");
+        }
+        if (!fill44) {
+            rejectPrefixKeys(s, "房地合計.",
+                    "房地合一 4 條之 4 明細宣告免填（房地44填寫=N）");
+            rejectDetailKeys(s, "房地44\\d+\\..+",
+                    "房地合一 4 條之 4 明細宣告免填（房地44填寫=N）");
+            rejectDetailKeys(s, "房地表五\\d+\\..+",
+                    "房地合一 4 條之 4 明細宣告免填（房地44填寫=N）");
+        } else {
+            records.add(manualRecord(s, gui, "C10", "0001", "房地合計.",
+                    manualCardFields("C10", "0001", true,
+                            "4,抵減除當年度其他不同稅率交易所得B1,N,14,Y;"
+                            + "5,抵減除當年度其他不同稅率交易所得B2,N,14,Y;"
+                            + "6,抵減除當年度其他不同稅率交易所得B3,N,14,Y;"
+                            + "7,前十年核定交易損失本年度減除額C1,N,14,Y;"
+                            + "8,前十年核定交易損失本年度減除額C2,N,14,Y;"
+                            + "9,前十年核定交易損失本年度減除額C3,N,14,Y")));
+            java.util.TreeSet<Integer> indexes = detailIndexes(s, "房地44");
+            if (indexes.isEmpty()) {
+                throw new BusinessException("房地合一明細表 C11 宣告應填"
+                        + "（房地44填寫=Y），須至少一筆明細（房地441.4 等），"
+                        + "拒絕匯出");
+            }
+            Set<String> shareIndexes = new java.util.HashSet<>();
+            int order = 0;
+            for (int index : indexes) {
+                String serial = String.format("%04d", ++order);
+                String prefix = "房地44" + index + ".";
+                records.add(buildRealEstate44(s, gui, serial, prefix, shareIndexes));
+            }
+            java.util.TreeSet<Integer> table5 = detailIndexes(s, "房地表五");
+            Set<String> covered = new java.util.HashSet<>();
+            order = 0;
+            for (int index : table5) {
+                String serial = String.format("%04d", ++order);
+                String prefix = "房地表五" + index + ".";
+                String shareIndex = seqValue(s, prefix, 4);
+                if (!shareIndexes.contains(shareIndex)) {
+                    throw new BusinessException("房地合一表五 C12 明細序號 " + index
+                            + " 股份或出資額序號未對應 C11 股份交易，拒絕匯出");
+                }
+                covered.add(shareIndex);
+                Set<Integer> requiredSeqs = new java.util.HashSet<>();
+                if ("3".equals(seqValue(s, prefix, 5))) {
+                    requiredSeqs.addAll(List.of(17, 18, 19, 20));
+                } else {
+                    for (int seq = 17; seq <= 20; seq++) {
+                        rejectSeq(s, prefix, seq, "非預售屋（序號 5 非 3）");
+                    }
+                }
+                records.add(manualRecord(s, gui, "C12", serial, prefix,
+                        manualCardFields("C12", serial, false,
+                                "4,股份或出資額序號,V,4,Y;"
+                                + "5,被投資事業所有境內房地代號,V,1,Y+0+1+2+3;"
+                                + "6,土地坐落縣市代碼,V,1,N;"
+                                + "7,土地坐落鄉鎮市區名稱,NV,7,N;"
+                                + "8,土地坐落段,NV,6,N;9,土地坐落小段,NV,6,N;"
+                                + "10,土地坐落母地號,V,4,N;"
+                                + "11,土地坐落子地號,V,4,N;"
+                                + "12,房屋稅籍編號,V,20,N;13,房屋段,NV,6,N;"
+                                + "14,房屋小段,NV,6,N;15,房屋建號,V,8,N;"
+                                + "16,房屋地址,NV,50,N;"
+                                + "17,預售屋建案名稱,NV,52,N;"
+                                + "18,預售屋建照字號,NV,52,N;"
+                                + "19,預售屋建照核發日,D,7,N;"
+                                + "20,預售屋交易棟樓戶,NV,52,N"),
+                        Map.of(), Set.of(), requiredSeqs));
+            }
+            if (!covered.containsAll(shareIndexes)) {
+                throw new BusinessException("房地合一 C11 股份或出資額交易須至少"
+                        + "一筆表五 C12 明細（推定口徑），拒絕匯出");
+            }
+        }
+        if (!fill245) {
+            rejectDetailKeys(s, "房地245\\d+\\..+",
+                    "房地合一 24 條之 5 明細宣告免填（房地245填寫=N）");
+        } else {
+            java.util.TreeSet<Integer> indexes = detailIndexes(s, "房地245");
+            if (indexes.isEmpty()) {
+                throw new BusinessException("房地合一明細表 C20 宣告應填"
+                        + "（房地245填寫=Y），須至少一筆明細（房地2451.4 等），"
+                        + "拒絕匯出");
+            }
+            int order = 0;
+            for (int index : indexes) {
+                String serial = String.format("%04d", ++order);
+                String prefix = "房地245" + index + ".";
+                for (int seq : List.of(23, 24, 25)) {
+                    requireSeq(s, prefix, seq,
+                            "房地合一明細表 C20 成交價額／取得成本／相關費用必要欄位");
+                }
+                long income = requiredAmount(s, prefix + 23)
+                        - requiredAmount(s, prefix + 24)
+                        - requiredAmount(s, prefix + 25);
+                records.add(manualRecord(s, gui, "C20", serial, prefix,
+                        manualCardFields("C20", serial, false,
+                                "4,交易項目,V,1,Y+1+2+3;"
+                                + "5,土地坐落縣市代碼,V,1,Y;"
+                                + "6,土地坐落鄉鎮市區名稱,NV,7,Y;"
+                                + "7,土地坐落段,NV,6,Y;8,土地坐落小段,NV,6,Y;"
+                                + "9,土地坐落母地號,V,4,Y;"
+                                + "10,土地坐落子地號,V,4,Y;"
+                                + "11,土地移轉比率分子,N,15,Y;"
+                                + "12,土地移轉比率分母,N,15,Y;"
+                                + "13,房屋稅籍編號,V,20,Y;14,房屋段,NV,6,Y;"
+                                + "15,房屋小段,NV,6,Y;16,房屋建號,V,8,Y;"
+                                + "17,房屋地址,NV,50,Y;"
+                                + "18,房屋移轉比率分子,N,15,Y;"
+                                + "19,房屋移轉比率分母,N,15,Y;"
+                                + "20,交易日期,D,7,Y;21,土地取得日期,D,7,Y;"
+                                + "22,房屋取得日期,D,7,Y;23,成交價額,N,14,Y;"
+                                + "24,取得成本,N,14,Y;25,相關費用或損失,N,14,Y;"
+                                + "26,交易所得額,N,14,YV;"
+                                + "27,土地漲價總數額,N,14,Y;"
+                                + "28,得減除之土地漲價總數額,N,14,Y;"
+                                + "29,土地擇一代表註記,V,1,N+Y+N;"
+                                + "30,房屋擇一代表註記,V,1,N+Y+N"),
+                        Map.of(26, String.valueOf(income)),
+                        Set.of(), Set.of()));
+            }
+        }
+        return records;
+    }
+
+    /** C11 一筆（條件欄組依交易項目代號；序號 44 衍生）。 */
+    private MediaRecord buildRealEstate44(Map<String, String> s, String gui,
+                                          String serial, String prefix,
+                                          Set<String> shareIndexes) {
+        String table = seqValue(s, prefix, 4);
+        String item = seqValue(s, prefix, 6);
+        if ("1".equals(table)) {
+            requireSeq(s, prefix, 5,
+                    "房地合一明細表 C11 適用表一交易原因代號必要欄位");
+        } else {
+            rejectSeq(s, prefix, 5, "非適用表一（序號 4 非 1）");
+        }
+        Set<Integer> optional = new java.util.HashSet<>();
+        Set<Integer> requiredSeqs = new java.util.HashSet<>();
+        // 官方必填但僅特定交易項目填寫之欄：15 土地取得日、23 房屋
+        // 取得日、28 預售屋取得日、32–36／39 股份欄組
+        optional.addAll(List.of(15, 23, 28, 32, 33, 34, 35, 36, 39));
+        switch (item) {
+            case "0" -> {
+                requiredSeqs.addAll(List.of(15, 23));
+                rejectRange(s, prefix, 24, 39, "房屋及其坐落基地（序號 6=0）");
+            }
+            case "1" -> {
+                requiredSeqs.add(15);
+                rejectSeq(s, prefix, 23, "土地（序號 6=1）");
+                rejectRange(s, prefix, 24, 39, "土地（序號 6=1）");
+            }
+            case "2" -> {
+                requiredSeqs.add(23);
+                rejectSeq(s, prefix, 15, "房屋使用權（序號 6=2）");
+                rejectRange(s, prefix, 24, 39, "房屋使用權（序號 6=2）");
+            }
+            case "3" -> {
+                requiredSeqs.addAll(List.of(24, 25, 26, 27, 28));
+                rejectSeq(s, prefix, 15, "預售屋（序號 6=3）");
+                rejectSeq(s, prefix, 23, "預售屋（序號 6=3）");
+                rejectRange(s, prefix, 29, 39, "預售屋（序號 6=3）");
+            }
+            case "4" -> {
+                requiredSeqs.addAll(List.of(29, 32, 33, 34, 35, 36, 39));
+                rejectSeq(s, prefix, 15, "股份或出資額（序號 6=4）");
+                rejectSeq(s, prefix, 23, "股份或出資額（序號 6=4）");
+                rejectRange(s, prefix, 24, 28, "股份或出資額（序號 6=4）");
+                if (seqValue(s, prefix, 30).isBlank()
+                        && seqValue(s, prefix, 31).isBlank()) {
+                    throw new BusinessException("補充輸入缺少「" + prefix
+                            + "30」或「" + prefix + "31」（被投資事業中／英文"
+                            + "名稱擇一填寫，官方備註）");
+                }
+                String shareIndex = seqValue(s, prefix, 29);
+                if (!shareIndex.matches("\\d{4}") || "0000".equals(shareIndex)) {
+                    throw new BusinessException("補充輸入「" + prefix
+                            + "29」股份或出資額序號須為 0001–9999（官方備註）");
+                }
+                shareIndexes.add(shareIndex);
+                checkPercent(s, prefix, 34, "房地合一明細表 C11 ");
+            }
+            default -> {
+                // 序號 6 缺欄／代號錯誤由引擎必填／允許值檢核拒絕
+            }
+        }
+        for (int seq : List.of(41, 42, 43)) {
+            requireSeq(s, prefix, seq,
+                    "房地合一明細表 C11 成交價額／取得成本／必要費用必要欄位");
+        }
+        long income = requiredAmount(s, prefix + 41)
+                - requiredAmount(s, prefix + 42)
+                - requiredAmount(s, prefix + 43);
+        return manualRecord(s, gui, "C11", serial, prefix,
+                manualCardFields("C11", serial, false,
+                        "4,適用表號,V,1,Y+1+2+3;5,交易原因代號,V,1,N+1+2+3+4;"
+                        + "6,交易項目代號,V,1,Y+0+1+2+3+4;"
+                        + "7,土地坐落縣市代碼,V,1,N;"
+                        + "8,土地坐落鄉鎮市區名稱,NV,7,N;"
+                        + "9,土地坐落段,NV,6,N;10,土地坐落小段,NV,6,N;"
+                        + "11,土地坐落母地號,V,4,N;12,土地坐落子地號,V,4,N;"
+                        + "13,土地移轉比率分子,N,15,N;"
+                        + "14,土地移轉比率分母,N,15,N;"
+                        + "15,土地取得日期,D,7,Y;16,房屋稅籍編號,V,20,N;"
+                        + "17,房屋段,NV,6,N;18,房屋小段,NV,6,N;"
+                        + "19,房屋建號,V,8,N;20,房屋地址,NV,50,N;"
+                        + "21,房屋移轉比率分子,N,15,N;"
+                        + "22,房屋移轉比率分母,N,15,N;"
+                        + "23,房屋取得日期,D,7,Y;"
+                        + "24,預售屋建案名稱,NV,52,N;"
+                        + "25,預售屋建照字號,NV,52,N;"
+                        + "26,預售屋建照核發日,D,7,N;"
+                        + "27,預售屋交易棟樓戶,NV,52,N;"
+                        + "28,預售屋取得日期,D,7,Y;"
+                        + "29,股份或出資額序號,V,4,N;"
+                        + "30,被投資事業中文名稱,NV,30,N;"
+                        + "31,被投資事業英文名稱,V,200,N;"
+                        + "32,國家代碼,V,2,Y;33,統一編號或稅務識別碼,V,30,Y;"
+                        + "34,交易日前一年內最高持股或出資額比例,N,3.2,Y;"
+                        + "35,交易時境內房地時價,N,14,Y;"
+                        + "36,交易時被投資事業全部股權或資本額時價,N,14,Y;"
+                        + "37,股份移轉比率分子,N,15,N;"
+                        + "38,股份移轉比率分母,N,15,N;"
+                        + "39,股份或出資額取得日期,D,7,Y;"
+                        + "40,交易日期,D,7,Y;41,成交價額,N,14,Y;"
+                        + "42,取得成本,N,14,Y;43,必要費用,N,14,Y;"
+                        + "44,交易所得或損失,N,14,YV;"
+                        + "45,土地漲價總數額,N,14,Y;"
+                        + "46,土地擇一代表註記,V,1,N+Y+N;"
+                        + "47,房屋擇一代表註記,V,1,N+Y+N"),
+                Map.of(44, String.valueOf(income)), optional, requiredSeqs);
+    }
+
+    private static void rejectRange(Map<String, String> s, String prefix,
+                                    int from, int to, String label) {
+        for (int seq = from; seq <= to; seq++) {
+            rejectSeq(s, prefix, seq, label);
         }
     }
 
