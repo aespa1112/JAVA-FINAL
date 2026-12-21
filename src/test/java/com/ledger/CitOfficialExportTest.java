@@ -135,6 +135,11 @@ public class CitOfficialExportTest {
         s.put("房地合一適用", "N");
         s.put("財產目錄方式", "1");
         s.put("未分配註記", "2");
+        // W 批：020 免填、09A 薪資憑單金額勾稽 010-10、130 免填、C4 免填
+        s.put("基本稅額免填", "Y");
+        s.put("表一.10.憑單金額", "600000");
+        s.put("投資人情形", "免填");
+        s.put("是否需填C4", "N");
         return s;
     }
 
@@ -230,13 +235,15 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V: 完整匯出（67 筆、107/167 項目、對帳數字、表號序）")
+    @DisplayName("U+V+W: 完整匯出（86 筆、107/167 項目、對帳數字、表號序）")
     void exportThreeTables() {
         var result = exporter.exportOfficial(book(0, 0, 0), supp(supplement()));
         assertEquals("22099131.001", result.fileName());
-        // 001×5 + 010×18 + 030×15 + 040×7 + 05A×1 + 05B×3 + 05C×4
-        // + 151×10 + 160×4（060 未指定、110 方式 1 不產生）
-        assertEquals(67, result.recordCount());
+        // 001×5 + 010×18 + 020×1（免填）+ 030×15 + 040×7 + 05A×1
+        // + 05B×3 + 05C×4 + 09A×10 + 09B×7 + 130×1（免填 ****）
+        // + 151×10 + 160×4（060 未指定、05D 未填、110 方式 1、
+        // 120 C4 免填不產生）
+        assertEquals(86, result.recordCount());
         assertEquals(1_000_000L, result.bookNetYuan());
         assertEquals(1_000_000L, result.taxableYuan());
         assertEquals(200_000L, result.taxYuan());
@@ -245,11 +252,12 @@ public class CitOfficialExportTest {
         assertFalse(result.content().contains("\n\n"));
 
         List<String[]> rows = records(result.content());
-        assertEquals(67, rows.size());
-        // 官方表號序（110 在 160 之後；本夾具方式 1 無 110）
+        assertEquals(86, rows.size());
+        // 官方表號序（020 在 030 前、09A/09B/130 在 151 前、
+        // 05D 在 160 後、120 在 110 後；本夾具無 05D/110/120）
         List<String> tableSequence = rows.stream().map(r -> r[1]).distinct().toList();
-        assertEquals(List.of("001", "010", "030", "040", "05A", "05B", "05C",
-                "151", "160"), tableSequence);
+        assertEquals(List.of("001", "010", "020", "030", "040", "05A", "05B",
+                "05C", "09A", "09B", "130", "151", "160"), tableSequence);
         // 001 01 卡 32 欄、版本 V114、申報別 1
         assertEquals(32, rows.get(0).length);
         assertEquals("V114", rows.get(0)[30]);
@@ -335,6 +343,7 @@ public class CitOfficialExportTest {
         s.put("調節.68", "1000000");
         s.put("分類90金額", "1000000");
         s.put("成本.8500", "1500000"); // V 批：040 合計勾稽 010 第 05 欄
+        s.put("表一.10.憑單金額", "0"); // W 批：本夾具無薪資，09A 勾稽 010-10
         var result = exporter.exportOfficial(lossBook, supp(s));
         Map<Integer, String[]> items = incomeItems(result.content());
         assertEquals("-500000", items.get(53)[0]);
@@ -412,13 +421,14 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V: 獨資組織 010 免填 16 欄、151/160 免填（91 項目、50 筆）")
+    @DisplayName("U+V+W: 獨資組織 010 免填 16 欄、151/160 免填（91 項目、69 筆）")
     void soleProprietor() {
         Map<String, String> s = supplement();
         s.put("組織種類", "6");
         var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
-        // 5 + (13+2) + 15 + 040×7 + 05A×1 + 05B×3 + 05C×4（151/160 免填）
-        assertEquals(50, result.recordCount());
+        // 5 + (13+2) + 020×1 + 15 + 040×7 + 05A×1 + 05B×3 + 05C×4
+        // + 09A×10 + 09B×7 + 130×1（151/160 免填）
+        assertEquals(69, result.recordCount());
         assertTrue(records(result.content()).stream()
                 .noneMatch(r -> "151".equals(r[1]) || "160".equals(r[1])));
         assertEquals(91, incomeItems(result.content()).size());
@@ -496,14 +506,16 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
+    @DisplayName("U+V+W: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
     void positioning() {
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
                 .contains("INTERNAL_ESTIMATE_ONLY"));
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("不完整"));
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("Ver114.1"));
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("機關團體"));
-        for (String table : List.of("040", "05A", "05B", "05C", "060", "151", "160", "110")) {
+        for (String table : List.of("020", "040", "05A", "05B", "05C", "060",
+                "09A", "09B", "09C", "09D", "130", "151", "160", "05D", "110",
+                "120")) {
             assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains(table),
                     table);
         }
@@ -638,6 +650,7 @@ public class CitOfficialExportTest {
                 List.of(), null);
         Map<String, String> s = supplement();
         s.put("研發.2902", "100000");
+        s.put("表一.10.憑單金額", "500000"); // W 批：09A 薪資勾稽 010-10
         var result = exporter.exportOfficial(custom, supp(s));
         Map<String, String[]> mfg = tripleItems(result.content(), "05B");
         assertEquals(19, mfg.size());
@@ -650,6 +663,7 @@ public class CitOfficialExportTest {
         // 製造明細與 040-1909 不符拒絕
         Map<String, String> bad = supplement();
         bad.put("研發.2902", "100000");
+        bad.put("表一.10.憑單金額", "500000");
         bad.put("製造.0090", "499999");
         assertThrows(BusinessException.class, () ->
                 exporter.exportOfficial(custom, supp(bad)));
@@ -947,5 +961,318 @@ public class CitOfficialExportTest {
                 () -> exporter.parseSupplementalText("財產.名稱=機器"));
         assertThrows(BusinessException.class,
                 () -> exporter.parseSupplementalText("成本x.8500=1"));
+    }
+
+    // ------------------------------------------------------------------
+    // W 批測試
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("W: 020 免填僅 01 卡（36 欄其餘空白）、填入金額鍵矛盾拒絕")
+    void basicTaxExempt() {
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(supplement()));
+        List<String[]> rows = tableRecords(result.content(), "020");
+        assertEquals(1, rows.size());
+        assertEquals(36, rows.get(0).length);
+        assertEquals("0001", rows.get(0)[2]);
+        assertEquals("Y", rows.get(0)[3]);
+        assertEquals("", rows.get(0)[4]);
+        assertEquals("", rows.get(0)[35]);
+        Map<String, String> conflict = supplement();
+        conflict.put("基本稅額.02", "1");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(conflict)));
+        Map<String, String> missing = supplement();
+        missing.remove("基本稅額免填");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(missing)));
+    }
+
+    @Test
+    @DisplayName("W: 020 應填 5 卡全產出（項目01自動帶010-59、條件必填、欄數核對）")
+    void basicTaxFilled() {
+        Map<String, String> s = supplement();
+        s.put("基本稅額免填", "N");
+        s.put("基本稅額.02", "100000");
+        s.put("基本稅額明細.4", "50000");
+        for (String seq : List.of("7", "10", "13", "16")) {
+            s.put("基本稅額明細." + seq, "01");
+        }
+        s.put("基本稅額證券.4", "20000");
+        s.put("基本稅額國際.4", "30000");
+        s.put("基本稅額其他.16a", "40000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> rows = tableRecords(result.content(), "020");
+        assertEquals(5, rows.size());
+        assertEquals(36, rows.get(0).length);
+        assertEquals("N", rows.get(0)[3]);
+        assertEquals("01", rows.get(0)[4]);
+        assertEquals("1000000", rows.get(0)[5]); // 課稅所得額＝010-59
+        assertEquals("02", rows.get(0)[6]);
+        assertEquals("100000", rows.get(0)[7]);
+        assertEquals(16, rows.get(1).length);
+        assertEquals("50000", rows.get(1)[3]);
+        assertEquals("01", rows.get(1)[6]); // 序號 7 條件
+        assertEquals(26, rows.get(2).length);
+        assertEquals("20000", rows.get(2)[3]);
+        assertEquals(66, rows.get(3).length);
+        assertEquals("30000", rows.get(3)[3]);
+        assertEquals(6, rows.get(4).length);
+        assertEquals("40000", rows.get(4)[3]);
+        // 項目 01 人工覆寫拒絕；條件缺填拒絕；05 卡負值拒絕
+        Map<String, String> override = new LinkedHashMap<>(s);
+        override.put("基本稅額.01", "1");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(override)));
+        Map<String, String> noCondition = new LinkedHashMap<>(s);
+        noCondition.remove("基本稅額明細.7");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(noCondition)));
+        Map<String, String> negative = new LinkedHashMap<>(s);
+        negative.put("基本稅額其他.16b", "-1");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(negative)));
+    }
+
+    @Test
+    @DisplayName("W: 09A 滿10筆/09B 7筆、調節等式衍生申報金額、推定勾稽010")
+    void withholdingReconciliation() {
+        Map<String, String> s = supplement();
+        // 薪資：憑單 550,000＋本期應付 80,000－上期應付 30,000＝申報 600,000
+        s.put("表一.10.憑單金額", "550000");
+        s.put("表一.10.本期應付", "80000");
+        s.put("表一.10.上期應付", "30000");
+        s.put("表一.10.扣繳稅額", "20000");
+        s.put("表一.10.提撥", "36000");
+        s.put("表一.10.自提", "36000");
+        s.put("表一附註二", "12345");
+        // 表二利息：憑單 100,000＋本期應收 5,000－上期應收 3,000＝102,000
+        s.put("表二.11.憑單金額", "100000");
+        s.put("表二.11.本期應收", "5000");
+        s.put("表二.11.上期應收", "3000");
+        s.put("表二.90.其他名稱", "其他收益");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> payment = tableRecords(result.content(), "09A");
+        assertEquals(10, payment.size());
+        assertEquals(15, payment.get(0).length);
+        assertEquals("10", payment.get(0)[3]);
+        assertEquals("600000", payment.get(0)[10]); // 申報支出衍生
+        assertEquals("36000", payment.get(0)[12]);
+        assertEquals("0010", payment.get(9)[2]);
+        assertEquals(6, payment.get(9).length);
+        assertEquals("12345", payment.get(9)[5]);
+        List<String[]> incomeRows = tableRecords(result.content(), "09B");
+        assertEquals(7, incomeRows.size());
+        assertEquals(14, incomeRows.get(0).length);
+        assertEquals("102000", incomeRows.get(0)[10]);
+        assertEquals("其他收益", incomeRows.get(6)[13]);
+        // 申報金額衍生欄人工輸入拒絕；非薪資提撥非零拒絕；
+        // 非 90 類別其他名稱拒絕；薪資勾稽不符拒絕
+        Map<String, String> derived = supplement();
+        derived.put("表一.10.申報支出", "600000");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(derived)));
+        Map<String, String> pension = supplement();
+        pension.put("表一.40.提撥", "1");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(pension)));
+        Map<String, String> otherName = supplement();
+        otherName.put("表二.11.其他名稱", "利息");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(otherName)));
+        Map<String, String> mismatch = supplement();
+        mismatch.put("表一.10.憑單金額", "599999");
+        BusinessException e = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(mismatch)));
+        assertTrue(e.getMessage().contains("跨表勾稽不一致"));
+    }
+
+    @Test
+    @DisplayName("W: 130 免填 ****/另採 A000 僅 01 卡、明細鍵矛盾拒絕")
+    void investorsExemptAndSeparate() {
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(supplement()));
+        List<String[]> rows = tableRecords(result.content(), "130");
+        assertEquals(1, rows.size());
+        assertEquals(19, rows.get(0).length);
+        assertEquals("****", rows.get(0)[2]);
+        assertEquals("", rows.get(0)[3]);
+        assertEquals("N", rows.get(0)[15]); // 是否需填 C4
+        Map<String, String> separate = supplement();
+        separate.put("投資人情形", "另採媒申");
+        separate.put("投資人另採方式", "1");
+        var separateResult = exporter.exportOfficial(book(0, 0, 0), supp(separate));
+        List<String[]> separateRows = tableRecords(separateResult.content(), "130");
+        assertEquals(1, separateRows.size());
+        assertEquals("A000", separateRows.get(0)[2]);
+        assertEquals("1", separateRows.get(0)[18]);
+        Map<String, String> conflict = supplement();
+        conflict.put("投資人1.姓名", "王小明");
+        BusinessException e = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(conflict)));
+        assertFalse(e.getMessage().contains("王小明")); // 個資不回顯
+    }
+
+    @Test
+    @DisplayName("W: 130 一般三卡（資本A衍生、投資額合計勾稽、序號26公式）")
+    void investorsGeneral() {
+        Map<String, String> s = supplement();
+        s.put("投資人情形", "一般");
+        s.put("投資人資本.B", "900000");
+        s.put("投資人資本.C", "100000"); // A＝1,000,000
+        s.put("投資人1.姓名", "王小明");
+        s.put("投資人1.統編", "A123456789");
+        s.put("投資人1.證號註記", "0");
+        s.put("投資人1.出生年度", "070");
+        s.put("投資人1.其他投資", "600000");
+        s.put("投資人1.現金股利", "120000");
+        s.put("投資人1.房地所得", "20000");
+        s.put("投資人2.姓名", "測試公司");
+        s.put("投資人2.統編", "22099131");
+        s.put("投資人2.證號註記", "4");
+        s.put("投資人2.出生年度", "000");
+        s.put("投資人2.其他投資", "400000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> rows = tableRecords(result.content(), "130");
+        assertEquals(4, rows.size()); // 01＋02＋03×2
+        assertEquals("0000", rows.get(0)[2]);
+        assertEquals("1000000", rows.get(0)[3]); // A 衍生
+        assertEquals("0001", rows.get(1)[2]);
+        assertEquals(7, rows.get(1).length);
+        assertEquals("0002", rows.get(2)[2]);
+        assertEquals(26, rows.get(2).length);
+        assertEquals("600000", rows.get(2)[10]); // 投資額合計衍生
+        assertEquals("100000", rows.get(2)[25]); // (5)-(22)
+        assertEquals("0", rows.get(2)[23]); // 無票面註記非 Y 持有股份 0
+        // 投資額合計≠A 拒絕；衍生欄覆寫拒絕；缺投資人拒絕
+        Map<String, String> mismatch = new LinkedHashMap<>(s);
+        mismatch.put("投資人2.其他投資", "399999");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(mismatch)));
+        Map<String, String> derived = new LinkedHashMap<>(s);
+        derived.put("投資人1.合計", "600000");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(derived)));
+        Map<String, String> noInvestor = supplement();
+        noInvestor.put("投資人情形", "一般");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(noInvestor)));
+    }
+
+    @Test
+    @DisplayName("W: 05D 退稅同意（銀行/郵局固定代號、無退稅矛盾、帳號不回顯）")
+    void refundConsent() {
+        // 暫繳 300,000 使應退稅額 117＝100,000
+        Map<String, String> bank = supplement();
+        bank.put("稅額.62", "300000");
+        bank.put("退稅註記", "1");
+        bank.put("退稅金融機構類別", "B");
+        bank.put("退稅金融機構代號", "004");
+        bank.put("退稅帳號", "12345678901234");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(bank));
+        List<String[]> rows = tableRecords(result.content(), "05D");
+        assertEquals(1, rows.size());
+        assertEquals(8, rows.get(0).length);
+        assertEquals("B", rows.get(0)[4]);
+        assertEquals("12345678901234", rows.get(0)[6]);
+        // 05D 在 160 之後、110 之前（本夾具無 110，次表為檔尾）
+        List<String> sequence = records(result.content()).stream()
+                .map(r -> r[1]).distinct().toList();
+        assertEquals("05D", sequence.get(sequence.size() - 1));
+        // 郵局存簿：代號自動 700、帳號 14 位
+        Map<String, String> post = supplement();
+        post.put("稅額.62", "300000");
+        post.put("退稅金融機構類別", "P");
+        post.put("退稅存款類別", "H");
+        post.put("退稅帳號", "00012345678901");
+        var postResult = exporter.exportOfficial(book(0, 0, 0), supp(post));
+        assertEquals("700", tableRecords(postResult.content(), "05D").get(0)[5]);
+        // 無退稅填 05D 拒絕且不回顯帳號；郵局帳號位數錯誤拒絕不回顯
+        Map<String, String> noRefund = supplement();
+        noRefund.put("退稅金融機構類別", "B");
+        noRefund.put("退稅帳號", "98765432109876");
+        BusinessException e1 = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(noRefund)));
+        assertFalse(e1.getMessage().contains("98765432109876"));
+        Map<String, String> badAccount = supplement();
+        badAccount.put("稅額.62", "300000");
+        badAccount.put("退稅金融機構類別", "P");
+        badAccount.put("退稅存款類別", "J");
+        badAccount.put("退稅帳號", "123456789");
+        BusinessException e2 = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(badAccount)));
+        assertFalse(e2.getMessage().contains("123456789"));
+    }
+
+    @Test
+    @DisplayName("W: 120 C4 一致性（N 矛盾拒絕、一般兩卡自動帶資產負債、另採 A000）")
+    void shareTransfer() {
+        Map<String, String> conflict = supplement();
+        conflict.put("轉讓1.出讓人姓名", "王小明");
+        BusinessException e0 = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(conflict)));
+        assertFalse(e0.getMessage().contains("王小明"));
+        Map<String, String> s = supplement();
+        s.put("是否需填C4", "Y");
+        s.put("股東轉讓情形", "一般");
+        s.put("股東發行代號", "Y");
+        s.put("股東每股面額", "10");
+        s.put("股東每股淨值", "20.5");
+        s.put("股東已發行股數", "100000");
+        s.put("轉讓1.出讓人姓名", "王小明");
+        s.put("轉讓1.出讓人統編", "A123456789");
+        s.put("轉讓1.出讓人註記", "0");
+        s.put("轉讓1.受讓人姓名", "陳小華");
+        s.put("轉讓1.受讓人統編", "B123456789");
+        s.put("轉讓1.受讓人註記", "0");
+        s.put("轉讓1.轉讓日期", "1140601");
+        s.put("轉讓1.成交單價", "25.5");
+        s.put("轉讓1.轉讓股數", "1000");
+        s.put("轉讓1.成交總金額", "25500");
+        s.put("轉讓1.轉讓原因", "1");
+        s.put("轉讓1.證券交易稅", "76");
+        s.put("轉讓1.財產交易", "N");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> rows = tableRecords(result.content(), "120");
+        assertEquals(2, rows.size());
+        assertEquals(10, rows.get(0).length);
+        assertEquals("####", rows.get(0)[2]);
+        assertEquals("2000000", rows.get(0)[6]); // 資產總額自 030-1000
+        assertEquals("0", rows.get(0)[7]); // 負債總額自 030-2000
+        assertEquals(21, rows.get(1).length);
+        assertEquals("25.5", rows.get(1)[14]);
+        // 120 為表號序最後
+        List<String> sequence = records(result.content()).stream()
+                .map(r -> r[1]).distinct().toList();
+        assertEquals("120", sequence.get(sequence.size() - 1));
+        // 另採媒申僅 01 卡 A000
+        Map<String, String> separate = supplement();
+        separate.put("是否需填C4", "Y");
+        separate.put("股東轉讓情形", "另採媒申");
+        separate.put("股東另採方式", "2");
+        var separateResult = exporter.exportOfficial(book(0, 0, 0), supp(separate));
+        List<String[]> separateRows = tableRecords(separateResult.content(), "120");
+        assertEquals(1, separateRows.size());
+        assertEquals("A000", separateRows.get(0)[2]);
+        assertEquals("2", separateRows.get(0)[9]);
+        // 原因 6 缺其他原因拒絕；身分證字號不回顯於錯誤訊息
+        Map<String, String> badReason = new LinkedHashMap<>(s);
+        badReason.put("轉讓1.轉讓原因", "6");
+        BusinessException e1 = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficial(book(0, 0, 0), supp(badReason)));
+        assertFalse(e1.getMessage().contains("A123456789"));
+        assertFalse(e1.getMessage().contains("王小明"));
+    }
+
+    @Test
+    @DisplayName("W: 補充新鍵解析（投資人/轉讓序號鍵、表一表二鍵）與未知鍵拒絕")
+    void supplementalWKeys() {
+        var parsed = exporter.parseSupplementalText(
+                "基本稅額免填=Y\n表一.10.憑單金額=1\n投資人1.姓名=王小明\n"
+                        + "轉讓1.成交單價=10.5\n是否需填C4=N\n");
+        assertEquals("Y", parsed.values().get("基本稅額免填"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("投資人.姓名=王小明"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("基本稅額x.02=1"));
     }
 }
