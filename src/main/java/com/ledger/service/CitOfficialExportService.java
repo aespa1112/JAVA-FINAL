@@ -29,9 +29,13 @@ import java.util.Set;
  * 2026-12-21 加入第 8 頁表三外籍專業人士 09C、表四關係人
  * 揭露檢核 09D、B1–B7 關係人／移轉訂價／跨國揭露／CFC
  * （B10／B20／B30／B40／B50／B51／B60／B61／B70–B73）、
- * C1 房地合一（C10／C11／C12／C20））。後續 Y–AA 批
- * 逐表加入其餘表號（租稅減免與另採媒申），
- * 本批檔案仍<b>不完整</b>，不得作為完整申報檔使用。
+ * C1 房地合一（C10／C11／C12／C20））；Y 批 2026-12-21 加入
+ * 租稅減免前段第 A1–A13 頁（A11／A12、A20、A31／A33、
+ * A41–A44／A61／A62／A64、AP1–AP9、通報單 A81／A82／A84／
+ * A85／A91–A94／AA1–AA3、AB1、AC1、AD1／AD2；A1–A16 欄位量
+ * 明顯超過 X 批 518 欄，依計畫在 A13／A14 切分，租減第
+ * A14 頁起與另採媒申待 Z／AA 批）。後續 Z–AA 批逐表加入
+ * 其餘表號，本批檔案仍<b>不完整</b>，不得作為完整申報檔使用。
  *
  * <p><b>格式來源：</b>財政部財政資訊中心《114 年度營利事業所得稅電子
  * 結算申報（本稅部分）檔案格式》Ver114.1（115 年 2 月 3 日，官方
@@ -75,7 +79,21 @@ import java.util.Set;
  * 47 欄、C12 20 欄、C20 30 欄，合計 518 欄。X 批幾乎全欄
  * 人工補充（序號鍵），是否須填由使用者宣告、系統不做門檻／
  * 適用性判斷，宣告與明細鍵矛盾整份拒絕（見 X 批 builder
- * 註解）。</p>
+ * 註解）。Y 批逐卡核對租稅減免格式 Ver114.1（115 年 2 月 3 日）：
+ * A11 23 欄、A12 21 欄、A20 42 欄、A31 17 欄、A33 5 欄、
+ * A41 9 欄、A42 33 欄、A43 16 欄、A44 14 欄、A61 8 欄、
+ * A62 12 欄、A64 14 欄、AP1 8 欄、AP2 16 欄、AP3 7 欄、
+ * AP4 12 欄、AP5 9 欄、AP6 11 欄、AP7 12 欄、AP8 5 欄、
+ * AP9 12 欄、通報單 11 表（A81／A82／A84／A85／A91–A94／
+ * AA1–AA3）各 42 欄共用 builder、AB1 兩卡 21／27 欄、
+ * AC1 25 欄、AD1 23 欄、AD2 28 欄；不重複計通報單共用規格
+ * 之相異欄位定義合計 430 欄，逐表計（含通報單 12 表）為
+ * 892 欄。租減通則第 5、7 點：所有表號同存一個檔、檔名
+ * 統編.001、基本資料置檔頭、按表號序存放，故租減表續接於
+ * 同一 .001 檔；本稅表號與租減 A 表號相對順序文件未明示
+ * 交錯方式，採本稅全部在前、租減依目錄序在後（推定口徑）。
+ * Y 批全手動補充（序號鍵），是否須填逐頁／逐表由使用者宣告、
+ * 系統不做減免適用性／核准判斷（見 Y 批 builder 註解）。</p>
  *
  * <p><b>定位（不可退化）：</b>{@value #OFFICIAL_POSITIONING} 與現行
  * 自訂營所稅 CSV 並存，不取代。機關團體、清算、國別報告書格式
@@ -118,6 +136,8 @@ public class CitOfficialExportService {
     public static final String OFFICIAL_POSITIONING =
             "營所稅結算申報媒體檔案（.001）格式已對照財政部財政資訊中心"
             + "《114 年度營利事業所得稅電子結算申報（本稅部分）檔案格式》"
+            + "與《114 年度營利事業所得稅電子結算申報（租稅減免部分）"
+            + "檔案格式》"
             + "Ver114.1（115 年 2 月 3 日）；目前含基本資料（001）、"
             + "損益及稅額計算表（010）、所得基本稅額申報表（020）、"
             + "資產負債表（030）、營業成本明細表"
@@ -131,8 +151,16 @@ public class CitOfficialExportService {
             + "彙總表（B40）、關係人交易明細表（B50／B51）、跨國企業集團"
             + "揭露（B60／B61）、受控外國企業所得明細表（B70–B73）、"
             + "房地合一明細表（C10／C11／C12／C20）、財產目錄（110）、"
-            + "股東股份轉讓通報表（120），"
-            + "整份申報書其餘表（租稅減免、另採媒申等）"
+            + "股東股份轉讓通報表（120），以及租稅減免前段第 A1–A13 頁"
+            + "（都更投資抵減 A11／A12、廢止前促產通報 A20、各年度"
+            + "投資抵減 A31／A33、合併分割收購抵減及虧損扣抵"
+            + "A41／A42／A43／A44／A61／A62／A64、讓與分割免稅"
+            + "AP1／AP2／AP3／AP4／AP5／AP6／AP7／AP8／AP9、"
+            + "減免稅額通報單 A81／A82／A84／A85／A91／A92／A93／"
+            + "A94／AA1／AA2／AA3、"
+            + "觀光投資抵減 AB1、縮短耐用年數 AC1、設備技術投資抵減"
+            + "AD1／AD2），"
+            + "整份申報書其餘表（租稅減免第 A14 頁起、另採媒申等）"
             + "尚未實作，本檔不完整、不可作為完整申報檔；機關團體、清算、"
             + "國別報告書不在範圍。仍非申報本身，官方審核程式檢核與遞送"
             + "不在本系統範圍，僅供內部試算（INTERNAL_ESTIMATE_ONLY），"
@@ -144,7 +172,13 @@ public class CitOfficialExportService {
             "09A", "09B", "09C", "09D", "130", "151", "160", "05D",
             "B10", "B20", "B30", "B40", "B50", "B51", "B60", "B61",
             "B70", "B71", "B72", "B73", "C10", "C11", "C12", "C20",
-            "110", "120");
+            "110", "120",
+            // Y 批租稅減免前段（本稅之後、租減目錄序；推定口徑）
+            "A11", "A12", "A20", "A31", "A33",
+            "A41", "A42", "A43", "A44", "A61", "A62", "A64",
+            "AP1", "AP2", "AP3", "AP4", "AP5", "AP6", "AP7", "AP8", "AP9",
+            "A81", "A82", "A84", "A85", "A91", "A92", "A93", "A94",
+            "AA1", "AA2", "AA3", "AB1", "AC1", "AD1", "AD2");
 
     /**
      * 帳上組裝資料（金額以分計）。
@@ -296,7 +330,13 @@ public class CitOfficialExportService {
             "股東每股淨值", "股東已發行股數",
             // X 批宣告鍵（是否須填由使用者宣告，不判斷門檻）
             "表三填寫", "關係人明細填寫", "關係人彙總填寫",
-            "關係人交易明細填寫", "跨國揭露填寫", "房地44填寫", "房地245填寫");
+            "關係人交易明細填寫", "跨國揭露填寫", "房地44填寫", "房地245填寫",
+            // Y 批租減宣告鍵（逐頁／逐表，必填 Y/N，不判斷適用性）
+            "租減A1填寫", "租減A20填寫", "租減A3填寫", "租減A4填寫",
+            "租減A7填寫", "租減A81填寫", "租減A82填寫", "租減A84填寫",
+            "租減A85填寫", "租減A91填寫", "租減A92填寫", "租減A93填寫",
+            "租減A94填寫", "租減AA1填寫", "租減AA2填寫", "租減AA3填寫",
+            "租減AB1填寫", "租減AC1填寫", "租減AD填寫");
 
     private static final List<String> KEY_PREFIXES = List.of(
             "調整.", "稅額.", "調節.",
@@ -324,7 +364,15 @@ public class CitOfficialExportService {
                 || key.matches("(外籍|關係人負債明細|關係人基本細項|一次性調整"
                         + "|關係人|關係人彙總|關係人交易|集團成員|國別成員"
                         + "|CFC|CFC虧損|CFC獲配|CFC收益|房地44|房地表五"
-                        + "|房地245)\\d+\\..+");
+                        + "|房地245)\\d+\\..+")
+                // Y 批租減序號鍵（明細 租減<表號>明細<序>.<官方序號>；
+                // 單筆 租減<表號>.<官方序號>；AB1 兩卡 租減AB1卡1/卡2.）
+                || key.matches("租減(A11|A20|A31|A41|A42|A61|A62|A64"
+                        + "|AP1|AP3|AP5|AP6|AP7|AP8|AP9|A81|A82|A84|A85"
+                        + "|A91|A92|A93|A94|AA1|AA2|AA3|AC1|AD1|AD2)"
+                        + "明細\\d+\\..+")
+                || key.matches("租減(A12|A33|A43|A44|AP2|AP4)\\..+")
+                || key.matches("租減AB1卡[12]\\..+");
     }
 
     /** 解析補充文字區（每行 鍵=值，# 開頭與空行略過；未知鍵／重複鍵拒絕）。 */
@@ -421,6 +469,8 @@ public class CitOfficialExportService {
                 balance.propertyMethod()));
         // W 批 120（110 之後；是否需填 C4 與 130 01 卡序號 16 一致）
         records.addAll(buildShareTransfer(s, gui, balance, investors.needC4()));
+        // Y 批租稅減免前段 A1–A13（本稅表之後同一 .001 檔，推定序）
+        records.addAll(buildTaxRelief(s, gui, rocYear, income, earningsExempt));
 
         String content = CitMediaFormatEngine.assembleFile(records, TABLE_ORDER);
         return new ExportResult(content, fileName, records.size(),
@@ -2733,6 +2783,22 @@ public class CitOfficialExportService {
                                             Map<Integer, String> derived,
                                             Set<Integer> optionalSeqs,
                                             Set<Integer> requiredSeqs) {
+        return manualRecord(s, gui, table, serial, prefix, fields, derived,
+                optionalSeqs, requiredSeqs, Set.of());
+    }
+
+    /**
+     * 同上，preserveSeqs 為 N 型編號欄（Y 批次數別／項號，官方
+     * 備註自「01」編起）：保留人工輸入之前導零並驗兩位數字，
+     * 不經整數正規化（金額欄仍整元正規化）。
+     */
+    private static MediaRecord manualRecord(Map<String, String> s, String gui,
+                                            String table, String serial,
+                                            String prefix, List<FieldDef> fields,
+                                            Map<Integer, String> derived,
+                                            Set<Integer> optionalSeqs,
+                                            Set<Integer> requiredSeqs,
+                                            Set<Integer> preserveSeqs) {
         Set<Integer> seqs = new java.util.HashSet<>();
         for (FieldDef field : fields) {
             seqs.add(field.seq());
@@ -2789,7 +2855,14 @@ public class CitOfficialExportService {
                 continue;
             }
             if (field.type() == CitMediaFormatEngine.FieldType.N) {
-                if (field.scale() == 0) {
+                if (preserveSeqs.contains(seq)) {
+                    if (!value.matches("\\d{" + field.length() + "}")
+                            || Integer.parseInt(value) < 1) {
+                        throw new BusinessException("補充輸入「" + key
+                                + "」須為 " + field.length()
+                                + " 位數字編號（自 01 編起）");
+                    }
+                } else if (field.scale() == 0) {
                     value = String.valueOf(parseYuan(key, value));
                 } else if (!value.matches("-?\\d+(\\.\\d+)?")) {
                     throw new BusinessException("補充輸入「" + key
@@ -4033,6 +4106,1098 @@ public class CitOfficialExportService {
     // ------------------------------------------------------------------
     // W 批：130 投資人明細及分配盈餘表（第 9 頁，3 卡）
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Y 批：租稅減免前段 A1–A13（全手動補充、宣告制）
+    // ------------------------------------------------------------------
+
+    /**
+     * Y 批共用口徑：帳上無租稅減免核准／抵減資料來源，全欄人工
+     * 補充，鍵為 {@code 租減<表號>明細<序>.<官方序號>}（多筆）或
+     * {@code 租減<表號>.<官方序號>}（單筆；AB1 兩卡為
+     * {@code 租減AB1卡1.}／{@code 租減AB1卡2.}），序號對照租減
+     * Ver114.1 格式文件各卡欄項序號。是否須填逐頁／逐表由使用者
+     * 宣告（19 個 {@code 租減…填寫} 鍵，必填 Y／N），系統<b>不做
+     * 減免適用性／核准判斷</b>；宣告免填但有明細鍵、宣告應填但
+     * 缺明細、缺官方必填、非整元、未知鍵／序號、合計／衍生欄
+     * 人工輸入，整份拒絕。必填金額未填不視為 0（比照 X 批）。
+     * 投資人（股東）姓名／統一編號／地址等識別資料僅匯出時輸入，
+     * 不存 DB、不寫 log，錯誤訊息只指表號／序號／欄名／補充鍵，
+     * 不回顯其值。官方備註／欄名明示之公式衍生（不得覆寫）；
+     * 抵減率乘算等格式文件未明定之抵減公式不發明、不衍生；
+     * 官方未明定之勾稽一律標推定口徑。切分：A1–A16 相異欄位
+     * 定義逾 X 批 518 欄甚多，Y 批至第 A13 頁（相異 430 欄、
+     * 逐表 892 欄），第 A14 頁起待 Z 批。
+     */
+    private List<MediaRecord> buildTaxRelief(Map<String, String> s, String gui,
+                                             int rocYear, IncomeResult income,
+                                             boolean earningsExempt) {
+        List<MediaRecord> records = new ArrayList<>();
+        records.addAll(buildReliefUrbanRenewal(s, gui));
+        records.addAll(buildReliefNotice(s, gui, "A20", "租減A20填寫",
+                "依廢止前促進產業升級條例申報減免稅額通報單 A20",
+                Set.of("0711", "0921", "1511", "1512", "1611", "1711"),
+                List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefAnnualCredit(s, gui, income, earningsExempt));
+        records.addAll(buildReliefMerger(s, gui, rocYear));
+        records.addAll(buildReliefTransfer(s, gui));
+        // 通報單 11 表（A8–A10-2 頁；共用 builder，條文代號官方
+        // 未列全表者不限制代號值，僅驗 4 位文數字，推定口徑）
+        records.addAll(buildReliefNotice(s, gui, "A81", "租減A81填寫",
+                "依促進民間參與公共建設法申報減免稅額通報單 A81",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A82", "租減A82填寫",
+                "依都市更新條例申報減免稅額通報單 A82",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A84", "租減A84填寫",
+                "依新市鎮開發條例申報減免稅額通報單 A84",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A85", "租減A85填寫",
+                "依電影法及文化創意產業發展法申報減免稅額通報單 A85",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A91", "租減A91填寫",
+                "依廢止前獎勵投資條例申報減免稅額通報單 A91",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A92", "租減A92填寫",
+                "依科學工業園區設置管理條例申報減免稅額通報單 A92",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A93", "租減A93填寫",
+                "依獎勵民間參與交通建設條例申報減免稅額通報單 A93",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "A94", "租減A94填寫",
+                "依企業併購法申報減免稅額通報單 A94",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefNotice(s, gui, "AA1", "租減AA1填寫",
+                "依金融機構合併法、所得稅法、中小企業發展條例、發展"
+                        + "觀光條例、生技醫藥產業發展條例、資源回收再利用法"
+                        + "申報減免稅額通報單 AA1",
+                null, List.of("A", "B", "C", "D")));
+        // AA2 金額類別另有 E（官方備註：申報上一年度未分配盈餘減除金額）
+        records.addAll(buildReliefNotice(s, gui, "AA2", "租減AA2填寫",
+                "依產業創新條例、自由貿易港區設置管理條例、國際機場"
+                        + "園區發展條例申報減免稅額通報單 AA2",
+                null, List.of("A", "B", "C", "D", "E")));
+        records.addAll(buildReliefNotice(s, gui, "AA3", "租減AA3填寫",
+                "依運動產業發展條例、後備軍人召集優待條例申報減免"
+                        + "稅額通報單 AA3",
+                null, List.of("A", "B", "C", "D")));
+        records.addAll(buildReliefTourism(s, gui));
+        records.addAll(buildReliefAcceleratedDepreciation(s, gui));
+        records.addAll(buildReliefEquipment(s, gui));
+        return records;
+    }
+
+    /** 租減明細序號集合（鍵 {@code 租減<表號>明細<序>.<序號>}）。 */
+    private static java.util.TreeSet<Integer> reliefIndexes(
+            Map<String, String> s, String table) {
+        return detailIndexes(s, "租減" + table + "明細");
+    }
+
+    private static boolean hasReliefPrefix(Map<String, String> s, String prefix) {
+        return s.keySet().stream().anyMatch(key -> key.startsWith(prefix));
+    }
+
+    /** 宣告免填時該頁／表全部明細鍵矛盾拒絕。 */
+    private static void rejectReliefKeys(Map<String, String> s, String label,
+                                         String... prefixes) {
+        for (String prefix : prefixes) {
+            rejectPrefixKeys(s, prefix, label);
+        }
+    }
+
+    /** 衍生計算用人工金額（缺欄即拒絕，訊息只指鍵名）。 */
+    private static long reliefAmount(Map<String, String> s, String prefix,
+                                     int seq) {
+        String value = seqValue(s, prefix, seq);
+        if (value.isBlank()) {
+            throw new BusinessException("補充輸入缺少「" + prefix + seq
+                    + "」（必要欄位）");
+        }
+        return parseYuan(prefix + seq, value);
+    }
+
+    /** 項號（V2，自 01 至 99）格式檢核；回傳原值供對應勾稽。 */
+    private static String reliefItemNo(Map<String, String> s, String prefix,
+                                       int seq, String label) {
+        String value = seqValue(s, prefix, seq);
+        if (!value.matches("\\d{2}") || "00".equals(value)) {
+            throw new BusinessException("補充輸入「" + prefix + seq + "」"
+                    + label + "須為 01–99（官方備註）");
+        }
+        return value;
+    }
+
+    /**
+     * 減免稅額通報單共用 builder（A20、A81／A82／A84／A85、
+     * A91–A94、AA1–AA3，各 42 欄）：序號 4–42 為 13 組
+     * （條文代號 V4／金額類別 V1／金額 N14）循環（官方 PS）。
+     * 官方 13 組全列必要欄位與實際項目數不一致，本系統語意解讀：
+     * 每筆至少一組、組別自第 1 組連續填寫、未用尾組空白
+     * （推定口徑，不以虛構代號補齊）；同筆（條文代號，金額類別）
+     * 不得重複（官方「循序置放各不同代號之資料」，推定口徑）。
+     * allowedCodes 非 null 時條文代號限官方列示代號（A20 六碼）；
+     * 其餘表官方未列全表，僅驗 4 位文數字（推定口徑），不發明
+     * 代碼表。金額類別 A–D（AA2 另有 E）依官方備註。
+     */
+    private List<MediaRecord> buildReliefNotice(Map<String, String> s,
+                                                String gui, String table,
+                                                String declarationKey,
+                                                String label,
+                                                Set<String> allowedCodes,
+                                                List<String> categories) {
+        boolean fill = declaration(s, declarationKey);
+        String detailName = "租減" + table + "明細";
+        if (!fill) {
+            rejectDetailKeys(s, detailName + "\\d+\\..+",
+                    label + "宣告免填（" + declarationKey + "=N）");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> indexes = reliefIndexes(s, table);
+        if (indexes.isEmpty()) {
+            throw new BusinessException(label + "宣告應填（" + declarationKey
+                    + "=Y），須至少一筆明細（" + detailName + "1.4 等），拒絕匯出");
+        }
+        List<FieldDef> body = new ArrayList<>();
+        for (int group = 1; group <= 13; group++) {
+            int seq = 4 + (group - 1) * 3;
+            FieldDef code = FieldDef.v(seq, "減免項目(" + group + ")條文代號",
+                    4, true);
+            if (allowedCodes != null) {
+                code = code.allowed(allowedCodes.toArray(new String[0]));
+            }
+            body.add(code);
+            body.add(FieldDef.v(seq + 1, "減免項目(" + group + ")金額類別",
+                    1, true).allowed(categories.toArray(new String[0])));
+            body.add(FieldDef.n(seq + 2, "減免項目(" + group + ")金額",
+                    14, true, false));
+        }
+        List<FieldDef> fields = manualCardFields(table, "0001", false, body);
+        List<MediaRecord> records = new ArrayList<>();
+        int order = 0;
+        for (int index : indexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = detailName + index + ".";
+            int usedGroups = 0;
+            Set<String> pairs = new java.util.HashSet<>();
+            for (int group = 1; group <= 13; group++) {
+                int seq = 4 + (group - 1) * 3;
+                boolean present = !seqValue(s, prefix, seq).isBlank()
+                        || !seqValue(s, prefix, seq + 1).isBlank()
+                        || !seqValue(s, prefix, seq + 2).isBlank();
+                if (!present) {
+                    continue;
+                }
+                if (group != usedGroups + 1) {
+                    throw new BusinessException(label + "明細 " + index
+                            + " 減免項目組別須自第 1 組連續填寫（推定口徑），"
+                            + "拒絕匯出");
+                }
+                usedGroups = group;
+                String code = seqValue(s, prefix, seq);
+                if (allowedCodes == null && !code.matches("[0-9A-Za-z]{4}")) {
+                    throw new BusinessException("補充輸入「" + prefix + seq
+                            + "」條文代號須為 4 位文數字（推定口徑）");
+                }
+                if (!pairs.add(code + "|" + seqValue(s, prefix, seq + 1))) {
+                    throw new BusinessException(label + "明細 " + index
+                            + " 條文代號與金額類別組合重複（推定口徑），"
+                            + "拒絕匯出");
+                }
+            }
+            if (usedGroups == 0) {
+                throw new BusinessException(label + "明細 " + index
+                        + " 須至少填一組減免項目（推定口徑），拒絕匯出");
+            }
+            Set<Integer> optional = new java.util.HashSet<>();
+            for (int group = usedGroups + 1; group <= 13; group++) {
+                int seq = 4 + (group - 1) * 3;
+                optional.addAll(List.of(seq, seq + 1, seq + 2));
+            }
+            records.add(manualRecord(s, gui, table, serial, prefix, fields,
+                    Map.of(), optional, Set.of()));
+        }
+        return records;
+    }
+
+    /**
+     * 租減第 A1 頁都市更新投資抵減（A11 23 欄多筆＋A12 21 欄
+     * 單筆彙總）。A11 序號 4 序號依明細序號衍生（001 起，官方
+     * 備註）不得覆寫；抵減率上限 100%（推定口徑）；可抵減稅額
+     * (M) 之抵減公式格式文件未明定，不衍生、不勾稽（已知限制）。
+     * A12 項次別三組依位置衍生 1／2／3（官方備註編碼；序號
+     * 18–21 欄名原文作「(2)」，語意應為「(3)」，以語意解讀並
+     * 揭露）。宣告應填時兩卡皆須產出（推定口徑）。
+     */
+    private List<MediaRecord> buildReliefUrbanRenewal(Map<String, String> s,
+                                                      String gui) {
+        if (!declaration(s, "租減A1填寫")) {
+            rejectReliefKeys(s, "租減第 A1 頁都更投資抵減宣告免填（租減A1填寫=N）",
+                    "租減A11明細", "租減A12.");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> indexes = reliefIndexes(s, "A11");
+        if (indexes.isEmpty()) {
+            throw new BusinessException("租減第 A1 頁都更投資抵減宣告應填"
+                    + "（租減A1填寫=Y），須至少一筆明細（租減A11明細1.5 等），"
+                    + "拒絕匯出");
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        int order = 0;
+        for (int index : indexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減A11明細" + index + ".";
+            checkPercent(s, prefix, 19, "都更投資抵減明細表 A11 ");
+            records.add(manualRecord(s, gui, "A11", serial, prefix,
+                    manualCardFields("A11", serial, false,
+                            "4,序號,V,3,Y;"
+                            + "5,都市更新地區名稱,NV,50,Y;"
+                            + "6,事業概要開始規劃日期,D,7,Y;"
+                            + "7,主管機關審議通過都市更新事業計畫或權利變換計畫核定日期,D,7,Y;"
+                            + "8,預定完成日期,D,7,Y;9,實際完成日期,D,7,Y;"
+                            + "10,主管機關核發投資抵減證明日期,D,7,Y;"
+                            + "11,主管機關核發投資抵減證明文號,NV,30,Y;"
+                            + "12,擬定事業概要都市更新事業計畫書及權利變換計畫書製作費用,N,14,Y;"
+                            + "13,政府規費,N,14,Y;14,不動產估價費,N,14,Y;"
+                            + "15,建築設計費,N,14,Y;"
+                            + "16,更新作業其他專業技師報告費及簽證費,N,14,Y;"
+                            + "17,都市更新整合說明會協調會及公聽會費用,N,14,Y;"
+                            + "18,減政府補助款,N,14,Y;19,抵減率百分比,N,3.2,Y;"
+                            + "20,可抵減稅額M,N,14,Y;"
+                            + "21,以前年度累計已抵減稅額N,N,14,Y;"
+                            + "22,本年度抵減稅額O,N,14,Y;"
+                            + "23,屬最後年度不得留抵下年度稅額R,N,14,Y"),
+                    Map.of(4, String.format("%03d", index)),
+                    Set.of(), Set.of()));
+        }
+        records.add(manualRecord(s, gui, "A12", "0001", "租減A12.",
+                manualCardFields("A12", "0001", true,
+                        annualCreditSpec(4, 3, false)),
+                Map.of(4, "1", 10, "2", 16, "3"), Set.of(), Set.of()));
+        return records;
+    }
+
+    /**
+     * 各年度投資抵減項次組規格（項次別＋當年度／Y-1～Y-4 金額，
+     * 每組 6 欄）：A12 三組、A31 兩組（前置適用表號／法條）、
+     * A42 四組、AB1 02 卡四組、AD2 四組（前置適用法條）共用。
+     * amountOnly 為 true 時僅產生金額欄（項次別由呼叫端另列）。
+     */
+    private static String annualCreditSpec(int startSeq, int groups,
+                                           boolean amountOnly) {
+        StringBuilder spec = new StringBuilder();
+        String[] years = {"申報當年度Y", "Y-1年度", "Y-2年度", "Y-3年度",
+                "Y-4年度"};
+        for (int group = 1; group <= groups; group++) {
+            int seq = startSeq + (group - 1) * 6;
+            if (!amountOnly) {
+                spec.append(seq).append(",項次別(").append(group)
+                        .append("),V,1,Y+1+2+3+4;");
+            }
+            for (int y = 0; y < years.length; y++) {
+                spec.append(seq + 1 + y).append(',').append(years[y])
+                        .append("抵減稅額(").append(group).append("),N,14,Y;");
+            }
+        }
+        return spec.toString();
+    }
+
+    /**
+     * 租減第 A3 頁各年度適用各項投資抵減稅額計算明細表
+     * （A31 17 欄多筆＋A33 5 欄單筆）。適用法條依適用表號限
+     * 官方列示代號（表一 11 碼、表二 4 碼、表三 6 碼）；項次別
+     * 兩組人工擇填 1–4 且不得相同（推定口徑）。官方 PS：表一
+     * 發展觀光條例第 50 條（5000）不需產出對應 02 卡（A33）；
+     * 本系統語意解讀：全數明細皆屬該情形時 A33 可免填，其餘
+     * 情形 A33 必填（推定口徑）。A33 序號 4 備註「計入第 1 頁
+     * 第 95 欄」、序號 5「計入第 11 頁第 24 欄」，本系統作等額
+     * 勾稽（推定口徑）：序號 4 須等於 010 第 95 欄、序號 5 須
+     * 等於 160 項次 24（151／160 免填時須為 0）。
+     */
+    private List<MediaRecord> buildReliefAnnualCredit(Map<String, String> s,
+                                                      String gui,
+                                                      IncomeResult income,
+                                                      boolean earningsExempt) {
+        if (!declaration(s, "租減A3填寫")) {
+            rejectReliefKeys(s, "租減第 A3 頁各年度投資抵減宣告免填（租減A3填寫=N）",
+                    "租減A31明細", "租減A33.");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> indexes = reliefIndexes(s, "A31");
+        if (indexes.isEmpty()) {
+            throw new BusinessException("租減第 A3 頁各年度投資抵減宣告應填"
+                    + "（租減A3填寫=Y），須至少一筆明細（租減A31明細1.4 等），"
+                    + "拒絕匯出");
+        }
+        Map<String, Set<String>> laws = Map.of(
+                "1", Set.of("1000", "1021", "3502", "3700", "2900", "5000",
+                        "2300", "0530", "0632", "1022", "1023"),
+                "2", Set.of("0700", "7000", "1400", "2400"),
+                "3", Set.of("4000", "3300", "0730", "0631", "0731", "2711"));
+        List<MediaRecord> records = new ArrayList<>();
+        boolean needSummary = false;
+        int order = 0;
+        for (int index : indexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減A31明細" + index + ".";
+            String tableKind = seqValue(s, prefix, 4);
+            String law = seqValue(s, prefix, 5);
+            if (laws.containsKey(tableKind) && !laws.get(tableKind).contains(law)) {
+                throw new BusinessException("補充輸入「" + prefix + "5」適用法條"
+                        + "不在官方表" + tableKind + "列示代號內，拒絕匯出");
+            }
+            if (!("1".equals(tableKind) && "5000".equals(law))) {
+                needSummary = true;
+            }
+            String item1 = seqValue(s, prefix, 6);
+            String item2 = seqValue(s, prefix, 12);
+            if (!item1.isBlank() && item1.equals(item2)) {
+                throw new BusinessException("各年度投資抵減明細表 A31 明細 "
+                        + index + " 項次別兩組不得相同（推定口徑），拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "A31", serial, prefix,
+                    manualCardFields("A31", serial, false,
+                            "4,適用表號,V,1,Y+1+2+3;5,適用法條,V,4,Y;"
+                            + annualCreditSpec(6, 2, false))));
+        }
+        if (needSummary || hasReliefPrefix(s, "租減A33.")) {
+            long h = reliefAmount(s, "租減A33.", 4);
+            long i = reliefAmount(s, "租減A33.", 5);
+            requireEqual("各年度投資抵減 A33 序號 4 抵減當年度營所稅",
+                    h, "損益及稅額計算表 010 第 95 欄",
+                    income.single().getOrDefault(95, 0L));
+            requireEqual("各年度投資抵減 A33 序號 5 抵減未分配盈餘加徵稅額",
+                    i, "未分配盈餘申報書 160 項次 24",
+                    earningsExempt ? 0L : manualAmount(s, "未分配.24", 0L));
+            records.add(manualRecord(s, gui, "A33", "0001", "租減A33.",
+                    manualCardFields("A33", "0001", true,
+                            "4,抵減當年度營利事業所得稅h,N,14,Y;"
+                            + "5,抵減上一年度未分配盈餘加徵稅額i,N,14,Y")));
+        }
+        return records;
+    }
+
+    /**
+     * 租減第 A4–A6-1 頁合併、分割、收購投資抵減及虧損扣抵
+     * （A41 9 欄、A42 33 欄、A43 16 欄、A44 14 欄、A61 8 欄、
+     * A62 12 欄、A64 14 欄）。宣告應填時 A41 至少一筆（項號
+     * 01–99 不得重複，推定口徑）；A42 有鍵才產出，項號須對應
+     * A41（官方備註），合併分割收購適用法令依適用表號限官方
+     * 列示代號、原取得適用法律官方另許「其他：參考法律條文
+     * 代號表」故不限制值（僅驗 4 位文數字，推定口徑），項次別
+     * 四組依位置衍生 1–4，序號 33 官方備註適用表號為 1 時填列
+     * （非 1 時填入拒絕，語意解讀）。A43／A44 須成對產出
+     * （推定口徑）；A43 序號 9／15 依欄名公式 (1)-(2) 衍生，
+     * 序號 16 欄名原文作「(h-2)」語意應為「(i-2)」（揭露）；
+     * A44 與 A43 同符號欄（h-1／i-1／h／i）等額勾稽（推定
+     * 口徑）。A61／A62／A64 虧損扣抵三卡須成套產出（推定
+     * 口徑）；A62／A64 項號 00 為本申報公司、其餘須對應 A41
+     * （官方備註）；比率公式（C=(B)/(A) 等）捨入方式未明定，
+     * 不衍生僅驗上限 100%（推定口徑，已知限制）。A64 每家
+     * 參與公司 11 筆（申報年度至前 10 年，官方 PS 以 114–104
+     * 年度表述，本系統依課稅年度推定），年度須連續遞減；
+     * 序號 13 H2=F2+G2、序號 14 I2=E2-H2 依官方備註衍生，
+     * 惟申報年度列官方備註 F2／G2／H2／I2 填 0（與 I2 公式
+     * 不一致，以備註為準）、前一年度列 F2 填 0，人工填入
+     * 非零拒絕。次數別 N(2) 保留前導零。
+     */
+    private List<MediaRecord> buildReliefMerger(Map<String, String> s,
+                                                String gui, int rocYear) {
+        if (!declaration(s, "租減A4填寫")) {
+            rejectReliefKeys(s,
+                    "租減第 A4–A6-1 頁合併分割收購抵減宣告免填（租減A4填寫=N）",
+                    "租減A41明細", "租減A42明細", "租減A43.", "租減A44.",
+                    "租減A61明細", "租減A62明細", "租減A64明細");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> companyIndexes = reliefIndexes(s, "A41");
+        if (companyIndexes.isEmpty()) {
+            throw new BusinessException("租減第 A4–A6-1 頁宣告應填"
+                    + "（租減A4填寫=Y），須至少一筆參與公司明細"
+                    + "（租減A41明細1.4 等），拒絕匯出");
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        Set<String> companyItems = new java.util.HashSet<>();
+        int order = 0;
+        for (int index : companyIndexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減A41明細" + index + ".";
+            String item = reliefItemNo(s, prefix, 4, "消滅被分割或被收購公司項號");
+            if (!companyItems.add(item)) {
+                throw new BusinessException("合併分割收購明細表 A41 項號重複"
+                        + "（推定口徑），拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "A41", serial, prefix,
+                    manualCardFields("A41", serial, false,
+                            "4,消滅被分割或被收購公司項號,V,2,Y;"
+                            + "5,資料別,V,1,Y;"
+                            + "6,消滅被分割或被收購公司名稱,NV,30,Y;"
+                            + "7,消滅被分割或被收購公司統一編號,V,8,Y;"
+                            + "8,合併分割或收購基準日期,D,7,Y;"
+                            + "9,該公司參與註記,V,1,Y+1+2+3"),
+                    Map.of(5, "1"), Set.of(), Set.of()));
+        }
+        // A42 各年度投資抵減（有鍵才產出）
+        Map<String, Set<String>> mergerLaws = Map.of(
+                "1", Set.of("4222", "2100"),
+                "2", Set.of("4222", "1512", "2100"),
+                "3", Set.of("4222", "2100"));
+        order = 0;
+        for (int index : reliefIndexes(s, "A42")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減A42明細" + index + ".";
+            String item = reliefItemNo(s, prefix, 4, "消滅被分割或被收購公司項號");
+            if (!companyItems.contains(item)) {
+                throw new BusinessException("合併分割收購明細表 A42 明細 "
+                        + index + " 項號未對應 A41（官方備註），拒絕匯出");
+            }
+            String tableKind = seqValue(s, prefix, 6);
+            String law = seqValue(s, prefix, 7);
+            if (mergerLaws.containsKey(tableKind)
+                    && !mergerLaws.get(tableKind).contains(law)) {
+                throw new BusinessException("補充輸入「" + prefix + "7」"
+                        + "合併分割或收購適用法令不在官方列示代號內，拒絕匯出");
+            }
+            if (!seqValue(s, prefix, 8).matches("[0-9A-Za-z]{4}")) {
+                throw new BusinessException("補充輸入「" + prefix + "8」"
+                        + "原取得投資抵減適用法律須為 4 位文數字（推定口徑）");
+            }
+            Set<Integer> optional = Set.of();
+            if ("1".equals(tableKind)) {
+                requireSeq(s, prefix, 33,
+                        "合併分割收購明細表 A42 適用表號為 1 時序號 33 必要欄位");
+            } else {
+                optional = Set.of(33);
+                rejectSeq(s, prefix, 33, "適用表號非 1（序號 33 僅表號 1 填列）");
+            }
+            records.add(manualRecord(s, gui, "A42", serial, prefix,
+                    manualCardFields("A42", serial, false,
+                            "4,消滅被分割或被收購公司項號,V,2,Y;"
+                            + "5,資料別,V,1,Y;6,適用表號,V,1,Y+1+2+3;"
+                            + "7,合併分割或收購適用法令,V,4,Y;"
+                            + "8,原取得投資抵減適用法律,V,4,Y;"
+                            + annualCreditSpec(9, 4, false)
+                            + "33,投資於各項設備技術研究與發展人才培訓支出,N,14,Y"),
+                    Map.of(5, "2", 9, "1", 15, "2", 21, "3", 27, "4"),
+                    optional, Set.of()));
+        }
+        // A43／A44 當年度抵減計算（成對）
+        boolean hasA43 = hasReliefPrefix(s, "租減A43.");
+        boolean hasA44 = hasReliefPrefix(s, "租減A44.");
+        if (hasA43 != hasA44) {
+            throw new BusinessException("合併分割收購明細表 A43 與 A44 須成對"
+                    + "填寫（推定口徑），拒絕匯出");
+        }
+        if (hasA43) {
+            long seq9 = reliefAmount(s, "租減A43.", 5)
+                    - reliefAmount(s, "租減A43.", 7);
+            long seq15 = reliefAmount(s, "租減A43.", 11)
+                    - reliefAmount(s, "租減A43.", 13);
+            records.add(manualRecord(s, gui, "A43", "0001", "租減A43.",
+                    manualCardFields("A43", "0001", true,
+                            "4,資料別,V,1,Y;"
+                            + "5,合併後新設或存續公司應納稅額1,N,14,Y;"
+                            + "6,本年度實際抵減之稅額h,N,14,Y;"
+                            + "7,獨立計算應納稅額合計數2A,N,14,Y;"
+                            + "8,屬各消滅公司本年度實際已抵減投資抵減稅額合計數3h1,N,14,Y;"
+                            + "9,屬新設或存續公司應納稅額5,N,14,Y;"
+                            + "10,屬新設或存續公司本年度實際已抵減投資抵減稅額6h2,N,14,Y;"
+                            + "11,未分配盈餘加徵合併後新設或存續公司應納稅額1,N,14,Y;"
+                            + "12,未分配盈餘加徵本年度實際抵減之稅額i,N,14,Y;"
+                            + "13,未分配盈餘加徵獨立計算應納稅額合計數2B,N,14,Y;"
+                            + "14,未分配盈餘加徵屬各消滅公司已抵減稅額合計數3i1,N,14,Y;"
+                            + "15,未分配盈餘加徵屬新設或存續公司應納稅額5,N,14,Y;"
+                            + "16,未分配盈餘加徵屬新設或存續公司已抵減稅額6i2,N,14,Y"),
+                    Map.of(4, "3", 9, String.valueOf(seq9),
+                            15, String.valueOf(seq15)),
+                    Set.of(), Set.of()));
+            requireEqual("合併分割收購 A44 序號 5 h-1",
+                    reliefAmount(s, "租減A44.", 5),
+                    "合併分割收購 A43 序號 8 h-1",
+                    reliefAmount(s, "租減A43.", 8));
+            requireEqual("合併分割收購 A44 序號 6 i-1",
+                    reliefAmount(s, "租減A44.", 6),
+                    "合併分割收購 A43 序號 14 i-1",
+                    reliefAmount(s, "租減A43.", 14));
+            requireEqual("合併分割收購 A44 序號 10 h",
+                    reliefAmount(s, "租減A44.", 10),
+                    "合併分割收購 A43 序號 6 h",
+                    reliefAmount(s, "租減A43.", 6));
+            requireEqual("合併分割收購 A44 序號 11 i",
+                    reliefAmount(s, "租減A44.", 11),
+                    "合併分割收購 A43 序號 12 i",
+                    reliefAmount(s, "租減A43.", 12));
+            records.add(manualRecord(s, gui, "A44", "0001", "租減A44.",
+                    manualCardFields("A44", "0001", true,
+                            "4,資料別,V,1,Y;5,h減1,N,14,Y;6,i減1,N,14,Y;"
+                            + "7,e減1,N,14,Y;8,f減1,N,14,Y;9,g減1,N,14,Y;"
+                            + "10,h,N,14,Y;11,i,N,14,Y;12,e,N,14,Y;"
+                            + "13,f,N,14,Y;14,g,N,14,Y"),
+                    Map.of(4, "4"), Set.of(), Set.of()));
+        }
+        // A61／A62／A64 虧損扣抵（成套）
+        boolean hasA61 = !reliefIndexes(s, "A61").isEmpty();
+        boolean hasA62 = !reliefIndexes(s, "A62").isEmpty();
+        boolean hasA64 = !reliefIndexes(s, "A64").isEmpty();
+        if (hasA61 || hasA62 || hasA64) {
+            if (!(hasA61 && hasA62 && hasA64)) {
+                throw new BusinessException("合併分割虧損扣抵 A61／A62／A64"
+                        + " 須成套填寫（推定口徑），拒絕匯出");
+            }
+            order = 0;
+            for (int index : reliefIndexes(s, "A61")) {
+                String serial = String.format("%04d", ++order);
+                records.add(manualRecord(s, gui, "A61", serial,
+                        "租減A61明細" + index + ".",
+                        manualCardFields("A61", serial, false,
+                                "4,合併或分割註記,V,1,Y+1+2;"
+                                + "5,合併或分割次數別,N,2,Y;"
+                                + "6,法令依據,V,1,Y+1+2;"
+                                + "7,合併或分割後總股權A,N,14,Y;"
+                                + "8,合併或分割基準日,D,7,Y"),
+                        Map.of(), Set.of(), Set.of(), Set.of(5)));
+            }
+            order = 0;
+            for (int index : reliefIndexes(s, "A62")) {
+                String serial = String.format("%04d", ++order);
+                String prefix = "租減A62明細" + index + ".";
+                String item = seqValue(s, prefix, 7);
+                if (!item.matches("\\d{2}")
+                        || (!"00".equals(item) && !companyItems.contains(item))) {
+                    throw new BusinessException("合併分割虧損扣抵 A62 明細 "
+                            + index + " 項號須為 00（本申報公司）或對應 A41"
+                            + "（官方備註），拒絕匯出");
+                }
+                checkPercent(s, prefix, 9, "合併分割虧損扣抵 A62 ");
+                checkPercent(s, prefix, 10, "合併分割虧損扣抵 A62 ");
+                checkPercent(s, prefix, 11, "合併分割虧損扣抵 A62 ");
+                records.add(manualRecord(s, gui, "A62", serial, prefix,
+                        manualCardFields("A62", serial, false,
+                                "4,合併或分割註記,V,1,Y+1+2;"
+                                + "5,合併或分割次數別,N,2,Y;"
+                                + "6,法令依據,V,1,Y+1+2;"
+                                + "7,各參與合併或分割公司項號,V,2,Y;"
+                                + "8,合併分割後持有股權B,N,14,Y;"
+                                + "9,合併分割後持有股權比例C百分比,N,3.2,Y;"
+                                + "10,被分割公司股權分割比例B撇百分比,N,3.2,Y;"
+                                + "11,比例C撇百分比,N,3.2,Y;"
+                                + "12,合併或分割基準日,D,7,Y"),
+                        Map.of(), Set.of(), Set.of(), Set.of(5)));
+            }
+            // A64 每家 11 筆年度列（申報年度至前 10 年遞減）
+            java.util.TreeSet<Integer> lossIndexes = reliefIndexes(s, "A64");
+            Map<String, List<Integer>> groups = new LinkedHashMap<>();
+            for (int index : lossIndexes) {
+                String prefix = "租減A64明細" + index + ".";
+                String item = seqValue(s, prefix, 7);
+                if (!item.matches("\\d{2}")
+                        || (!"00".equals(item) && !companyItems.contains(item))) {
+                    throw new BusinessException("合併分割虧損扣抵 A64 明細 "
+                            + index + " 項號須為 00（本申報公司）或對應 A41"
+                            + "（官方備註），拒絕匯出");
+                }
+                String key = seqValue(s, prefix, 4) + "|"
+                        + seqValue(s, prefix, 5) + "|"
+                        + seqValue(s, prefix, 6) + "|" + item;
+                groups.computeIfAbsent(key, k -> new ArrayList<>()).add(index);
+            }
+            order = 0;
+            for (var entry : groups.entrySet()) {
+                List<Integer> group = entry.getValue();
+                if (group.size() != 11) {
+                    throw new BusinessException("合併分割虧損扣抵 A64 每家參與"
+                            + "公司須填滿 11 筆年度紀錄（官方 PS），拒絕匯出");
+                }
+                for (int row = 0; row < group.size(); row++) {
+                    int index = group.get(row);
+                    String prefix = "租減A64明細" + index + ".";
+                    int expectedYear = rocYear - row;
+                    String year = seqValue(s, prefix, 8);
+                    if (!year.equals(String.format("%03d", expectedYear))) {
+                        throw new BusinessException("合併分割虧損扣抵 A64 明細 "
+                                + index + " 年度須依申報年度至前 10 年連續"
+                                + "遞減（官方 PS，推定口徑），拒絕匯出");
+                    }
+                    long e2 = reliefAmount(s, prefix, 10);
+                    long f2 = reliefAmount(s, prefix, 11);
+                    long g2 = reliefAmount(s, prefix, 12);
+                    if (row == 0 && (f2 != 0 || g2 != 0)) {
+                        throw new BusinessException("合併分割虧損扣抵 A64 明細 "
+                                + index + " 申報年度列 F2／G2 須填 0"
+                                + "（官方備註），拒絕匯出");
+                    }
+                    if (row == 1 && f2 != 0) {
+                        throw new BusinessException("合併分割虧損扣抵 A64 明細 "
+                                + index + " 前一年度列 F2 須填 0"
+                                + "（官方備註），拒絕匯出");
+                    }
+                    long h2 = f2 + g2;
+                    long i2 = row == 0 ? 0L : e2 - h2;
+                    String serial = String.format("%04d", ++order);
+                    records.add(manualRecord(s, gui, "A64", serial, prefix,
+                            manualCardFields("A64", serial, false,
+                                    "4,合併或分割註記,V,1,Y+1+2;"
+                                    + "5,合併或分割次數別,N,2,Y;"
+                                    + "6,法令依據,V,1,Y+1+2;"
+                                    + "7,消滅被分割或被收購公司項號,V,2,Y;"
+                                    + "8,年度,D,3,Y;"
+                                    + "9,核定尚未扣除虧損金額D2,N,14,Y;"
+                                    + "10,按比例可扣除金額E2,N,14,Y;"
+                                    + "11,截至前年度止累計已扣除餘額F2,N,14,Y;"
+                                    + "12,本年度扣除金額G2,N,14,Y;"
+                                    + "13,截至本年度止累計扣除金額H2,N,14,Y;"
+                                    + "14,截至本年度止未扣除餘額I2,N,14,Y"),
+                            Map.of(13, String.valueOf(h2),
+                                    14, String.valueOf(i2)),
+                            Set.of(), Set.of(), Set.of(5)));
+                }
+            }
+        }
+        return records;
+    }
+
+    /**
+     * 租減第 A7 頁讓與／分割免稅（AP1 8 欄、AP2 16 欄、AP3
+     * 7 欄、AP4 12 欄、AP5 9 欄、AP6 11 欄、AP7 12 欄、AP8
+     * 5 欄、AP9 12 欄）。宣告應填時 AP1 至少一筆（項號 01–99
+     * 不得重複，推定口徑），其餘卡有鍵才產出（讓與／分割分支
+     * 由使用者擇填，系統不判斷適用性）。公式衍生：AP2 序號 16
+     * (F)=(D)-(E)、AP3 序號 7 帳面價值 (K)=(G)-(H)（AP4 備註
+     * 公式推定）、AP4 序號 6 (K)=(G)-(H)／序號 10 (P)=(N)-(K)、
+     * AP7 序號 8 (X)=(W)-(V)；AP6 序號 4 固定 1、AP9 序號 5
+     * 固定 2 衍生不得覆寫。AP2 收入比例官方備註須大於 50、
+     * 上限 100（推定口徑），比率捨入未明定不衍生。AP4 合計與
+     * AP3 明細加總等額勾稽（推定口徑，兩卡皆產出時）；AP5 項號
+     * 須對應 AP1（推定口徑）；AP7 每部門須有合計列（官方 PS：
+     * 合計數存放於該部門最後一筆之下一筆；PS 原文稱序號 6 填
+     * 「合計」，惟序號 5 為項目名稱、序號 6 為價值，以語意
+     * 解讀序號 5 填「合計」並揭露），合計列 (V)／(W)／(X) 須
+     * 等於該部門明細加總（推定口徑）；AP8／AP9 部門項號須
+     * 對應 AP7（推定口徑，AP7 產出時）。證號註記依通則第 8 點
+     * 代碼。股東姓名／統一編號／地址為識別資料，錯誤不回顯。
+     */
+    private List<MediaRecord> buildReliefTransfer(Map<String, String> s,
+                                                  String gui) {
+        if (!declaration(s, "租減A7填寫")) {
+            rejectReliefKeys(s, "租減第 A7 頁讓與分割免稅宣告免填（租減A7填寫=N）",
+                    "租減AP1明細", "租減AP2.", "租減AP3明細", "租減AP4.",
+                    "租減AP5明細", "租減AP6明細", "租減AP7明細",
+                    "租減AP8明細", "租減AP9明細");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> companyIndexes = reliefIndexes(s, "AP1");
+        if (companyIndexes.isEmpty()) {
+            throw new BusinessException("租減第 A7 頁宣告應填（租減A7填寫=Y），"
+                    + "須至少一筆受讓公司明細（租減AP1明細1.4 等），拒絕匯出");
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        Set<String> companyItems = new java.util.HashSet<>();
+        int order = 0;
+        for (int index : companyIndexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AP1明細" + index + ".";
+            String item = reliefItemNo(s, prefix, 4, "受讓公司項號");
+            if (!companyItems.add(item)) {
+                throw new BusinessException("讓與分割免稅明細表 AP1 項號重複"
+                        + "（推定口徑），拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "AP1", serial, prefix,
+                    manualCardFields("AP1", serial, false,
+                            "4,受讓或分割後既存或新設公司項號,V,2,Y;"
+                            + "5,讓與或分割註記,V,1,Y+1+2;"
+                            + "6,公司名稱,NV,30,Y;7,統一編號,V,8,Y;"
+                            + "8,基準日期,D,7,Y")));
+        }
+        if (hasReliefPrefix(s, "租減AP2.")) {
+            for (int seq = 11; seq <= 13; seq++) {
+                String value = seqValue(s, "租減AP2.", seq);
+                checkPercent(s, "租減AP2.", seq, "讓與分割免稅明細表 AP2 ");
+                if (!value.isBlank()
+                        && new BigDecimal(value).compareTo(
+                                new BigDecimal("50")) <= 0) {
+                    throw new BusinessException("讓與分割免稅明細表 AP2 序號 "
+                            + seq + " 讓與營業項目收入比例須大於 50"
+                            + "（官方備註），拒絕匯出");
+                }
+            }
+            long f = reliefAmount(s, "租減AP2.", 14)
+                    - reliefAmount(s, "租減AP2.", 15);
+            records.add(manualRecord(s, gui, "AP2", "0001", "租減AP2.",
+                    manualCardFields("AP2", "0001", true,
+                            "4,讓與營業項目名稱,NV,25,Y;"
+                            + "5,讓與營業項目收入A前一年度,N,14,Y;"
+                            + "6,讓與營業項目收入A前二年度,N,14,Y;"
+                            + "7,讓與營業項目收入A前三年度,N,14,Y;"
+                            + "8,全部營業收入B前一年度,N,14,Y;"
+                            + "9,全部營業收入B前二年度,N,14,Y;"
+                            + "10,全部營業收入B前三年度,N,14,Y;"
+                            + "11,讓與營業項目收入比例C前一年度百分比,N,3.2,Y;"
+                            + "12,讓與營業項目收入比例C前二年度百分比,N,3.2,Y;"
+                            + "13,讓與營業項目收入比例C前三年度百分比,N,3.2,Y;"
+                            + "14,讓與營業項目價格D,N,14,Y;"
+                            + "15,讓與營業項目成本及費用E,N,14,Y;"
+                            + "16,讓與營業項目損益F,N,14,YV"),
+                    Map.of(16, String.valueOf(f)), Set.of(), Set.of()));
+        }
+        long sumG = 0;
+        long sumH = 0;
+        order = 0;
+        for (int index : reliefIndexes(s, "AP3")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AP3明細" + index + ".";
+            long g = reliefAmount(s, prefix, 5);
+            long h = reliefAmount(s, prefix, 6);
+            sumG += g;
+            sumH += h;
+            records.add(manualRecord(s, gui, "AP3", serial, prefix,
+                    manualCardFields("AP3", serial, false,
+                            "4,讓與財產名稱,NV,25,Y;"
+                            + "5,讓與財產成本G,N,14,Y;"
+                            + "6,截至讓與日止累計折舊攤折數H,N,14,Y;"
+                            + "7,截至讓與日之帳面價值K,N,14,Y"),
+                    Map.of(7, String.valueOf(g - h)), Set.of(), Set.of()));
+        }
+        if (hasReliefPrefix(s, "租減AP4.")) {
+            if (order > 0) {
+                requireEqual("讓與分割免稅 AP4 序號 4 合計讓與財產成本",
+                        reliefAmount(s, "租減AP4.", 4),
+                        "讓與分割免稅 AP3 明細成本加總", sumG);
+                requireEqual("讓與分割免稅 AP4 序號 5 合計累計折舊",
+                        reliefAmount(s, "租減AP4.", 5),
+                        "讓與分割免稅 AP3 明細累計折舊加總", sumH);
+            }
+            checkPercent(s, "租減AP4.", 8, "讓與分割免稅明細表 AP4 ");
+            long k = reliefAmount(s, "租減AP4.", 4)
+                    - reliefAmount(s, "租減AP4.", 5);
+            long p = reliefAmount(s, "租減AP4.", 9) - k;
+            records.add(manualRecord(s, gui, "AP4", "0001", "租減AP4.",
+                    manualCardFields("AP4", "0001", true,
+                            "4,合計讓與財產成本G,N,14,Y;"
+                            + "5,合計截至讓與日止累計折舊攤折數H,N,14,Y;"
+                            + "6,合計截至讓與日之帳面價值K,N,14,Y;"
+                            + "7,截至讓與日止資產負債表資產總額L,N,14,Y;"
+                            + "8,讓與財產比例M百分比,N,3.2,Y;"
+                            + "9,讓與財產價格N,N,14,Y;"
+                            + "10,讓與財產損益P,N,14,YV;"
+                            + "11,讓與營業或財產所得免徵營所稅合計數T,N,14,YV;"
+                            + "12,已辦理減資金額,N,14,Y"),
+                    Map.of(6, String.valueOf(k), 10, String.valueOf(p)),
+                    Set.of(), Set.of()));
+        }
+        order = 0;
+        for (int index : reliefIndexes(s, "AP5")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AP5明細" + index + ".";
+            String item = seqValue(s, prefix, 4);
+            if (!companyItems.contains(item)) {
+                throw new BusinessException("讓與分割免稅明細表 AP5 明細 "
+                        + index + " 項號未對應 AP1（推定口徑），拒絕匯出");
+            }
+            checkPercent(s, prefix, 8, "讓與分割免稅明細表 AP5 ");
+            records.add(manualRecord(s, gui, "AP5", serial, prefix,
+                    manualCardFields("AP5", serial, false,
+                            "4,受讓或分割後既存或新設公司項號,N,2,Y;"
+                            + "5,取得受讓公司具表決權股數Y,N,14,Y;"
+                            + "6,取得受讓公司具表決權總金額R,N,14,Y;"
+                            + "7,本次讓與營業及財產價格合計Q,N,14,Y;"
+                            + "8,具表決權股份佔全部讓與價格比例S百分比,N,3.2,Y;"
+                            + "9,免徵營利事業所得額T,N,14,YV"),
+                    Map.of(), Set.of(), Set.of(), Set.of(4)));
+        }
+        order = 0;
+        for (int index : reliefIndexes(s, "AP6")) {
+            String serial = String.format("%04d", ++order);
+            records.add(manualRecord(s, gui, "AP6", serial,
+                    "租減AP6明細" + index + ".",
+                    manualCardFields("AP6", serial, false,
+                            "4,讓與或分割註記,V,1,Y;"
+                            + "5,投資人股東名稱,NV,30,Y;"
+                            + "6,身分證營利事業統一編號,V,10,Y;"
+                            + "7,證號註記,V,1,Y+0+1+2+4+5+6+7+8;"
+                            + "8,出生設立日期,D,7,Y;"
+                            + "9,戶籍營業地址,NV,50,Y;"
+                            + "10,分配股份數Y,N,14,Y;"
+                            + "11,每股價值,N,12.1,Y"),
+                    Map.of(4, "1"), Set.of(), Set.of()));
+        }
+        // AP7 分割部門損益（含合計列）
+        java.util.TreeSet<Integer> divisionIndexes = reliefIndexes(s, "AP7");
+        Set<String> divisionItems = new java.util.HashSet<>();
+        Map<String, long[]> divisionSums = new LinkedHashMap<>();
+        Map<String, Integer> divisionLast = new LinkedHashMap<>();
+        for (int index : divisionIndexes) {
+            String prefix = "租減AP7明細" + index + ".";
+            String item = seqValue(s, prefix, 4);
+            divisionItems.add(item);
+            divisionLast.put(item, index);
+            if (!"合計".equals(seqValue(s, prefix, 5))) {
+                long[] sums = divisionSums.computeIfAbsent(item,
+                        k -> new long[3]);
+                sums[0] += reliefAmount(s, prefix, 6);
+                sums[1] += reliefAmount(s, prefix, 7);
+                sums[2] += reliefAmount(s, prefix, 7)
+                        - reliefAmount(s, prefix, 6);
+            }
+        }
+        order = 0;
+        for (int index : divisionIndexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AP7明細" + index + ".";
+            String item = seqValue(s, prefix, 4);
+            boolean totalRow = "合計".equals(seqValue(s, prefix, 5));
+            if (divisionLast.get(item) == index && !totalRow) {
+                throw new BusinessException("讓與分割免稅明細表 AP7 部門項號 "
+                        + item + " 缺合計列（官方 PS），拒絕匯出");
+            }
+            if (totalRow) {
+                long[] sums = divisionSums.getOrDefault(item, new long[3]);
+                requireEqual("讓與分割免稅 AP7 合計列序號 6 帳面價值",
+                        reliefAmount(s, prefix, 6),
+                        "讓與分割免稅 AP7 部門明細帳面價值加總", sums[0]);
+                requireEqual("讓與分割免稅 AP7 合計列序號 7 出讓價格",
+                        reliefAmount(s, prefix, 7),
+                        "讓與分割免稅 AP7 部門明細出讓價格加總", sums[1]);
+            }
+            checkPercent(s, prefix, 12, "讓與分割免稅明細表 AP7 ");
+            long x = reliefAmount(s, prefix, 7) - reliefAmount(s, prefix, 6);
+            records.add(manualRecord(s, gui, "AP7", serial, prefix,
+                    manualCardFields("AP7", serial, false,
+                            "4,被分割之獨立營運部門項號,N,2,Y;"
+                            + "5,獨立營運部門資產負債項目,NV,10,Y;"
+                            + "6,截至分割基準日止帳面價值V,N,14,YV;"
+                            + "7,獨立營運部門資產負債出讓價格W,N,14,YV;"
+                            + "8,分割損益X,N,14,YV;"
+                            + "9,備註,NV,80,N;"
+                            + "10,取得受讓公司具表決權股數Y,N,14,Y;"
+                            + "11,取得受讓公司具表決權總金額R,N,14,Y;"
+                            + "12,具表決權股份總金額占全部出讓價格比例S百分比,N,3.2,Y"),
+                    Map.of(8, String.valueOf(x)), Set.of(), Set.of(),
+                    Set.of(4)));
+        }
+        order = 0;
+        for (int index : reliefIndexes(s, "AP8")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AP8明細" + index + ".";
+            if (!divisionIndexes.isEmpty()
+                    && !divisionItems.contains(seqValue(s, prefix, 4))) {
+                throw new BusinessException("讓與分割免稅明細表 AP8 明細 "
+                        + index + " 部門項號未對應 AP7（推定口徑），拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "AP8", serial, prefix,
+                    manualCardFields("AP8", serial, false,
+                            "4,被分割之獨立營運部門項號,N,2,Y;"
+                            + "5,分割產生之所得X,N,14,Y"),
+                    Map.of(), Set.of(), Set.of(), Set.of(4)));
+        }
+        order = 0;
+        for (int index : reliefIndexes(s, "AP9")) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AP9明細" + index + ".";
+            if (!divisionIndexes.isEmpty()
+                    && !divisionItems.contains(seqValue(s, prefix, 4))) {
+                throw new BusinessException("讓與分割免稅明細表 AP9 明細 "
+                        + index + " 部門項號未對應 AP7（推定口徑），拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "AP9", serial, prefix,
+                    manualCardFields("AP9", serial, false,
+                            "4,被分割之獨立營運部門項號,N,2,Y;"
+                            + "5,讓與或分割註記,V,1,Y;"
+                            + "6,投資人股東名稱,NV,30,Y;"
+                            + "7,身分證營利事業統一編號,V,10,Y;"
+                            + "8,證號註記,V,1,Y+0+1+2+4+5+6+7+8;"
+                            + "9,出生設立日期,D,7,Y;"
+                            + "10,戶籍營業地址,NV,50,Y;"
+                            + "11,分配股份數Y,N,14,Y;"
+                            + "12,每股價值,N,12.1,Y"),
+                    Map.of(5, "2"), Set.of(), Set.of(), Set.of(4)));
+        }
+        return records;
+    }
+
+    /**
+     * 租減第 A11 頁觀光投資抵減（AB1 01 卡 21 欄流水號 0001＋
+     * 02 卡 27 欄流水號 0002，同表號兩筆）。01 卡 (A)／(B)／(C)
+     * 細項金額全手動，抵減公式格式文件未明定，不衍生合計
+     * （已知限制）；02 卡項次別四組依位置衍生 1–4。宣告應填
+     * 時兩卡皆須產出（推定口徑）。
+     */
+    private List<MediaRecord> buildReliefTourism(Map<String, String> s,
+                                                String gui) {
+        if (!declaration(s, "租減AB1填寫")) {
+            rejectReliefKeys(s, "租減第 A11 頁觀光投資抵減宣告免填（租減AB1填寫=N）",
+                    "租減AB1卡1.", "租減AB1卡2.");
+            return List.of();
+        }
+        StringBuilder spec = new StringBuilder();
+        String[] items = {"A配合政府參與國際觀光宣傳推廣1",
+                "A配合政府參與國際觀光宣傳推廣2",
+                "A配合政府參與國際觀光宣傳推廣3",
+                "A配合政府參與國際觀光宣傳推廣4",
+                "A配合政府參與國際觀光宣傳推廣5",
+                "B配合政府參加國際觀光組織及旅遊展覽1",
+                "B配合政府參加國際觀光組織及旅遊展覽2",
+                "B配合政府參加國際觀光組織及旅遊展覽3",
+                "B配合政府參加國際觀光組織及旅遊展覽4",
+                "B配合政府參加國際觀光組織及旅遊展覽5",
+                "B配合政府參加國際觀光組織及旅遊展覽6",
+                "C配合政府推廣國際會議及會議旅遊1",
+                "C配合政府推廣國際會議及會議旅遊2",
+                "C配合政府推廣國際會議及會議旅遊3",
+                "C配合政府推廣國際會議及會議旅遊4",
+                "C配合政府推廣國際會議及會議旅遊5",
+                "C配合政府推廣國際會議及會議旅遊6",
+                "C配合政府推廣國際會議及會議旅遊7"};
+        for (int i = 0; i < items.length; i++) {
+            spec.append(4 + i).append(',').append(items[i]).append(",N,14,Y;");
+        }
+        return List.of(
+                manualRecord(s, gui, "AB1", "0001", "租減AB1卡1.",
+                        manualCardFields("AB1", "0001", true, spec.toString())),
+                manualRecord(s, gui, "AB1", "0002", "租減AB1卡2.",
+                        manualCardFields("AB1", "0002", true,
+                                annualCreditSpec(4, 4, false)),
+                        Map.of(4, "1", 10, "2", 16, "3", 22, "4"),
+                        Set.of(), Set.of()));
+    }
+
+    /**
+     * 租減第 A12 頁申請縮短耐用年數加速折舊清單（AC1 25 欄
+     * 多筆，每一設備一筆）。依據條例註記官方列 1／3／4／5／6
+     * （無 2）、加速折舊註記 1–6、折舊方法 1–3。公式衍生：
+     * 序號 15 (A-B)、20 (D)-(C)、22 F=E+D、23 H=A-E、
+     * 24 G=A-F（欄名／備註明示），不得覆寫。
+     */
+    private List<MediaRecord> buildReliefAcceleratedDepreciation(
+            Map<String, String> s, String gui) {
+        if (!declaration(s, "租減AC1填寫")) {
+            rejectDetailKeys(s, "租減AC1明細\\d+\\..+",
+                    "租減第 A12 頁縮短耐用年數宣告免填（租減AC1填寫=N）");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> indexes = reliefIndexes(s, "AC1");
+        if (indexes.isEmpty()) {
+            throw new BusinessException("租減第 A12 頁宣告應填（租減AC1填寫=Y），"
+                    + "須至少一筆明細（租減AC1明細1.4 等），拒絕匯出");
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        int order = 0;
+        for (int index : indexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AC1明細" + index + ".";
+            long a = reliefAmount(s, prefix, 13);
+            long b = reliefAmount(s, prefix, 14);
+            long c = reliefAmount(s, prefix, 17);
+            long d = reliefAmount(s, prefix, 19);
+            long e = reliefAmount(s, prefix, 21);
+            long f = e + d;
+            records.add(manualRecord(s, gui, "AC1", serial, prefix,
+                    manualCardFields("AC1", serial, false,
+                            "4,依據條例註記,V,1,Y+1+3+4+5+6;"
+                            + "5,加速折舊註記,V,1,Y+1+2+3+4+5+6;"
+                            + "6,折舊方法,V,1,Y+1+2+3;"
+                            + "7,資產名稱,NV,15,Y;8,核准日期,D,7,Y;"
+                            + "9,核准文號,NV,30,Y;10,單位,NV,2,Y;"
+                            + "11,數量,N,10,Y;12,取得日期,D,7,Y;"
+                            + "13,取得價格A,N,14,Y;14,預留殘值B,N,14,Y;"
+                            + "15,取得價格減預留殘值,N,14,Y;"
+                            + "16,一般折舊耐用年數,N,2,Y;"
+                            + "17,一般折舊法折舊數C,N,14,Y;"
+                            + "18,加速折舊耐用年數,N,2,Y;"
+                            + "19,加速折舊法折舊數D,N,14,Y;"
+                            + "20,減免所得額,N,14,YV;"
+                            + "21,截至上期止累計加速折舊金額E,N,14,Y;"
+                            + "22,截至本期止累計加速折舊額F,N,14,Y;"
+                            + "23,上期未折減餘額H,N,14,Y;"
+                            + "24,本期未折減餘額G,N,14,Y;"
+                            + "25,備註,NV,75,N"),
+                    Map.of(15, String.valueOf(a - b),
+                            20, String.valueOf(d - c),
+                            22, String.valueOf(f),
+                            23, String.valueOf(a - e),
+                            24, String.valueOf(a - f)),
+                    Set.of(), Set.of()));
+        }
+        return records;
+    }
+
+    /**
+     * 租減第 A13 頁設備或技術投資抵減（AD1 23 欄多筆，每一
+     * 設備一筆＋AD2 28 欄多筆各年度計算）。適用法條限官方
+     * 3700／2900；AD2 法條須對應 AD1 明細法條（推定口徑），
+     * 項次別四組依位置衍生 1–4。AD1 序號 21 (Q)=(M)-(N)-(O)-(R)
+     * 依官方備註衍生；抵減率上限 100%、抵減年限起年不得大於
+     * 迄年（推定口徑）；可抵減稅額 (M) 公式未明定不衍生。
+     * AD1 流水號 A000 為本表單獨另採媒申（官方 PS），屬另採
+     * 媒申獨立檔待 AA 批，本檔僅產出 0001 起之正常申報資料。
+     * 宣告應填時兩卡皆須至少一筆（推定口徑）。
+     */
+    private List<MediaRecord> buildReliefEquipment(Map<String, String> s,
+                                                   String gui) {
+        if (!declaration(s, "租減AD填寫")) {
+            rejectReliefKeys(s, "租減第 A13 頁設備技術抵減宣告免填（租減AD填寫=N）",
+                    "租減AD1明細", "租減AD2明細");
+            return List.of();
+        }
+        java.util.TreeSet<Integer> indexes = reliefIndexes(s, "AD1");
+        java.util.TreeSet<Integer> annualIndexes = reliefIndexes(s, "AD2");
+        if (indexes.isEmpty() || annualIndexes.isEmpty()) {
+            throw new BusinessException("租減第 A13 頁宣告應填（租減AD填寫=Y），"
+                    + "AD1 與 AD2 皆須至少一筆明細（推定口徑），拒絕匯出");
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        Set<String> laws = new java.util.HashSet<>();
+        int order = 0;
+        for (int index : indexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AD1明細" + index + ".";
+            laws.add(seqValue(s, prefix, 4));
+            checkPercent(s, prefix, 16, "設備技術投資抵減明細表 AD1 ");
+            String startYear = seqValue(s, prefix, 22);
+            String endYear = seqValue(s, prefix, 23);
+            if (startYear.matches("\\d{3}") && endYear.matches("\\d{3}")
+                    && Integer.parseInt(startYear) > Integer.parseInt(endYear)) {
+                throw new BusinessException("設備技術投資抵減明細表 AD1 明細 "
+                        + index + " 抵減年限起年大於迄年（推定口徑），拒絕匯出");
+            }
+            long q = reliefAmount(s, prefix, 17) - reliefAmount(s, prefix, 18)
+                    - reliefAmount(s, prefix, 19) - reliefAmount(s, prefix, 20);
+            records.add(manualRecord(s, gui, "AD1", serial, prefix,
+                    manualCardFields("AD1", serial, false,
+                            "4,適用法條,V,4,Y+3700+2900;"
+                            + "5,投資類別,V,1,Y+1+2;"
+                            + "6,機器設備或技術名稱,NV,30,Y;"
+                            + "7,數量,N,10,Y;8,單位,NV,2,Y;"
+                            + "9,訂購日期,D,7,Y;10,交貨日期,D,7,Y;"
+                            + "11,預訂安裝日期,D,7,Y;"
+                            + "12,目的事業主管機關核發證明日期,D,7,Y;"
+                            + "13,目的事業主管機關核發證明文號,NV,30,Y;"
+                            + "14,購置來源,V,1,Y+1+2+3;"
+                            + "15,實際成本,N,14,Y;16,抵減率百分比,N,3.2,Y;"
+                            + "17,可抵減稅額M,N,14,Y;"
+                            + "18,以前年度累計已抵減稅額N,N,14,Y;"
+                            + "19,本年度抵減稅額O,N,14,Y;"
+                            + "20,屬最後年度不得留抵下年度稅額R,N,14,Y;"
+                            + "21,尚未抵減稅額Q,N,14,Y;"
+                            + "22,抵減年限起年,D,3,Y;23,抵減年限迄年,D,3,Y"),
+                    Map.of(21, String.valueOf(q)), Set.of(), Set.of()));
+        }
+        order = 0;
+        for (int index : annualIndexes) {
+            String serial = String.format("%04d", ++order);
+            String prefix = "租減AD2明細" + index + ".";
+            if (!laws.contains(seqValue(s, prefix, 4))) {
+                throw new BusinessException("設備技術投資抵減明細表 AD2 明細 "
+                        + index + " 適用法條未對應 AD1 明細（推定口徑），"
+                        + "拒絕匯出");
+            }
+            records.add(manualRecord(s, gui, "AD2", serial, prefix,
+                    manualCardFields("AD2", serial, false,
+                            "4,適用法條,V,4,Y+3700+2900;"
+                            + annualCreditSpec(5, 4, false)),
+                    Map.of(5, "1", 11, "2", 17, "3", 23, "4"),
+                    Set.of(), Set.of()));
+        }
+        return records;
+    }
 
     private record InvestorsResult(List<MediaRecord> records, boolean needC4) {}
 

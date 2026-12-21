@@ -117,7 +117,7 @@ public class ReportTabController {
 @FXML private TextArea tetuSupplementArea;
 /** 扣繳官方分隔符號格式人工補充輸入（T 批）：證號別／地址／申報欄，鍵=值逐行，不存 DB。 */
 @FXML private TextArea whOfficialSupplementArea;
-/** 營所稅官方媒體檔案人工補充輸入（U／V／W／X 批）：基本資料／調整／明細欄，鍵=值逐行，不存 DB。 */
+/** 營所稅官方媒體檔案人工補充輸入（U／V／W／X／Y 批）：基本資料／調整／明細欄，鍵=值逐行，不存 DB。 */
 @FXML private TextArea citOfficialSupplementArea;
 @FXML private Label taxExportResultLabel;
 
@@ -926,15 +926,19 @@ host.showError("匯出失敗", e.getMessage());
     }
 
     /**
-     * 營所稅官方媒體檔案 .001 匯出（U／V／W／X 批）：基本資料（001）、
+     * 營所稅官方媒體檔案 .001 匯出（U／V／W／X／Y 批）：基本資料（001）、
      * 損益及稅額計算表（010）、基本稅額（020）、資產負債表（030）、
      * 營業成本（040）、其他費用（05A）、製造費用（05B）、研究發展費
      * （05C）、限額表（060）、扣繳調節（09A／09B）、外籍專業人士
      * （09C）、關係人揭露檢核（09D）、投資人明細（130）、盈餘分配
      * （151）、未分配盈餘（160）、退稅同意書（05D）、關係人／移轉
      * 訂價／跨國／CFC（B10–B73）、房地合一（C10–C20）、財產目錄
-     * （110）、股東轉讓（120），格式對照財政資訊中心
-     * 114 年度本稅檔案格式 Ver114.1；帳載／餘額自動組裝，基本資料與
+     * （110）、股東轉讓（120），以及租稅減免前段第 A1–A13 頁
+     * （A11／A12、A20、A31／A33、A41–A44／A61／A62／A64、
+     * AP1–AP9、通報單 A81／A82／A84／A85／A91–A94／AA1–AA3、
+     * AB1、AC1、AD1／AD2；全手動、逐頁／逐表宣告），格式對照
+     * 財政資訊中心 114 年度本稅及租稅減免檔案格式 Ver114.1；
+     * 帳載／餘額自動組裝，基本資料與
      * 調整欄由下方補充文字區人工輸入（鍵=值逐行，見
      * CitOfficialExportService.parseSupplementalText）；勾稽不一致、
      * 缺必填、非整元整份拒絕。檔案仍不完整，不可作為完整
@@ -952,7 +956,7 @@ host.showError("匯出失敗", e.getMessage());
             var supplement = citOfficialExportService.parseSupplementalText(
                     citOfficialSupplementArea.getText());
             var result = citOfficialExportService.exportOfficial(book, supplement);
-            String summary = "營所稅官方媒體檔案 " + taxYear + " 年度（001/010/020/030/040/05A/05B/05C/060/09A/09B/09C/09D/130/151/160/05D/B10/B20/B30/B40/B50/B51/B60/B61/B70/B71/B72/B73/C10/C11/C12/C20/110/120、共 "
+            String summary = "營所稅官方媒體檔案 " + taxYear + " 年度（001/010/020/030/040/05A/05B/05C/060/09A/09B/09C/09D/130/151/160/05D/B10/B20/B30/B40/B50/B51/B60/B61/B70/B71/B72/B73/C10/C11/C12/C20/110/120/A11/A12/A20/A31/A33/A41/A42/A43/A44/A61/A62/A64/AP1/AP2/AP3/AP4/AP5/AP6/AP7/AP8/AP9/A81/A82/A84/A85/A91/A92/A93/A94/AA1/AA2/AA3/AB1/AC1/AD1/AD2、共 "
                     + result.recordCount() + " 筆紀錄）：帳面淨利 " + result.bookNetYuan()
                     + "、課稅所得額 " + result.taxableYuan() + "、應納稅額 "
                     + result.taxYuan() + "、資產總額 " + result.balanceTotalYuan() + "（元）";
