@@ -160,6 +160,16 @@ public class CitOfficialExportTest {
                 "租減AA3填寫", "租減AB1填寫", "租減AC1填寫", "租減AD填寫")) {
             s.put(key, "N");
         }
+        // Z 批：租減後段 A14 起逐頁宣告免填（21 鍵必填）
+        for (String key : List.of("租減A14填寫", "租減A141填寫", "租減A142填寫",
+                "租減A15填寫", "租減A151填寫", "租減A152填寫",
+                "租減A153填寫", "租減A154填寫", "租減A16填寫",
+                "租減A17填寫", "租減A18填寫", "租減A181填寫",
+                "租減A19填寫", "租減A20頁填寫", "租減A21填寫",
+                "租減A22填寫", "租減A27填寫", "租減A28填寫",
+                "租減A29填寫", "租減A30填寫", "租減A32填寫")) {
+            s.put(key, "N");
+        }
         return s;
     }
 
@@ -527,7 +537,7 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W+X+Y: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
+    @DisplayName("U+V+W+X+Y+Z: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
     void positioning() {
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
                 .contains("INTERNAL_ESTIMATE_ONLY"));
@@ -540,7 +550,9 @@ public class CitOfficialExportTest {
                 "B70", "C10", "C11", "C12", "C20", "110", "120",
                 "A11", "A12", "A20", "A31", "A33", "A41", "A42", "A43",
                 "A44", "A61", "A62", "A64", "AP1", "AP9", "A81", "AA3",
-                "AB1", "AC1", "AD1", "AD2", "第 A14 頁起",
+                "AB1", "AC1", "AD1", "AD2", "AW1", "AW6", "AF1", "AF9",
+                "AG1", "AH1", "AO1", "AU1", "AQ1", "AR1", "AS1", "AS97",
+                "ASA8", "AT1", "AT4", "AV1", "AX1", "AY1", "租稅減免全表完成",
                 "租稅減免", "另採媒申")) {
             assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains(table),
                     table);
@@ -2160,10 +2172,108 @@ public class CitOfficialExportTest {
                         + "租減AB1卡1.4=10000\n租減AB1卡2.5=1000\n"
                         + "租減AA2明細1.4=1000\n");
         assertEquals("Y", parsed.values().get("租減AD填寫"));
-        assertThrows(BusinessException.class,
-                () -> exporter.parseSupplementalText("租減A14填寫=N"));
+        // Z 批起租減A14填寫為已知宣告鍵（Y 批未知鍵斷言更新）
+        assertEquals("N", exporter.parseSupplementalText("租減A14填寫=N")
+                .values().get("租減A14填寫"));
         assertThrows(BusinessException.class,
                 () -> exporter.parseSupplementalText("租減A11.5=測試地區"));
+    }
+
+
+    // ------------------------------------------------------------------
+    // Z 批測試（租稅減免後段 A14 起）
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("Z: A14 頁 AW1 兩卡＋AW2 宣告應填產出（流水號 0001／0002 起）")
+    void reliefZA14() {
+        Map<String, String> s = supplement();
+        s.put("租減A14填寫", "Y");
+        s.put("租減AW1卡1.4", "1");
+        s.put("租減AW1卡1.5", "其他機關");
+        s.put("租減AW1卡1.6", "1");
+        s.put("租減AW1卡2明細1.4", "114");
+        s.put("租減AW1卡2明細1.5", "1");
+        s.put("租減AW1卡2明細1.6", "100000");
+        s.put("租減AW1卡2明細1.7", "0");
+        s.put("租減AW1卡2明細1.8", "100000");
+        s.put("租減AW2卡3明細1.4", "智慧機械設備");
+        s.put("租減AW2卡3明細1.5", "1");
+        s.put("租減AW2卡3明細1.10", "1");
+        s.put("租減AW2卡3明細1.11", "1140601");
+        s.put("租減AW2卡3明細1.12", "2");
+        s.put("租減AW2卡3明細1.13", "500000");
+        s.put("租減AW2卡3明細1.14", "臺北市測試廠");
+        s.put("租減AW2卡3明細1.15", "1000000");
+        s.put("租減AW2卡3明細1.16", "1140101");
+        s.put("租減AW2卡3明細1.17", "0");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> aw1 = records(result.content()).stream()
+                .filter(r -> "AW1".equals(r[1])).toList();
+        assertEquals(2, aw1.size());
+        assertEquals("0001", aw1.get(0)[2]);
+        assertEquals("0002", aw1.get(1)[2]);
+        assertEquals(8, aw1.get(0).length);
+        List<String[]> aw2 = records(result.content()).stream()
+                .filter(r -> "AW2".equals(r[1])).toList();
+        assertEquals(1, aw2.size());
+        assertEquals(17, aw2.get(0).length);
+    }
+
+    @Test
+    @DisplayName("Z: 宣告免填有明細鍵／應填缺明細／未知序號／代號超限整份拒絕")
+    void reliefZRejections() {
+        Map<String, String> contradiction = supplement();
+        contradiction.put("租減AW1卡1.4", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(contradiction)));
+        Map<String, String> missing = supplement();
+        missing.put("租減A16填寫", "Y");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(missing)));
+        Map<String, String> unknownSeq = supplement();
+        unknownSeq.put("租減A16填寫", "Y");
+        unknownSeq.put("租減AG1卡1明細1.99", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(unknownSeq)));
+        Map<String, String> badCode = supplement();
+        badCode.put("租減A14填寫", "Y");
+        badCode.put("租減AW1卡1.4", "9");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(badCode)));
+        // AT4 官方應有 25 筆，筆數不符拒絕（先填 AT3 單筆必填）
+        Map<String, String> at4 = supplement();
+        at4.put("租減A28填寫", "Y");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(at4)));
+    }
+
+    @Test
+    @DisplayName("Z: A29 AV1 合夥人個資錯誤訊息不回顯")
+    void reliefZPersonalDataNotEchoed() {
+        Map<String, String> s = supplement();
+        s.put("租減A29填寫", "Y");
+        // AV1 02 卡明細含合夥人識別資料，缺必填觸發拒絕
+        s.put("租減AV1卡2明細1.4", "假合夥人丁");
+        s.put("租減AV1卡2明細1.5", "D123456789");
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(s)));
+        assertFalse(ex.getMessage().contains("假合夥人丁"));
+        assertFalse(ex.getMessage().contains("D123456789"));
+    }
+
+    @Test
+    @DisplayName("Z: 補充新鍵解析（宣告／卡序號鍵）與未知鍵拒絕")
+    void supplementalZKeys() {
+        var parsed = exporter.parseSupplementalText(
+                "租減A14填寫=Y\n租減A20頁填寫=N\n"
+                        + "租減AW1卡1.4=1\n租減AW2卡3明細1.4=設備\n"
+                        + "租減ASA8卡8.4=1000\n");
+        assertEquals("Y", parsed.values().get("租減A14填寫"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("租減A26填寫=N"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("租減AW1.4=1"));
     }
 
 }
