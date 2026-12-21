@@ -21,7 +21,12 @@ import java.util.Set;
  * 營業成本明細表 040、第 5 頁其他費用 05A／製造費用 05B／研究
  * 發展費 05C、第 6–7 頁有列支限額之項目標準計算表 060（16 卡）、
  * 第 10 頁盈餘分配表或盈虧撥補表 151、第 11 頁未分配盈餘申報書
- * 160、第 C3 頁財產目錄 110）。後續 W–AA 批逐表加入其餘表號，
+ * 160、第 C3 頁財產目錄 110；W 批 2026-12-21 加入第 2 頁所得
+ * 基本稅額申報表 020、第 8 頁表一／表二扣繳調節 09A／09B
+ * （表三 09C、表四 09D 未實作）、第 9 頁投資人明細及分配盈餘表
+ * 130、第 13 頁直接劃撥退稅同意書 05D、第 C4 頁股東股份轉讓
+ * 通報表 120 本稅內表號，另採媒申獨立檔待 AA 批）。後續 X–AA 批
+ * 逐表加入其餘表號，
  * 本批檔案仍<b>不完整</b>，不得作為完整申報檔使用。
  *
  * <p><b>格式來源：</b>財政部財政資訊中心《114 年度營利事業所得稅電子
@@ -48,7 +53,16 @@ import java.util.Set;
  * 清算申報作業要點》媒申審核條件（040 錯誤代號 0401–0411、05
  * 系列 0501–0514、151 系列 1511–1524、160 系列 1601–1623、110
  * 系列 1102–1103、缺表／免填 0016、0021–0028）；060 無對應審核
- * 條件段落，超限調減依表列 (B-A) 衍生（下限 0，見文件揭露）。</p>
+ * 條件段落，超限調減依表列 (B-A) 衍生（下限 0，見文件揭露）。
+ * W 批逐卡核對：020 共 5 卡（01 卡 36 欄、02 卡 16 欄、03 卡
+ * 26 欄、04 卡 66 欄、05 卡 6 欄；04 卡序號原文重複 28、缺 29，
+ * 本系統以連續序號 4–66 共 63 個金額欄組裝並揭露）、09A 共 2 卡
+ * （01 卡 15 欄滿 9 筆、02 卡 6 欄 1 筆，合計滿 10 筆）、09B
+ * 1 卡 14 欄（7 類別全列，滿足至少 5 筆）、130 共 3 卡（01 卡
+ * 19 欄、02 卡 7 欄、03 卡 26 欄多筆）、05D 1 卡 8 欄（0 至
+ * 1 筆）、120 共 2 卡（01 卡 10 欄、02 卡 21 欄多筆）。W 批
+ * 跨表勾稽格式文件未明定者一律標推定口徑（見各 builder 註解與
+ * docs §2.7），不冒充官方審核條件。</p>
  *
  * <p><b>定位（不可退化）：</b>{@value #OFFICIAL_POSITIONING} 與現行
  * 自訂營所稅 CSV 並存，不取代。機關團體、清算、國別報告書格式
@@ -92,12 +106,15 @@ public class CitOfficialExportService {
             "營所稅結算申報媒體檔案（.001）格式已對照財政部財政資訊中心"
             + "《114 年度營利事業所得稅電子結算申報（本稅部分）檔案格式》"
             + "Ver114.1（115 年 2 月 3 日）；目前含基本資料（001）、"
-            + "損益及稅額計算表（010）、資產負債表（030）、營業成本明細表"
+            + "損益及稅額計算表（010）、所得基本稅額申報表（020）、"
+            + "資產負債表（030）、營業成本明細表"
             + "（040）、其他費用（05A）、製造費用（05B）、研究發展費（05C）、"
-            + "有列支限額之項目標準計算表（060）、盈餘分配表或盈虧撥補表"
-            + "（151）、未分配盈餘申報書（160）、財產目錄（110），整份申報書"
-            + "其餘表（基本稅額 020、投資人 09A–09D、關係人 B 系列、房地合一"
-            + " C1、股東轉讓 120、租稅減免等）"
+            + "有列支限額之項目標準計算表（060）、扣繳調節表一／表二"
+            + "（09A／09B）、投資人明細及分配盈餘表（130）、盈餘分配表或"
+            + "盈虧撥補表（151）、未分配盈餘申報書（160）、直接劃撥退稅"
+            + "同意書（05D）、財產目錄（110）、股東股份轉讓通報表（120），"
+            + "整份申報書其餘表（外籍專業人士 09C、關係人揭露檢核 09D、"
+            + "關係人 B 系列、房地合一 C1、租稅減免等）"
             + "尚未實作，本檔不完整、不可作為完整申報檔；機關團體、清算、"
             + "國別報告書不在範圍。仍非申報本身，官方審核程式檢核與遞送"
             + "不在本系統範圍，僅供內部試算（INTERNAL_ESTIMATE_ONLY），"
@@ -105,8 +122,8 @@ public class CitOfficialExportService {
 
     /** 已實作表號序（官方目錄順序；V–AA 批逐表加入）。 */
     static final List<String> TABLE_ORDER = List.of(
-            "001", "010", "030", "040", "05A", "05B", "05C", "060",
-            "151", "160", "110");
+            "001", "010", "020", "030", "040", "05A", "05B", "05C", "060",
+            "09A", "09B", "130", "151", "160", "05D", "110", "120");
 
     /**
      * 帳上組裝資料（金額以分計）。
@@ -246,7 +263,16 @@ public class CitOfficialExportService {
             "未分配8分配前年", "未分配8分配當年",
             "未分配9提列前年", "未分配9提列當年",
             "未分配11提列前年", "未分配11提列當年",
-            "特別公積期初", "特別公積提列", "特別公積撥充", "特別公積彌補");
+            "特別公積期初", "特別公積提列", "特別公積撥充", "特別公積彌補",
+            // W 批：020 免填註記、09A 附註、130 情形／C4、05D 退稅、120 股東
+            "基本稅額免填", "表一附註一非股份", "表一附註一股份", "表一附註二",
+            "投資人情形", "是否需填C4", "投資人另採方式", "無票面金額股",
+            "決算未辦上年度", "擴建計畫名稱", "擴建核准日期", "擴建核准文號",
+            "擴建預計完工日",
+            "退稅註記", "退稅金融機構類別", "退稅金融機構代號", "退稅帳號",
+            "退稅存款類別",
+            "股東轉讓情形", "股東另採方式", "股東發行代號", "股東每股面額",
+            "股東每股淨值", "股東已發行股數");
 
     private static final List<String> KEY_PREFIXES = List.of(
             "調整.", "稅額.", "調節.",
@@ -255,13 +281,19 @@ public class CitOfficialExportService {
             "其他費用.", "其他費用調整.",
             "製造.", "製造調整.", "研發.", "研發調整.",
             "限額.", "盈餘.", "未分配.", "未分配名稱.",
-            "財產分類.", "財產地址.", "財產單位.", "財產數量.", "財產備註.");
+            "財產分類.", "財產地址.", "財產單位.", "財產數量.", "財產備註.",
+            // W 批明細鍵（金額以元計；合計／衍生欄輸入即拒絕）
+            "基本稅額.", "基本稅額明細.", "基本稅額證券.", "基本稅額國際.",
+            "基本稅額其他.", "表一.", "表二.", "投資人資本.");
 
-    /** 補充鍵是否已知（固定鍵、前綴鍵、人工財產 財產<序號>.<欄>）。 */
+    /**
+     * 補充鍵是否已知（固定鍵、前綴鍵、人工明細 財產／投資人／轉讓
+     * {@code <序號>.<欄>}）。
+     */
     private static boolean isKnownKey(String key) {
         return FIXED_KEYS.contains(key)
                 || KEY_PREFIXES.stream().anyMatch(key::startsWith)
-                || key.matches("財產\\d+\\..+");
+                || key.matches("(財產|投資人|轉讓)\\d+\\..+");
     }
 
     /** 解析補充文字區（每行 鍵=值，# 開頭與空行略過；未知鍵／重複鍵拒絕）。 */
@@ -321,23 +353,38 @@ public class CitOfficialExportService {
         records.addAll(buildBasicData(book, s, gui, rocYear, orgType));
         IncomeResult income = buildIncome(book, s, gui, orgType);
         records.addAll(income.records());
+        // W 批 020（官方表號序在 010 之後、030 之前）
+        records.addAll(buildBasicTax(s, gui, income));
         BalanceResult balance = buildBalance(book, s, gui, rocYear);
         records.addAll(balance.records());
         // V 批（官方表號序：040、05A、05B、05C、060、151、160、110）
         records.addAll(buildCostAndExpenses(book, s, gui, income));
         records.addAll(buildLimitTable(book, s, gui, income));
+        // W 批 09A／09B（060 之後、130 之前；09C／09D 未實作）
+        records.addAll(buildWithholdingReconciliation(s, gui, income));
         boolean earningsExempt = isEarningsExempt(s, orgType, rocYear);
         Map<String, Long> earnings = Map.of();
+        List<MediaRecord> earningsRecords = List.of();
+        List<MediaRecord> undistributedRecords = List.of();
         if (earningsExempt) {
             rejectEarningsKeys(s);
         } else {
             EarningsResult earningsResult = buildEarnings(book, s, gui, orgType, balance);
-            records.addAll(earningsResult.records());
+            earningsRecords = earningsResult.records();
             earnings = earningsResult.values();
-            records.addAll(buildUndistributed(book, s, gui, income, earnings));
+            undistributedRecords = buildUndistributed(book, s, gui, income, earnings);
         }
+        // W 批 130（151 之前；分配與 151 無官方等式，見 builder 註解）
+        InvestorsResult investors = buildInvestors(s, gui, orgType);
+        records.addAll(investors.records());
+        records.addAll(earningsRecords);
+        records.addAll(undistributedRecords);
+        // W 批 05D（160 之後、110 之前；0 至 1 筆）
+        records.addAll(buildRefundConsent(s, gui, income));
         records.addAll(buildPropertyCatalogue(book, s, gui, rocYear,
                 balance.propertyMethod()));
+        // W 批 120（110 之後；是否需填 C4 與 130 01 卡序號 16 一致）
+        records.addAll(buildShareTransfer(s, gui, balance, investors.needC4()));
 
         String content = CitMediaFormatEngine.assembleFile(records, TABLE_ORDER);
         return new ExportResult(content, fileName, records.size(),
@@ -2172,6 +2219,944 @@ public class CitOfficialExportService {
                             String.valueOf(item.priorUsedYears()))));
         }
         return records;
+    }
+
+    // ------------------------------------------------------------------
+    // W 批：020 所得基本稅額申報表（第 2 頁，5 卡）
+    // ------------------------------------------------------------------
+
+    /**
+     * 020 組裝：{@code 基本稅額免填} 必填（Y 免填／N 應填，01 卡
+     * 序號 4 官方必填不可空白）。Y 時僅產出 01 卡一筆，序號 5–36
+     * 空白（01 卡附註 2：其餘資料不需填寫，02–05 卡不需填寫），
+     * 人工填入基本稅額金額鍵與之矛盾拒絕。N 時 5 卡全產出、每欄
+     * 必填（附註 3）：01 卡項目 01 課稅所得額自動帶 010 第 59 欄
+     * 並勾稽（附註 4 項目代號例示「課稅所得額(01)」；與 010 之
+     * 等式為推定口徑，格式文件未明定跨表審核條件），人工輸入
+     * {@code 基本稅額.01} 拒絕；項目 02–16 格式文件未列項目名稱，
+     * 以 {@code 基本稅額.<代號>} 人工輸入、未填視為 0（揭露口徑，
+     * 比照稅額欄），基本稅額法定計算公式不發明、不衍生合計欄。
+     * 02 卡免稅所得明細：金額 {@code 基本稅額明細.<序號>} 未填視為
+     * 0，得免予計入之條件（序號 7／10／13／16，官方代號 01–05）
+     * 必填人工輸入（無零值代號，不推定預設）。03 卡證券及期貨
+     * （{@code 基本稅額證券.<序號>}）、04 卡國際金融／證券／保險
+     * 業務分行（{@code 基本稅額國際.<序號>}；原文序號重複 28、
+     * 缺 29，本系統以連續序號 4–66 共 63 欄組裝）、05 卡其他
+     * 減免（{@code 基本稅額其他.16a/16b/16c}，官方未標可為負值）
+     * 金額未填視為 0。連結稅制免填項目 8–11、13、15 之情形
+     * （01 卡附註 5）本系統無連結稅制旗標，不區分（已知限制）。
+     */
+    private List<MediaRecord> buildBasicTax(Map<String, String> s, String gui,
+                                            IncomeResult income) {
+        String exempt = required(s, "基本稅額免填");
+        if (!Set.of("Y", "N").contains(exempt)) {
+            throw new BusinessException("補充輸入「基本稅額免填」須為 Y（免填）或 N（應填）");
+        }
+        boolean fill = "N".equals(exempt);
+        if (!fill) {
+            for (String key : s.keySet()) {
+                if (key.startsWith("基本稅額.") || key.startsWith("基本稅額明細.")
+                        || key.startsWith("基本稅額證券.")
+                        || key.startsWith("基本稅額國際.")
+                        || key.startsWith("基本稅額其他.")) {
+                    throw new BusinessException("基本稅額免填註記為 Y（免填第 2 頁），"
+                            + "補充輸入「" + key + "」與之矛盾，拒絕匯出");
+                }
+            }
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        // 01 卡（36 欄：序號 4 註記＋16 項目代號／金額）
+        List<FieldDef> card01 = new ArrayList<>(List.of(
+                FieldDef.v(1, "營利事業統一編號", 8, true),
+                FieldDef.v(2, "表號", 3, true).fixed("020"),
+                FieldDef.v(3, "流水號", 4, true).fixed("0001"),
+                FieldDef.v(4, "免填所得基本稅額申報表註記", 1, true).allowed("Y", "N")));
+        List<String> values01 = new ArrayList<>(List.of(gui, "020", "0001", exempt));
+        for (int item = 1; item <= 16; item++) {
+            String code = String.format("%02d", item);
+            FieldDef codeField = FieldDef.v(3 + item * 2, "項目代號(" + code + ")",
+                    2, fill);
+            card01.add(fill ? codeField.fixed(code) : codeField);
+            card01.add(FieldDef.n(4 + item * 2, "項目金額(" + code + ")", 14, fill, true));
+            if (!fill) {
+                values01.add("");
+                values01.add("");
+            } else if (item == 1) {
+                if (s.containsKey("基本稅額.01")) {
+                    throw new BusinessException("補充輸入「基本稅額.01」為課稅所得額，"
+                            + "自動帶損益表 010 第 59 欄，不得人工覆寫");
+                }
+                values01.add(code);
+                values01.add(String.valueOf(income.taxableYuan()));
+            } else {
+                values01.add(code);
+                values01.add(String.valueOf(manualAmount(s, "基本稅額." + code, 0L)));
+            }
+        }
+        for (String key : s.keySet()) {
+            if (key.startsWith("基本稅額.")
+                    && !key.substring("基本稅額.".length())
+                            .matches("0[2-9]|1[0-6]")) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」代號不在 020 01 卡項目 02–16 內（01 自動帶入）");
+            }
+        }
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("020", "0001", card01), values01));
+        if (!fill) {
+            return records;
+        }
+        // 02 卡免稅所得明細表（16 欄）
+        List<String> exemptNames = List.of(
+                "項次1合於獎勵規定之各項免稅所得", "合於獎勵規定之各項免稅所得",
+                "項次2符合規定得免予計入之免稅所得", "得免予計入之條件",
+                "合於獎勵規定之各項免稅所得",
+                "項次3符合規定得免予計入之免稅所得", "得免予計入之條件",
+                "合於獎勵規定之各項免稅所得",
+                "項次4符合規定得免予計入之免稅所得", "得免予計入之條件",
+                "合於獎勵規定之各項免稅所得",
+                "項次5符合規定得免予計入之免稅所得", "得免予計入之條件");
+        List<FieldDef> card02 = new ArrayList<>(List.of(
+                FieldDef.v(1, "營利事業統一編號", 8, true),
+                FieldDef.v(2, "表號", 3, true).fixed("020"),
+                FieldDef.v(3, "流水號", 4, true).fixed("0002")));
+        List<String> values02 = new ArrayList<>(List.of(gui, "020", "0002"));
+        for (int i = 0; i < exemptNames.size(); i++) {
+            int seq = 4 + i;
+            boolean condition = seq == 7 || seq == 10 || seq == 13 || seq == 16;
+            if (condition) {
+                card02.add(FieldDef.v(seq, exemptNames.get(i), 2, true)
+                        .allowed("01", "02", "03", "04", "05"));
+                values02.add(required(s, "基本稅額明細." + seq));
+            } else {
+                card02.add(FieldDef.n(seq, exemptNames.get(i), 14, true, true));
+                values02.add(String.valueOf(
+                        manualAmount(s, "基本稅額明細." + seq, 0L)));
+            }
+        }
+        validateSeqKeys(s, "基本稅額明細.", 4, 16, "020 02 卡");
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("020", "0002", card02), values02));
+        // 03 卡前 5 年證券及期貨交易淨損失減除明細（26 欄）
+        records.add(basicTaxAmountCard(s, gui, "0003", "基本稅額證券.", 26,
+                "證券及期貨交易明細"));
+        // 04 卡前 5 年國際金融（證券、保險）業務分行淨損失減除明細（66 欄）
+        records.add(basicTaxAmountCard(s, gui, "0004", "基本稅額國際.", 66,
+                "國際金融業務分行明細"));
+        // 05 卡其他經財政部公告之減免所得額（6 欄，官方未標可為負值）
+        for (String key : s.keySet()) {
+            if (key.startsWith("基本稅額其他.")
+                    && !Set.of("16a", "16b", "16c")
+                            .contains(key.substring("基本稅額其他.".length()))) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」代號不在 020 05 卡項目 16a／16b／16c 內");
+            }
+        }
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("020", "0005", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("020"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0005"),
+                        FieldDef.n(4, "產業創新條例第12條之1(16a)", 14, true, false),
+                        FieldDef.n(5, "運動產業發展條例第26條之2(16b)", 14, true, false),
+                        FieldDef.n(6, "中小企業發展條例第36條之2(16c)", 14, true, false))),
+                List.of(gui, "020", "0005",
+                        String.valueOf(manualAmount(s, "基本稅額其他.16a", 0L)),
+                        String.valueOf(manualAmount(s, "基本稅額其他.16b", 0L)),
+                        String.valueOf(manualAmount(s, "基本稅額其他.16c", 0L)))));
+        return records;
+    }
+
+    /** 020 金額型卡（03／04 卡）：序號 4 起全 N(14) 可負，人工未填視為 0。 */
+    private MediaRecord basicTaxAmountCard(Map<String, String> s, String gui,
+                                           String serial, String prefix,
+                                           int fieldCount, String label) {
+        validateSeqKeys(s, prefix, 4, fieldCount, "020 " + serial + " 卡");
+        List<FieldDef> fields = new ArrayList<>(List.of(
+                FieldDef.v(1, "營利事業統一編號", 8, true),
+                FieldDef.v(2, "表號", 3, true).fixed("020"),
+                FieldDef.v(3, "流水號", 4, true).fixed(serial)));
+        List<String> values = new ArrayList<>(List.of(gui, "020", serial));
+        for (int seq = 4; seq <= fieldCount; seq++) {
+            fields.add(FieldDef.n(seq, label + "序號" + seq, 14, true, true));
+            values.add(String.valueOf(manualAmount(s, prefix + seq, 0L)));
+        }
+        return CitMediaFormatEngine.buildRecord(
+                new CardDef("020", serial, fields), values);
+    }
+
+    /** 前綴序號鍵範圍檢核（未知序號拒絕，不靜默忽略）。 */
+    private static void validateSeqKeys(Map<String, String> s, String prefix,
+                                        int minSeq, int maxSeq, String label) {
+        for (String key : s.keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String suffix = key.substring(prefix.length());
+            if (!suffix.matches("\\d+")) {
+                throw new BusinessException("補充輸入「" + key + "」序號格式錯誤");
+            }
+            int seq = Integer.parseInt(suffix);
+            if (seq < minSeq || seq > maxSeq) {
+                throw new BusinessException("補充輸入「" + key + "」序號不在"
+                        + label + "序號 " + minSeq + "–" + maxSeq + " 內");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // W 批：09A／09B 扣繳調節（第 8 頁表一／表二；09C／09D 未實作）
+    // ------------------------------------------------------------------
+
+    /** 09A 類別代號（01 卡流水號 0001–0009 依序）。 */
+    private static final List<String> WITHHOLDING_PAYMENT_CATEGORIES = List.of(
+            "10", "20", "30", "40", "50", "60", "70", "80", "90");
+
+    /** 09B 類別代號（全 7 類列示，滿足至少 5 筆）。 */
+    private static final List<String> WITHHOLDING_INCOME_CATEGORIES = List.of(
+            "11", "12", "20", "30", "50", "60", "90");
+
+    /**
+     * 09A／09B 組裝：扣繳憑單金額系統無彙總來源（扣繳清單為人工
+     * 輸入），全欄人工補充、未填視為 0（揭露口徑），不假裝自動
+     * 帶。09A 01 卡 9 類別滿 9 筆＋02 卡附註 1 筆＝滿 10 筆
+     * （官方目錄）；09B 7 類別全列 7 筆（官方至少 5 筆）。本期
+     * 申報支出／收入金額（序號 11）依調節等式衍生、人工輸入
+     * 拒絕：申報金額＝憑單金額＋本期應付（收）－上期應付（收）
+     * －本期預付（收）＋上期預付（收）＋其他（推定口徑，格式
+     * 文件未列公式）。09A 薪資（10）申報支出須等於 010 第 10 欄
+     * 調整後、租賃（40）等於第 11 欄、利息（30）等於第 46 欄
+     * （推定勾稽，科目對映 5201 薪資／5202 租金與 46 欄利息支出；
+     * 格式文件未明定跨表審核條件）；09B 與 010 營業外收入欄之
+     * 對應項目名稱未取得，不做等額勾稽（已知限制）。09A 勞工
+     * 退休金提撥／自提僅薪資類別可非零（官方備註：其餘類別填
+     * 零）；09B 類別「其他」中文名稱僅類別 90 可填（官方備註）。
+     */
+    private List<MediaRecord> buildWithholdingReconciliation(
+            Map<String, String> s, String gui, IncomeResult income) {
+        List<MediaRecord> records = new ArrayList<>();
+        // 表一 09A 01 卡（15 欄×9 筆）
+        Map<String, Long> paymentDeclared = new LinkedHashMap<>();
+        for (int i = 0; i < WITHHOLDING_PAYMENT_CATEGORIES.size(); i++) {
+            String category = WITHHOLDING_PAYMENT_CATEGORIES.get(i);
+            String serial = String.format("%04d", i + 1);
+            String prefix = "表一." + category + ".";
+            long voucher = manualAmount(s, prefix + "憑單金額", 0L);
+            long priorPayable = manualAmount(s, prefix + "上期應付", 0L);
+            long priorPrepaid = manualAmount(s, prefix + "上期預付", 0L);
+            long currentPayable = manualAmount(s, prefix + "本期應付", 0L);
+            long currentPrepaid = manualAmount(s, prefix + "本期預付", 0L);
+            long other = manualAmount(s, prefix + "其他", 0L);
+            long declared = voucher + currentPayable - priorPayable
+                    - currentPrepaid + priorPrepaid + other;
+            paymentDeclared.put(category, declared);
+            long pensionEmployer = manualAmount(s, prefix + "提撥", 0L);
+            long pensionEmployee = manualAmount(s, prefix + "自提", 0L);
+            if (!"10".equals(category) && (pensionEmployer != 0 || pensionEmployee != 0)) {
+                throw new BusinessException("扣繳調節表一 09A 類別 " + category
+                        + " 勞工退休金提撥／自提依官方備註應填零（僅薪資類別 10 填寫）"
+                        + "，拒絕匯出");
+            }
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef("09A", serial, List.of(
+                            FieldDef.v(1, "營利事業統一編號", 8, true),
+                            FieldDef.v(2, "表號", 3, true).fixed("09A"),
+                            FieldDef.v(3, "流水號", 4, true),
+                            FieldDef.v(4, "類別代號", 2, true).fixed(category),
+                            FieldDef.n(5, "本期扣繳股利申報金額", 14, true, false),
+                            FieldDef.n(6, "上期應付金額", 14, true, false),
+                            FieldDef.n(7, "上期預付金額", 14, true, false),
+                            FieldDef.n(8, "本期應付金額", 14, true, false),
+                            FieldDef.n(9, "本期預付金額", 14, true, false),
+                            FieldDef.n(10, "其他", 14, true, true),
+                            FieldDef.n(11, "本期申報支出金額", 14, true, true),
+                            FieldDef.n(12, "扣繳稅額", 14, true, false),
+                            FieldDef.n(13, "勞工退休金營利事業提撥(繳)金額", 14, true, false),
+                            FieldDef.n(14, "勞工退休金員工自提金額", 14, true, false),
+                            FieldDef.nv(15, "備註", 60, false))),
+                    List.of(gui, "09A", serial, category,
+                            String.valueOf(voucher), String.valueOf(priorPayable),
+                            String.valueOf(priorPrepaid), String.valueOf(currentPayable),
+                            String.valueOf(currentPrepaid), String.valueOf(other),
+                            String.valueOf(declared),
+                            String.valueOf(manualAmount(s, prefix + "扣繳稅額", 0L)),
+                            String.valueOf(pensionEmployer),
+                            String.valueOf(pensionEmployee),
+                            optional(s, prefix + "備註"))));
+        }
+        validateReconciliationKeys(s, "表一.", WITHHOLDING_PAYMENT_CATEGORIES,
+                Set.of("憑單金額", "上期應付", "上期預付", "本期應付", "本期預付",
+                        "其他", "扣繳稅額", "提撥", "自提", "備註"),
+                "扣繳調節表一 09A");
+        // 推定勾稽 010（薪資 10／租金 11／利息支出 46，調整後欄）
+        requireEqual("扣繳調節表一 09A 薪資類別本期申報支出金額",
+                paymentDeclared.get("10"),
+                "損益表 010 第 10 欄薪資支出調整後金額（推定勾稽）",
+                income.adjYuan().get(10));
+        requireEqual("扣繳調節表一 09A 租賃類別本期申報支出金額",
+                paymentDeclared.get("40"),
+                "損益表 010 第 11 欄租金支出調整後金額（推定勾稽）",
+                income.adjYuan().get(11));
+        requireEqual("扣繳調節表一 09A 利息類別本期申報支出金額",
+                paymentDeclared.get("30"),
+                "損益表 010 第 46 欄利息支出調整後金額（推定勾稽）",
+                income.adjYuan().get(46));
+        // 表一 09A 02 卡附註（6 欄，流水號 0010）
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("09A", "0010", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("09A"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0010"),
+                        FieldDef.n(4, "附註一非屬股份基礎給付金額", 14, true, false),
+                        FieldDef.n(5, "附註一屬股份基礎給付金額", 14, true, false),
+                        FieldDef.n(6, "附註二金額", 14, true, false))),
+                List.of(gui, "09A", "0010",
+                        String.valueOf(manualAmount(s, "表一附註一非股份", 0L)),
+                        String.valueOf(manualAmount(s, "表一附註一股份", 0L)),
+                        String.valueOf(manualAmount(s, "表一附註二", 0L)))));
+        // 表二 09B（14 欄×7 筆）
+        for (int i = 0; i < WITHHOLDING_INCOME_CATEGORIES.size(); i++) {
+            String category = WITHHOLDING_INCOME_CATEGORIES.get(i);
+            String serial = String.format("%04d", i + 1);
+            String prefix = "表二." + category + ".";
+            long voucher = manualAmount(s, prefix + "憑單金額", 0L);
+            long priorReceivable = manualAmount(s, prefix + "上期應收", 0L);
+            long priorReceived = manualAmount(s, prefix + "上期預收", 0L);
+            long currentReceivable = manualAmount(s, prefix + "本期應收", 0L);
+            long currentReceived = manualAmount(s, prefix + "本期預收", 0L);
+            long other = manualAmount(s, prefix + "其他", 0L);
+            long declared = voucher + currentReceivable - priorReceivable
+                    - currentReceived + priorReceived + other;
+            String otherName = optional(s, prefix + "其他名稱");
+            if (!"90".equals(category) && !otherName.isBlank()) {
+                throw new BusinessException("扣繳調節表二 09B 類別 " + category
+                        + "「其他」中文名稱依官方備註僅類別 90 可填寫，拒絕匯出");
+            }
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef("09B", serial, List.of(
+                            FieldDef.v(1, "營利事業統一編號", 8, true),
+                            FieldDef.v(2, "表號", 3, true).fixed("09B"),
+                            FieldDef.v(3, "流水號", 4, true),
+                            FieldDef.v(4, "類別代號", 2, true).fixed(category),
+                            FieldDef.n(5, "扣繳憑單給付總額或股利憑單股利金額", 14, true, false),
+                            FieldDef.n(6, "上期應收金額", 14, true, false),
+                            FieldDef.n(7, "上期預收金額", 14, true, false),
+                            FieldDef.n(8, "本期應收金額", 14, true, false),
+                            FieldDef.n(9, "本期預收金額", 14, true, false),
+                            FieldDef.n(10, "其他", 14, true, true),
+                            FieldDef.n(11, "本期申報收入金額", 14, true, true),
+                            FieldDef.n(12, "扣繳稅額", 14, true, false),
+                            FieldDef.nv(13, "備註", 60, false),
+                            FieldDef.nv(14, "類別其他之中文名稱", 50, false))),
+                    List.of(gui, "09B", serial, category,
+                            String.valueOf(voucher), String.valueOf(priorReceivable),
+                            String.valueOf(priorReceived),
+                            String.valueOf(currentReceivable),
+                            String.valueOf(currentReceived), String.valueOf(other),
+                            String.valueOf(declared),
+                            String.valueOf(manualAmount(s, prefix + "扣繳稅額", 0L)),
+                            optional(s, prefix + "備註"), otherName)));
+        }
+        validateReconciliationKeys(s, "表二.", WITHHOLDING_INCOME_CATEGORIES,
+                Set.of("憑單金額", "上期應收", "上期預收", "本期應收", "本期預收",
+                        "其他", "扣繳稅額", "備註", "其他名稱"),
+                "扣繳調節表二 09B");
+        return records;
+    }
+
+    /** 調節鍵檢核：類別／欄名未知或申報金額衍生欄人工輸入拒絕。 */
+    private static void validateReconciliationKeys(
+            Map<String, String> s, String prefix, List<String> categories,
+            Set<String> fields, String label) {
+        for (String key : s.keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String rest = key.substring(prefix.length());
+            int dot = rest.indexOf('.');
+            if (dot <= 0) {
+                throw new BusinessException("補充輸入「" + key + "」格式錯誤（須為 "
+                        + prefix + "<類別代號>.<欄名>）");
+            }
+            String category = rest.substring(0, dot);
+            String field = rest.substring(dot + 1);
+            if (!categories.contains(category)) {
+                throw new BusinessException("補充輸入「" + key + "」類別代號不在"
+                        + label + "官方類別內");
+            }
+            if (field.equals("申報支出") || field.equals("申報收入")
+                    || field.equals("申報金額")) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」為調節等式衍生欄，依公式重算，不得人工覆寫");
+            }
+            if (!fields.contains(field)) {
+                throw new BusinessException("補充輸入「" + key + "」欄名不在"
+                        + label + "欄位內");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // W 批：130 投資人明細及分配盈餘表（第 9 頁，3 卡）
+    // ------------------------------------------------------------------
+
+    private record InvestorsResult(List<MediaRecord> records, boolean needC4) {}
+
+    /** 證號註記允許值（格式通則第 8 點）。 */
+    private static final Set<String> ID_NOTE_VALUES = Set.of(
+            "0", "1", "2", "4", "5", "6", "7", "8");
+
+    /**
+     * 130 組裝：{@code 投資人情形} 必填（一般／免填／另採媒申）與
+     * {@code 是否需填C4} 必填（01 卡序號 16 官方必填不可空白）。
+     * 免填（流水號 {@code ****}，申報書填寫需知（二））與另採
+     * 媒申（流水號 {@code A000}）僅產出 01 卡一筆，序號 4–15
+     * 空白、序號 16 填是否需填 C4（01 卡附註 6），另採媒申另填
+     * 序號 19 另採方式（{@code 投資人另採方式} 1 媒體／2 網路，
+     * 官方備註 A000 時需填寫）；02／03 卡不產出，人工投資人明細
+     * 鍵與之矛盾拒絕（另採媒申獨立檔待 AA 批，本檔不含明細）。
+     * 一般（流水號 0000）：01 卡資本欄人工
+     * {@code 投資人資本.<代號>}（B 上年度總額、C 現金、D 盈餘轉
+     * 增資、M 員工酬勞轉增資、F2 法定／特別公積轉增資、G 資本
+     * 公積轉增資、I 技術作價、K 認股權、L 可轉換證券、J 其他、
+     * H 減資，未填視為 0），本年度已收資本總額 A 依
+     * A＝B＋C＋D＋M＋F2＋G＋I＋K＋L＋J－H 衍生（推定口徑，格式
+     * 文件未列公式）、人工輸入 A 拒絕；02 卡擴建計畫欄人工選填；
+     * 03 卡投資人明細 {@code 投資人<序號>.<欄>} 至少一筆（推定
+     * 口徑），姓名／統編／證號註記／出生年度必填，金額未填視為
+     * 0，投資額合計（序號 11）衍生為技術非緩課＋緩課＋技術以外
+     * 投資、應分配餘額（序號 26）依官方欄名公式 (5)－(22) 衍生，
+     * 人工輸入衍生欄拒絕。投資額合計總和須等於 01 卡 A（推定
+     * 勾稽）；分配盈餘與 151 之對應項目名稱未取得，不做等額
+     * 勾稽（已知限制）。無票面金額股註記非 Y 時持有股份數填 0
+     * 且人工非零拒絕（03 卡序號 24 官方備註；備註所指序號與
+     * 01 卡欄位位置不一致，以欄位名稱為準）。現金股利可為負值
+     * 僅獨資／合夥（官方備註）。投資人姓名／統編為個資，錯誤
+     * 訊息只指序號／欄名，不回顯其值。
+     */
+    private InvestorsResult buildInvestors(Map<String, String> s, String gui,
+                                           String orgType) {
+        String situation = required(s, "投資人情形");
+        if (!Set.of("一般", "免填", "另採媒申").contains(situation)) {
+            throw new BusinessException("補充輸入「投資人情形」須為一般、免填或另採媒申");
+        }
+        String needC4Value = required(s, "是否需填C4");
+        if (!Set.of("Y", "N").contains(needC4Value)) {
+            throw new BusinessException("補充輸入「是否需填C4」須為 Y（應填第 C4 頁）"
+                    + "或 N（免填第 C4 頁）");
+        }
+        boolean needC4 = "Y".equals(needC4Value);
+        boolean general = "一般".equals(situation);
+        if (!general) {
+            for (String key : s.keySet()) {
+                if (key.startsWith("投資人資本.") || key.matches("投資人\\d+\\..+")
+                        || key.startsWith("擴建")) {
+                    throw new BusinessException("投資人明細表 130 情形為" + situation
+                            + "（01 卡附註 6 僅需統編／表號／流水號／是否需填 C4），"
+                            + "補充輸入「" + key + "」與之矛盾，拒絕匯出");
+                }
+            }
+            rejectIfPresent(s, "無票面金額股", "決算未辦上年度");
+            String serial = "免填".equals(situation) ? "****" : "A000";
+            String separateMethod = "";
+            if ("另採媒申".equals(situation)) {
+                separateMethod = required(s, "投資人另採方式");
+                if (!Set.of("1", "2").contains(separateMethod)) {
+                    throw new BusinessException("補充輸入「投資人另採方式」須為 1"
+                            + "（另採媒體申報）或 2（另採網路申報）");
+                }
+            } else {
+                rejectIfPresent(s, "投資人另採方式");
+            }
+            List<FieldDef> fields = investorCard01Fields(serial, false);
+            List<String> values = new ArrayList<>(List.of(gui, "130", serial));
+            for (int seq = 4; seq <= 15; seq++) {
+                values.add("");
+            }
+            values.add(needC4Value);
+            values.add("");
+            values.add("");
+            values.add(separateMethod);
+            return new InvestorsResult(List.of(CitMediaFormatEngine.buildRecord(
+                    new CardDef("130", serial, fields), values)), needC4);
+        }
+        rejectIfPresent(s, "投資人另採方式");
+        // 資本欄（A 衍生）
+        Set<String> capitalCodes = Set.of(
+                "B", "C", "D", "M", "F2", "G", "I", "K", "L", "J", "H");
+        for (String key : s.keySet()) {
+            if (!key.startsWith("投資人資本.")) {
+                continue;
+            }
+            String code = key.substring("投資人資本.".length());
+            if ("A".equals(code)) {
+                throw new BusinessException("補充輸入「投資人資本.A」為本年度已收資本"
+                        + "總額衍生欄，依資本變動公式重算，不得人工覆寫");
+            }
+            if (!capitalCodes.contains(code)) {
+                throw new BusinessException("補充輸入「" + key
+                        + "」代號不在 130 01 卡資本欄內");
+            }
+        }
+        long capitalB = manualAmount(s, "投資人資本.B", 0L);
+        long capitalA = capitalB
+                + manualAmount(s, "投資人資本.C", 0L)
+                + manualAmount(s, "投資人資本.D", 0L)
+                + manualAmount(s, "投資人資本.M", 0L)
+                + manualAmount(s, "投資人資本.F2", 0L)
+                + manualAmount(s, "投資人資本.G", 0L)
+                + manualAmount(s, "投資人資本.I", 0L)
+                + manualAmount(s, "投資人資本.K", 0L)
+                + manualAmount(s, "投資人資本.L", 0L)
+                + manualAmount(s, "投資人資本.J", 0L)
+                - manualAmount(s, "投資人資本.H", 0L);
+        if (capitalA < 0) {
+            throw new BusinessException("投資人明細表 130 本年度已收資本總額 A 衍生為負（"
+                    + capitalA + " 元），拒絕匯出");
+        }
+        String noParValue = optional(s, "無票面金額股");
+        List<MediaRecord> records = new ArrayList<>();
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("130", "0000", investorCard01Fields("0000", true)),
+                List.of(gui, "130", "0000",
+                        String.valueOf(capitalA), String.valueOf(capitalB),
+                        String.valueOf(manualAmount(s, "投資人資本.C", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.D", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.M", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.F2", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.G", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.I", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.K", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.L", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.J", 0L)),
+                        String.valueOf(manualAmount(s, "投資人資本.H", 0L)),
+                        needC4Value, noParValue,
+                        optional(s, "決算未辦上年度"), "")));
+        // 02 卡擴建計畫（7 欄，人工選填）
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("130", "0001", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("130"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0001"),
+                        FieldDef.nv(4, "擴建計畫名稱", 20, false),
+                        FieldDef.d(5, "核准或認定日期", 7, false),
+                        FieldDef.nv(6, "核准或認定文號", 30, false),
+                        FieldDef.d(7, "預計完工日", 7, false))),
+                List.of(gui, "130", "0001",
+                        optional(s, "擴建計畫名稱"), optional(s, "擴建核准日期"),
+                        optional(s, "擴建核准文號"), optional(s, "擴建預計完工日"))));
+        // 03 卡投資人明細（26 欄多筆，流水號 0002 起）
+        java.util.TreeSet<Integer> indexes = detailIndexes(s, "投資人");
+        if (indexes.isEmpty()) {
+            throw new BusinessException("投資人明細表 130 情形為一般，須至少一筆"
+                    + "投資人明細（投資人1.姓名 等），拒絕匯出");
+        }
+        boolean soleOrPartnership = Set.of("5", "6").contains(orgType);
+        long investmentTotal = 0L;
+        int order = 0;
+        for (int index : indexes) {
+            String prefix = "投資人" + index + ".";
+            validateDetailFields(s, prefix, Set.of(
+                    "姓名", "統編", "證號註記", "出生年度", "技術非緩課", "技術緩課",
+                    "其他投資", "現金股利", "股票非緩課", "股票緩課", "公積現金",
+                    "公積股票", "資本公積配股", "扣繳稅額", "分配86以前",
+                    "資本公積現金不具", "資本公積現金具", "居住地", "稅務識別碼",
+                    "持有股份", "房地所得"),
+                    Set.of("合計", "應分配餘額"), "投資人明細表 130");
+            long techNonDeferred = manualAmount(s, prefix + "技術非緩課", 0L);
+            long techDeferred = manualAmount(s, prefix + "技術緩課", 0L);
+            long otherInvestment = manualAmount(s, prefix + "其他投資", 0L);
+            long investmentSum = techNonDeferred + techDeferred + otherInvestment;
+            investmentTotal += investmentSum;
+            long cashDividend = manualAmount(s, prefix + "現金股利", 0L);
+            long propertyIncome = manualAmount(s, prefix + "房地所得", 0L);
+            long shares = manualAmount(s, prefix + "持有股份", 0L);
+            if (!"Y".equals(noParValue) && shares != 0) {
+                throw new BusinessException("投資人明細表 130 投資人序號 " + index
+                        + " 持有股份數依官方備註於無票面金額股註記非 Y 時應填 0"
+                        + "，拒絕匯出");
+            }
+            String serial = String.format("%04d", 2 + order++);
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef("130", serial, List.of(
+                            FieldDef.v(1, "營利事業統一編號", 8, true),
+                            FieldDef.v(2, "表號", 3, true).fixed("130"),
+                            FieldDef.v(3, "流水號", 4, true),
+                            FieldDef.nv(4, "投資人姓名(1)", 30, true),
+                            FieldDef.v(5, "統一編號(2)", 10, true),
+                            FieldDef.v(6, "證號註記", 1, true)
+                                    .allowed(ID_NOTE_VALUES.toArray(new String[0])),
+                            FieldDef.d(7, "出生年度", 3, true),
+                            FieldDef.n(8, "技術或智慧財產權作價非緩課(13)", 14, true, true),
+                            FieldDef.n(9, "技術或智慧財產權作價緩課(14)", 14, true, true),
+                            FieldDef.n(10, "投資額技術作價以外投資金額(15)", 14, true, true),
+                            FieldDef.n(11, "投資額合計", 14, true, true),
+                            FieldDef.n(12, "本年度分配現金股利(5)", 14, true,
+                                    soleOrPartnership),
+                            FieldDef.n(13, "股票股利非緩課(6)", 14, true, false),
+                            FieldDef.n(14, "股票股利緩課(7)", 14, true, false),
+                            FieldDef.n(15, "法定（特別）盈餘公積分配現金(8)", 14, true, false),
+                            FieldDef.n(16, "法定（特別）盈餘公積分配股票(9)", 14, true, false),
+                            FieldDef.n(17, "資本公積配股金額(10)", 14, true, false),
+                            FieldDef.n(18, "獨資合夥組織之扣繳稅額(16)", 14, true, false),
+                            FieldDef.n(19, "分配86年以前股利給付總額(12)", 14, true, false),
+                            FieldDef.n(20, "資本公積發給現金不具出資額性質(17)", 14, true, false),
+                            FieldDef.n(21, "資本公積發給現金具出資額性質(18)", 14, true, false),
+                            FieldDef.v(22, "居住地國或地區代碼(19)", 2, false),
+                            FieldDef.v(23, "稅務識別碼(TIN)(20)", 30, false),
+                            FieldDef.n(24, "持有股份數(21)", 14, true, false),
+                            FieldDef.n(25, "獨資合夥組織之房屋土地交易所得額(22)",
+                                    14, true, true),
+                            FieldDef.n(26, "應分配盈餘減除房地交易所得後餘額(23)",
+                                    14, true, true))),
+                    List.of(gui, "130", serial,
+                            required(s, prefix + "姓名"),
+                            required(s, prefix + "統編"),
+                            required(s, prefix + "證號註記"),
+                            required(s, prefix + "出生年度"),
+                            String.valueOf(techNonDeferred),
+                            String.valueOf(techDeferred),
+                            String.valueOf(otherInvestment),
+                            String.valueOf(investmentSum),
+                            String.valueOf(cashDividend),
+                            String.valueOf(manualAmount(s, prefix + "股票非緩課", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "股票緩課", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "公積現金", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "公積股票", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "資本公積配股", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "扣繳稅額", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "分配86以前", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "資本公積現金不具", 0L)),
+                            String.valueOf(manualAmount(s, prefix + "資本公積現金具", 0L)),
+                            optional(s, prefix + "居住地"),
+                            optional(s, prefix + "稅務識別碼"),
+                            String.valueOf("Y".equals(noParValue) ? shares : 0L),
+                            String.valueOf(propertyIncome),
+                            String.valueOf(cashDividend - propertyIncome))));
+        }
+        requireEqual("投資人明細表 130 03 卡投資額合計總和", investmentTotal,
+                "130 01 卡本年度已收資本總額 A（推定勾稽）", capitalA);
+        return new InvestorsResult(records, needC4);
+    }
+
+    /** 130 01 卡欄位定義（19 欄；一般情形資本欄必填，免填／另採空白）。 */
+    private static List<FieldDef> investorCard01Fields(String serial, boolean general) {
+        List<FieldDef> fields = new ArrayList<>(List.of(
+                FieldDef.v(1, "營利事業統一編號", 8, true),
+                FieldDef.v(2, "表號", 3, true).fixed("130"),
+                FieldDef.v(3, "流水號", 4, true).fixed(serial)));
+        String[] capitalNames = {
+                "本年度已收資本總額A", "上年度已收資本總額B", "現金C",
+                "盈餘轉增資D", "員工酬勞轉增資M", "法定（特別）盈餘公積轉增資F2",
+                "資本公積轉增資G", "技術或智慧財產權作價I", "行使認股權K",
+                "由可轉換有價證券轉換L", "其他(含預收股款)J", "本年減資金額H"};
+        for (int i = 0; i < capitalNames.length; i++) {
+            fields.add(FieldDef.n(4 + i, capitalNames[i], 14, general, false));
+        }
+        fields.add(FieldDef.v(16, "是否需填C4", 1, true).allowed("Y", "N"));
+        fields.add(FieldDef.v(17, "股份有限公司採行無票面金額股", 1, false)
+                .allowed("Y", "N"));
+        fields.add(FieldDef.v(18, "辦理決算申報尚未辦理上年度結算應填報本表",
+                1, false).allowed("Y", "N"));
+        fields.add(FieldDef.v(19, "另採媒體或網路申報", 1, false).allowed("1", "2"));
+        return fields;
+    }
+
+    // ------------------------------------------------------------------
+    // W 批：05D 直接劃撥退稅同意書（第 13 頁，0 至 1 筆）
+    // ------------------------------------------------------------------
+
+    /**
+     * 05D 組裝：退稅鍵任一填入才產出 1 筆（官方 0 至 1 筆），
+     * 全未填不產出。金融機構類別（B 銀行／C 信用合作社／F 農漁
+     * 會／P 郵局）與帳號必填，新申請或變更註記（1／2）與金融
+     * 機構代號選填；存款帳戶類別官方備註僅郵局時填列（H 存簿
+     * 儲金／J 劃撥儲金），非郵局填入拒絕（推定口徑，序號 8
+     * 官方列必要欄位與備註不一致，以備註為準並揭露）。郵局
+     * 存簿代號固定 700、帳號 14 位數，劃撥代號固定 7011616、
+     * 帳號 8 位數（官方附註 2／3），代號自動帶入、人工矛盾
+     * 拒絕。產出 05D 時 010 第 117 欄應退稅額須為正（推定
+     * 勾稽，格式文件未明定）；有退稅而未填 05D 允許（0 筆）。
+     * 銀行帳號為個資，錯誤訊息不回顯其值。
+     */
+    private List<MediaRecord> buildRefundConsent(Map<String, String> s, String gui,
+                                                 IncomeResult income) {
+        List<String> refundKeys = List.of("退稅註記", "退稅金融機構類別",
+                "退稅金融機構代號", "退稅帳號", "退稅存款類別");
+        boolean present = refundKeys.stream().anyMatch(key ->
+                s.get(key) != null && !s.get(key).isBlank());
+        if (!present) {
+            return List.of();
+        }
+        long refundYuan = income.single().getOrDefault(117, 0L);
+        if (refundYuan <= 0) {
+            throw new BusinessException("直接劃撥退稅同意書 05D 已填寫，但損益表 010"
+                    + " 第 117 欄應退稅額非正數（推定勾稽），拒絕匯出");
+        }
+        String institutionType = required(s, "退稅金融機構類別");
+        if (!Set.of("B", "C", "F", "P").contains(institutionType)) {
+            throw new BusinessException("補充輸入「退稅金融機構類別」須為 B（銀行）、"
+                    + "C（信用合作社）、F（農漁會）或 P（郵局）");
+        }
+        String account = required(s, "退稅帳號");
+        String institutionCode = optional(s, "退稅金融機構代號");
+        String depositType = optional(s, "退稅存款類別");
+        if ("P".equals(institutionType)) {
+            if (!Set.of("H", "J").contains(depositType)) {
+                throw new BusinessException("補充輸入「退稅存款類別」於金融機構類別為"
+                        + "郵局時必填，須為 H（存簿儲金）或 J（劃撥儲金）");
+            }
+            String fixedCode = "H".equals(depositType) ? "700" : "7011616";
+            if (!institutionCode.isBlank() && !fixedCode.equals(institutionCode)) {
+                throw new BusinessException("直接劃撥退稅同意書 05D 郵局金融機構代號"
+                        + "依官方附註固定為 " + fixedCode + "，與補充輸入矛盾，拒絕匯出");
+            }
+            institutionCode = fixedCode;
+            int accountLength = "H".equals(depositType) ? 14 : 8;
+            if (!account.matches("\\d{" + accountLength + "}")) {
+                throw new BusinessException("直接劃撥退稅同意書 05D 郵局帳號須為 "
+                        + accountLength + " 位數字");
+            }
+        } else if (!depositType.isBlank()) {
+            throw new BusinessException("補充輸入「退稅存款類別」依官方備註僅金融機構"
+                    + "類別為郵局時填列，拒絕匯出");
+        }
+        return List.of(CitMediaFormatEngine.buildRecord(
+                new CardDef("05D", "0001", List.of(
+                        FieldDef.v(1, "營利事業統一編號", 8, true),
+                        FieldDef.v(2, "表號", 3, true).fixed("05D"),
+                        FieldDef.v(3, "流水號", 4, true).fixed("0001"),
+                        FieldDef.v(4, "新申請或變更註記", 1, false).allowed("1", "2"),
+                        FieldDef.v(5, "金融機構類別", 1, true)
+                                .allowed("B", "C", "F", "P"),
+                        FieldDef.v(6, "金融機構代號", 7, false),
+                        FieldDef.v(7, "帳號", 14, true),
+                        FieldDef.v(8, "存款帳戶類別", 1, false).allowed("H", "J"))),
+                List.of(gui, "05D", "0001",
+                        optional(s, "退稅註記"), institutionType, institutionCode,
+                        account, depositType)));
+    }
+
+    // ------------------------------------------------------------------
+    // W 批：120 股東股份轉讓通報表（第 C4 頁本稅內表號，2 卡）
+    // ------------------------------------------------------------------
+
+    /**
+     * 120 組裝：與 130 01 卡序號 16 是否需填 C4 一致——N（免填
+     * C4）不產出紀錄，人工股東／轉讓鍵與之矛盾拒絕；Y 時
+     * {@code 股東轉讓情形} 必填（一般／另採媒申）。另採媒申
+     * （流水號 {@code A000}）僅產出 01 卡一筆，序號 4–9 空白、
+     * 序號 10 另採方式必填（官方備註 A000 時需填寫；01 卡附註 2
+     * 稱僅需統編／表號／流水號，與備註不一致，以備註為準並
+     * 揭露），02 卡不產出，人工轉讓明細鍵矛盾拒絕（另採媒申
+     * 獨立檔待 AA 批）。一般（流水號 {@code ####}）：發行代號、
+     * 每股資產淨值（N(10.5) 小數人工輸入）、已發行股數人工
+     * 必填，每股面額（N(9.5)）選填；資產總額自動帶 030 項目
+     * 1000、負債總額自動帶 030 項目 2000（推定勾稽，格式文件
+     * 未明定）；02 卡轉讓明細 {@code 轉讓<序號>.<欄>} 至少一筆
+     * （推定口徑），出讓／受讓人姓名／統編／證號註記、轉讓
+     * 日期、成交單價（N(10.6) 小數）、轉讓股數、成交總金額、
+     * 轉讓原因（1 買賣／2 贈與／3 遺產分配／4 信託／5 異議股東
+     * 買回／6 其他）、未發行股票屬財產交易註記必填，證券交易
+     * 稅未填視為 0，其他原因僅原因 6 填列且必填。成交總金額與
+     * 單價×股數之等式格式文件未明定，不做勾稽（已知限制）。
+     * 出讓／受讓人姓名／統編為個資，錯誤訊息不回顯其值。
+     */
+    private List<MediaRecord> buildShareTransfer(Map<String, String> s, String gui,
+                                                 BalanceResult balance,
+                                                 boolean needC4) {
+        if (!needC4) {
+            for (String key : s.keySet()) {
+                if (key.startsWith("股東") || key.matches("轉讓\\d+\\..+")) {
+                    throw new BusinessException("是否需填 C4 為 N（免填第 C4 頁），"
+                            + "補充輸入「" + key + "」與之矛盾，拒絕匯出");
+                }
+            }
+            return List.of();
+        }
+        String situation = required(s, "股東轉讓情形");
+        if (!Set.of("一般", "另採媒申").contains(situation)) {
+            throw new BusinessException("補充輸入「股東轉讓情形」須為一般或另採媒申");
+        }
+        if ("另採媒申".equals(situation)) {
+            for (String key : s.keySet()) {
+                if (key.matches("轉讓\\d+\\..+")) {
+                    throw new BusinessException("股東轉讓通報表 120 情形為另採媒申"
+                            + "（01 卡附註 2 明細不需要），補充輸入「" + key
+                            + "」與之矛盾，拒絕匯出");
+                }
+            }
+            rejectIfPresent(s, "股東發行代號", "股東每股面額", "股東每股淨值",
+                    "股東已發行股數");
+            String separateMethod = required(s, "股東另採方式");
+            if (!Set.of("1", "2").contains(separateMethod)) {
+                throw new BusinessException("補充輸入「股東另採方式」須為 1"
+                        + "（另採媒體申報）或 2（另採網路申報）");
+            }
+            return List.of(CitMediaFormatEngine.buildRecord(
+                    new CardDef("120", "A000", shareTransferCard01Fields("A000", false)),
+                    List.of(gui, "120", "A000", "", "", "", "", "", "",
+                            separateMethod)));
+        }
+        rejectIfPresent(s, "股東另採方式");
+        String issued = required(s, "股東發行代號");
+        if (!Set.of("Y", "N").contains(issued)) {
+            throw new BusinessException("補充輸入「股東發行代號」須為 Y（有發行股票）"
+                    + "或 N（未發行股票）");
+        }
+        List<MediaRecord> records = new ArrayList<>();
+        records.add(CitMediaFormatEngine.buildRecord(
+                new CardDef("120", "####", shareTransferCard01Fields("####", true)),
+                List.of(gui, "120", "####", issued,
+                        optionalDecimal(s, "股東每股面額"),
+                        requiredDecimal(s, "股東每股淨值"),
+                        String.valueOf(balance.values().get("1000")),
+                        String.valueOf(balance.values().get("2000")),
+                        String.valueOf(requiredAmount(s, "股東已發行股數")),
+                        "")));
+        java.util.TreeSet<Integer> indexes = detailIndexes(s, "轉讓");
+        if (indexes.isEmpty()) {
+            throw new BusinessException("股東轉讓通報表 120 情形為一般，須至少一筆"
+                    + "轉讓明細（轉讓1.出讓人姓名 等），拒絕匯出");
+        }
+        int order = 0;
+        for (int index : indexes) {
+            String prefix = "轉讓" + index + ".";
+            validateDetailFields(s, prefix, Set.of(
+                    "出讓人姓名", "出讓人統編", "出讓人註記", "出讓人居住地",
+                    "出讓人稅務識別碼", "受讓人姓名", "受讓人統編", "受讓人註記",
+                    "受讓人居住地", "受讓人稅務識別碼", "轉讓日期", "成交單價",
+                    "轉讓股數", "成交總金額", "轉讓原因", "其他原因",
+                    "證券交易稅", "財產交易"),
+                    Set.of(), "股東轉讓通報表 120");
+            String reason = required(s, prefix + "轉讓原因");
+            String otherReason = optional(s, prefix + "其他原因");
+            if ("6".equals(reason) && otherReason.isBlank()) {
+                throw new BusinessException("股東轉讓通報表 120 轉讓序號 " + index
+                        + " 轉讓原因為 6（其他），其他原因必填");
+            }
+            if (!"6".equals(reason) && !otherReason.isBlank()) {
+                throw new BusinessException("股東轉讓通報表 120 轉讓序號 " + index
+                        + " 其他原因依官方備註僅轉讓原因為 6 時填列，拒絕匯出");
+            }
+            String serial = String.format("%04d", 1 + order++);
+            records.add(CitMediaFormatEngine.buildRecord(
+                    new CardDef("120", serial, List.of(
+                            FieldDef.v(1, "營利事業統一編號", 8, true),
+                            FieldDef.v(2, "表號", 3, true).fixed("120"),
+                            FieldDef.v(3, "流水號", 4, true),
+                            FieldDef.nv(4, "出讓人姓名", 30, true),
+                            FieldDef.v(5, "出讓人統一編號", 10, true),
+                            FieldDef.v(6, "出讓人證號註記", 1, true)
+                                    .allowed(ID_NOTE_VALUES.toArray(new String[0])),
+                            FieldDef.v(7, "出讓人居住地國或地區代碼", 2, false),
+                            FieldDef.v(8, "出讓人稅務識別碼(TIN)", 30, false),
+                            FieldDef.nv(9, "受讓人姓名", 30, true),
+                            FieldDef.v(10, "受讓人統一編號", 10, true),
+                            FieldDef.v(11, "受讓人證號註記", 1, true)
+                                    .allowed(ID_NOTE_VALUES.toArray(new String[0])),
+                            FieldDef.v(12, "受讓人居住地國或地區代碼", 2, false),
+                            FieldDef.v(13, "受讓人稅務識別碼(TIN)", 30, false),
+                            FieldDef.d(14, "轉讓日期", 7, true),
+                            FieldDef.n(15, "成交單價", 10, true, false).withScale(6),
+                            FieldDef.n(16, "轉讓股數", 10, true, false),
+                            FieldDef.n(17, "成交總金額", 12, true, false),
+                            FieldDef.v(18, "轉讓原因代號", 1, true)
+                                    .allowed("1", "2", "3", "4", "5", "6"),
+                            FieldDef.nv(19, "轉讓原因6-其他", 20, false),
+                            FieldDef.n(20, "證券交易稅", 10, true, false),
+                            FieldDef.v(21, "未發行股票屬財產交易", 1, true)
+                                    .allowed("Y", "N"))),
+                    List.of(gui, "120", serial,
+                            required(s, prefix + "出讓人姓名"),
+                            required(s, prefix + "出讓人統編"),
+                            required(s, prefix + "出讓人註記"),
+                            optional(s, prefix + "出讓人居住地"),
+                            optional(s, prefix + "出讓人稅務識別碼"),
+                            required(s, prefix + "受讓人姓名"),
+                            required(s, prefix + "受讓人統編"),
+                            required(s, prefix + "受讓人註記"),
+                            optional(s, prefix + "受讓人居住地"),
+                            optional(s, prefix + "受讓人稅務識別碼"),
+                            required(s, prefix + "轉讓日期"),
+                            requiredDecimal(s, prefix + "成交單價"),
+                            String.valueOf(requiredAmount(s, prefix + "轉讓股數")),
+                            String.valueOf(requiredAmount(s, prefix + "成交總金額")),
+                            reason, otherReason,
+                            String.valueOf(manualAmount(s, prefix + "證券交易稅", 0L)),
+                            required(s, prefix + "財產交易"))));
+        }
+        return records;
+    }
+
+    /** 120 01 卡欄位定義（10 欄；一般情形必填，另採媒申序號 4–9 空白）。 */
+    private static List<FieldDef> shareTransferCard01Fields(String serial,
+                                                            boolean general) {
+        return List.of(
+                FieldDef.v(1, "營利事業統一編號", 8, true),
+                FieldDef.v(2, "表號", 3, true).fixed("120"),
+                FieldDef.v(3, "流水號", 4, true).fixed(serial),
+                FieldDef.v(4, "發行代號", 1, general).allowed("Y", "N"),
+                FieldDef.n(5, "每股面額", 9, false, false).withScale(5),
+                FieldDef.n(6, "本年底每股資產淨值", 10, general, true).withScale(5),
+                FieldDef.n(7, "資產總額", 14, general, false),
+                FieldDef.n(8, "負債總額", 14, general, false),
+                FieldDef.n(9, "已發行股數", 14, general, false),
+                FieldDef.v(10, "另採媒體或網路申報", 1, false).allowed("1", "2"));
+    }
+
+    /** 明細序號集合（{@code <名稱><序號>.<欄>}，序號須為正整數）。 */
+    private static java.util.TreeSet<Integer> detailIndexes(
+            Map<String, String> s, String name) {
+        java.util.TreeSet<Integer> indexes = new java.util.TreeSet<>();
+        for (String key : s.keySet()) {
+            if (key.matches(name + "\\d+\\..+")) {
+                int index = Integer.parseInt(
+                        key.substring(name.length(), key.indexOf('.')));
+                if (index < 1) {
+                    throw new BusinessException("補充輸入「" + key + "」序號須自 1 起");
+                }
+                indexes.add(index);
+            }
+        }
+        return indexes;
+    }
+
+    /** 明細欄名檢核：未知欄拒絕、衍生欄人工輸入拒絕（訊息不回顯值）。 */
+    private static void validateDetailFields(Map<String, String> s, String prefix,
+                                             Set<String> fields,
+                                             Set<String> derived, String label) {
+        for (String key : s.keySet()) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String field = key.substring(prefix.length());
+            if (derived.contains(field)) {
+                throw new BusinessException("補充輸入「" + key + "」為" + label
+                        + "合計／衍生欄，依公式重算，不得人工覆寫");
+            }
+            if (!fields.contains(field)) {
+                throw new BusinessException("補充輸入「" + key + "」欄名不在"
+                        + label + "明細欄位內");
+            }
+        }
+    }
+
+    /** 人工小數欄（股價／面額／淨值；整數位與小數位由引擎依型態檢核）。 */
+    private static String requiredDecimal(Map<String, String> s, String key) {
+        String value = required(s, key);
+        if (!value.matches("-?\\d+(\\.\\d+)?")) {
+            throw new BusinessException("補充輸入「" + key + "」須為數字（可含小數）");
+        }
+        return value;
+    }
+
+    private static String optionalDecimal(Map<String, String> s, String key) {
+        String value = optional(s, key);
+        if (!value.isBlank() && !value.matches("-?\\d+(\\.\\d+)?")) {
+            throw new BusinessException("補充輸入「" + key + "」須為數字（可含小數）");
+        }
+        return value;
     }
 
     // ------------------------------------------------------------------
