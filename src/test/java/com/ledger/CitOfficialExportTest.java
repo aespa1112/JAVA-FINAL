@@ -140,6 +140,18 @@ public class CitOfficialExportTest {
         s.put("表一.10.憑單金額", "600000");
         s.put("投資人情形", "免填");
         s.put("是否需填C4", "N");
+        // X 批：09C 免填、09D 無關係人負債／無關係人／無 CFC、
+        // B30/B40/B50/B6/C1 宣告免填（09D 恆產出 1 筆）
+        s.put("表三填寫", "N");
+        s.put("表四.15", "Y");
+        s.put("表四.16", "Y");
+        s.put("表四.18", "N");
+        s.put("關係人明細填寫", "N");
+        s.put("關係人彙總填寫", "N");
+        s.put("關係人交易明細填寫", "N");
+        s.put("跨國揭露填寫", "N");
+        s.put("房地44填寫", "N");
+        s.put("房地245填寫", "N");
         return s;
     }
 
@@ -235,15 +247,16 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W: 完整匯出（86 筆、107/167 項目、對帳數字、表號序）")
+    @DisplayName("U+V+W+X: 完整匯出（87 筆、107/167 項目、對帳數字、表號序）")
     void exportThreeTables() {
         var result = exporter.exportOfficial(book(0, 0, 0), supp(supplement()));
         assertEquals("22099131.001", result.fileName());
         // 001×5 + 010×18 + 020×1（免填）+ 030×15 + 040×7 + 05A×1
-        // + 05B×3 + 05C×4 + 09A×10 + 09B×7 + 130×1（免填 ****）
-        // + 151×10 + 160×4（060 未指定、05D 未填、110 方式 1、
+        // + 05B×3 + 05C×4 + 09A×10 + 09B×7 + 09D×1（恆產出）
+        // + 130×1（免填 ****）+ 151×10 + 160×4（060 未指定、
+        // 05D 未填、09C/B 系列/C1 宣告免填、110 方式 1、
         // 120 C4 免填不產生）
-        assertEquals(86, result.recordCount());
+        assertEquals(87, result.recordCount());
         assertEquals(1_000_000L, result.bookNetYuan());
         assertEquals(1_000_000L, result.taxableYuan());
         assertEquals(200_000L, result.taxYuan());
@@ -252,12 +265,12 @@ public class CitOfficialExportTest {
         assertFalse(result.content().contains("\n\n"));
 
         List<String[]> rows = records(result.content());
-        assertEquals(86, rows.size());
+        assertEquals(87, rows.size());
         // 官方表號序（020 在 030 前、09A/09B/130 在 151 前、
         // 05D 在 160 後、120 在 110 後；本夾具無 05D/110/120）
         List<String> tableSequence = rows.stream().map(r -> r[1]).distinct().toList();
         assertEquals(List.of("001", "010", "020", "030", "040", "05A", "05B",
-                "05C", "09A", "09B", "130", "151", "160"), tableSequence);
+                "05C", "09A", "09B", "09D", "130", "151", "160"), tableSequence);
         // 001 01 卡 32 欄、版本 V114、申報別 1
         assertEquals(32, rows.get(0).length);
         assertEquals("V114", rows.get(0)[30]);
@@ -421,14 +434,14 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W: 獨資組織 010 免填 16 欄、151/160 免填（91 項目、69 筆）")
+    @DisplayName("U+V+W+X: 獨資組織 010 免填 16 欄、151/160 免填（91 項目、70 筆）")
     void soleProprietor() {
         Map<String, String> s = supplement();
         s.put("組織種類", "6");
         var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
         // 5 + (13+2) + 020×1 + 15 + 040×7 + 05A×1 + 05B×3 + 05C×4
-        // + 09A×10 + 09B×7 + 130×1（151/160 免填）
-        assertEquals(69, result.recordCount());
+        // + 09A×10 + 09B×7 + 09D×1 + 130×1（151/160 免填）
+        assertEquals(70, result.recordCount());
         assertTrue(records(result.content()).stream()
                 .noneMatch(r -> "151".equals(r[1]) || "160".equals(r[1])));
         assertEquals(91, incomeItems(result.content()).size());
@@ -506,7 +519,7 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
+    @DisplayName("U+V+W+X: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
     void positioning() {
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
                 .contains("INTERNAL_ESTIMATE_ONLY"));
@@ -514,8 +527,10 @@ public class CitOfficialExportTest {
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("Ver114.1"));
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("機關團體"));
         for (String table : List.of("020", "040", "05A", "05B", "05C", "060",
-                "09A", "09B", "09C", "09D", "130", "151", "160", "05D", "110",
-                "120")) {
+                "09A", "09B", "09C", "09D", "130", "151", "160", "05D",
+                "B10", "B20", "B30", "B40", "B50", "B51", "B60", "B61",
+                "B70", "C10", "C11", "C12", "C20", "110", "120",
+                "租稅減免", "另採媒申")) {
             assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains(table),
                     table);
         }
@@ -1275,4 +1290,439 @@ public class CitOfficialExportTest {
         assertThrows(BusinessException.class,
                 () -> exporter.parseSupplementalText("基本稅額x.02=1"));
     }
+    // ------------------------------------------------------------------
+    // X 批測試（09C/09D/B 系列/C1）
+    // ------------------------------------------------------------------
+
+    private void fillSeq(Map<String, String> s, String prefix, int from, int to,
+                         String value) {
+        for (int seq = from; seq <= to; seq++) {
+            s.put(prefix + seq, value);
+        }
+    }
+
+    private void fillRelatedParty(Map<String, String> s) {
+        s.put("表四.10", "Y");
+        s.put("表四.15", "N");
+        s.put("表四.16", "N");
+        s.put("關係人明細填寫", "Y");
+        s.put("關係人彙總填寫", "Y");
+        s.put("關係人交易明細填寫", "Y");
+        // B10
+        s.put("關係人負債.4", "Y");
+        fillSeq(s, "關係人負債.", 5, 17, "1000000");
+        s.put("關係人負債明細1.4", "關係企業甲");
+        s.put("關係人負債明細1.5", "RELATED CO");
+        s.put("關係人負債明細1.6", "TIN-FAKE-001");
+        s.put("關係人負債明細1.7", "臺灣");
+        s.put("關係人負債明細1.8", "TW");
+        fillSeq(s, "關係人負債明細1.", 9, 33, "N");
+        s.put("關係人負債明細1.9", "Y");
+        fillSeq(s, "關係人負債明細1.", 34, 46, "500000");
+        s.put("關係人負債明細1.47", "10000");
+        s.put("關係人負債明細1.48", "0");
+        // B20（表四序號 10=Y，第 1–7 題須勾選）
+        s.put("關係人基本.4", "Y");
+        s.put("關係人基本.5", "Y");
+        fillSeq(s, "關係人基本.", 6, 8, "N");
+        s.put("關係人基本.9", "N");
+        s.put("關係人基本.11", "Y");
+        fillSeq(s, "關係人基本.", 12, 14, "N");
+        s.put("關係人基本.19", "N");
+        // B30
+        s.put("關係人1.5", "關係企業甲");
+        s.put("關係人1.6", "RELATED CO");
+        s.put("關係人1.7", "TIN-FAKE-001");
+        s.put("關係人1.8", "臺灣");
+        s.put("關係人1.9", "TW");
+        s.put("關係人1.10", "批發業");
+        s.put("關係人1.11", "1000");
+        s.put("關係人1.12", "100000");
+        s.put("關係人1.13", "60.00");
+        s.put("關係人1.14", "100000");
+        s.put("關係人1.15", "120000");
+        fillSeq(s, "關係人1.", 17, 41, "N");
+        s.put("關係人1.17", "Y");
+        s.put("關係人1.42", "N");
+        s.put("關係人1.43", "Y");
+        // B40（每種交易金額欄皆 1000，合計衍生）
+        for (int record = 1; record <= 6; record++) {
+            for (int slot = 0; slot < 4; slot++) {
+                int entry = (record - 1) * 4 + slot;
+                if (entry >= 22) {
+                    continue;
+                }
+                int base = 4 + slot * 6;
+                fillSeq(s, "關係人彙總" + record + ".", base + 2, base + 5, "1000");
+            }
+        }
+        s.put("關係人彙總調整.4", "5000");
+        s.put("關係人彙總調整.5", "1000");
+        // B50/B51
+        s.put("關係人交易1.4", "0001");
+        s.put("關係人交易1.5", "N");
+        s.put("關係人交易1.6", "1140101");
+        s.put("關係人交易1.7", "1141231");
+        fillSeq(s, "關係人交易1.", 8, 22, "1000");
+        for (int seq : List.of(23, 28, 33, 38, 43, 52, 57)) {
+            s.put("關係人交易1." + seq, "A");
+        }
+        for (int seq : List.of(24, 25, 26, 27, 29, 30, 31, 32, 34, 35, 36, 37,
+                39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56)) {
+            s.put("關係人交易1." + seq, "1000");
+        }
+        s.put("交易表頭.4", "Y");
+        s.put("交易表頭.6", "Y");
+    }
+
+    @Test
+    @DisplayName("X: 09C 外籍專業人士明細（16 欄）與宣告矛盾／個資不回顯")
+    void foreignProfessionals() {
+        Map<String, String> s = supplement();
+        s.put("表三填寫", "Y");
+        s.put("外籍1.4", "假外籍人士");
+        s.put("外籍1.5", "FAKE123456");
+        s.put("外籍1.6", "2");
+        fillSeq(s, "外籍1.", 7, 15, "10000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> rows = tableRecords(result.content(), "09C");
+        assertEquals(1, rows.size());
+        assertEquals(16, rows.get(0).length);
+        assertEquals("0001", rows.get(0)[2]);
+        // 09D 恆產出 18 欄
+        List<String[]> disclosure = tableRecords(result.content(), "09D");
+        assertEquals(1, disclosure.size());
+        assertEquals(18, disclosure.get(0).length);
+        assertEquals("Y", disclosure.get(0)[14]);
+        assertEquals("Y", disclosure.get(0)[15]);
+        assertEquals("N", disclosure.get(0)[17]);
+        // 宣告免填與明細鍵矛盾
+        Map<String, String> conflict = supplement();
+        conflict.put("外籍1.4", "假外籍人士");
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(conflict)));
+        assertFalse(ex.getMessage().contains("假外籍人士"));
+        // 證號註記代號錯誤不回顯姓名／證號
+        Map<String, String> bad = new LinkedHashMap<>(s);
+        bad.put("外籍1.6", "9");
+        ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(bad)));
+        assertFalse(ex.getMessage().contains("假外籍人士"));
+        assertFalse(ex.getMessage().contains("FAKE123456"));
+        // 缺必填金額拒絕（不視為 0）
+        Map<String, String> missing = new LinkedHashMap<>(s);
+        missing.remove("外籍1.13");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(missing)));
+    }
+
+    @Test
+    @DisplayName("X: B1–B5 關係人／移轉訂價（逐卡欄數、B40 合計衍生、表號序）")
+    void relatedParty() {
+        Map<String, String> s = supplement();
+        fillRelatedParty(s);
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        assertEquals(17, tableRecords(result.content(), "B10").get(0).length);
+        assertEquals(48, tableRecords(result.content(), "B10").get(1).length);
+        assertEquals("0002", tableRecords(result.content(), "B10").get(1)[2]);
+        assertEquals(26, tableRecords(result.content(), "B20").get(0).length);
+        List<String[]> b30 = tableRecords(result.content(), "B30");
+        assertEquals(43, b30.get(0).length);
+        assertEquals("0001", b30.get(0)[3]); // 關係人項號自動帶入
+        List<String[]> b40 = tableRecords(result.content(), "B40");
+        assertEquals(7, b40.size());
+        assertEquals(27, b40.get(0).length);
+        assertEquals(5, b40.get(6).length);
+        assertEquals("0007", b40.get(6)[2]);
+        // 第 6 筆：交易類型 7a/7b 與合計 9a（關係企業 11 種）/9b（以外 11 種）
+        String[] last = b40.get(5);
+        assertEquals("7", last[3]);
+        assertEquals("a", last[4]);
+        assertEquals("9", last[15]);
+        assertEquals("a", last[16]);
+        assertEquals("11000", last[17]);
+        assertEquals("11000", last[20]);
+        assertEquals("9", last[21]);
+        assertEquals("b", last[22]);
+        assertEquals("11000", last[23]);
+        assertEquals(57, tableRecords(result.content(), "B50").get(0).length);
+        assertEquals(7, tableRecords(result.content(), "B51").get(0).length);
+        List<String> sequence = records(result.content()).stream()
+                .map(r -> r[1]).distinct().toList();
+        assertTrue(sequence.indexOf("09D") < sequence.indexOf("130"));
+        assertTrue(sequence.indexOf("05D") == -1
+                || sequence.indexOf("05D") < sequence.indexOf("B10"));
+        assertTrue(sequence.indexOf("B51") < sequence.indexOf("110")
+                || !sequence.contains("110"));
+    }
+
+    @Test
+    @DisplayName("X: B 系列宣告矛盾／衍生覆寫／項號對應／個資不回顯拒絕")
+    void relatedPartyRejections() {
+        // 09D 序號 16=Y 與 B30 宣告矛盾
+        Map<String, String> s = supplement();
+        s.put("關係人明細填寫", "Y");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(s)));
+        // B40 合計衍生欄人工輸入拒絕
+        Map<String, String> derived = supplement();
+        fillRelatedParty(derived);
+        derived.put("關係人彙總6.18", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(derived)));
+        // B50 項號未對應 B30
+        Map<String, String> item = supplement();
+        fillRelatedParty(item);
+        item.put("關係人交易1.4", "0002");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(item)));
+        // B30 缺必填且錯誤不回顯關係人識別資料
+        Map<String, String> missing = supplement();
+        fillRelatedParty(missing);
+        missing.remove("關係人1.6");
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(missing)));
+        assertFalse(ex.getMessage().contains("TIN-FAKE-001"));
+        assertFalse(ex.getMessage().contains("關係企業甲"));
+        // 比率超過 100 拒絕
+        Map<String, String> percent = supplement();
+        fillRelatedParty(percent);
+        percent.put("關係人1.13", "100.01");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(percent)));
+        // 未知序號拒絕
+        Map<String, String> unknown = supplement();
+        fillRelatedParty(unknown);
+        unknown.put("關係人1.99", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(unknown)));
+    }
+
+    @Test
+    @DisplayName("X: B6 跨國揭露＋B7 CFC（逐卡欄數、B70 合計卡序、條件必填）")
+    void multinationalAndCfc() {
+        Map<String, String> s = supplement();
+        s.put("表四.15", "Y");
+        s.put("表四.16", "N");
+        s.put("表四.18", "Y");
+        s.put("關係人明細填寫", "Y");
+        s.put("跨國集團成員", "Y");
+        s.put("跨國揭露填寫", "Y");
+        // B20 最小（表四序號 18=Y 須填第 2 題）
+        s.put("關係人基本.9", "Y");
+        // B30 一筆供 CFC 項號對應
+        s.put("關係人1.5", "低稅負關係企業");
+        s.put("關係人1.6", "CFC CO");
+        s.put("關係人1.7", "TIN-FAKE-002");
+        s.put("關係人1.8", "低稅負地區");
+        s.put("關係人1.9", "XX");
+        s.put("關係人1.10", "投資業");
+        s.put("關係人1.11", "600");
+        s.put("關係人1.12", "600000");
+        s.put("關係人1.13", "60.00");
+        s.put("關係人1.14", "600000");
+        s.put("關係人1.15", "700000");
+        s.put("關係人1.16", "60.00");
+        fillSeq(s, "關係人1.", 17, 41, "N");
+        s.put("關係人1.42", "Y");
+        s.put("關係人1.43", "Y");
+        // B60/B61
+        s.put("集團主檔.4", "Y");
+        s.put("集團主檔.5", "1");
+        s.put("集團主檔.6", "1");
+        s.put("集團主檔.10", "Y");
+        s.put("集團成員1.4", "集團成員甲");
+        s.put("集團成員1.5", "臺灣");
+        s.put("集團成員1.6", "TW");
+        s.put("集團成員1.7", "TIN-FAKE-003");
+        s.put("國別揭露.18", "Y");
+        s.put("國別揭露.19", "2");
+        s.put("國別揭露.20", "TWD");
+        s.put("國別揭露.21", "1000000");
+        s.put("國別揭露.22", "Y");
+        s.put("國別成員1.4", "集團成員甲");
+        s.put("國別成員1.5", "臺灣");
+        s.put("國別成員1.6", "TW");
+        s.put("國別成員1.7", "TIN-FAKE-003");
+        // B70–B73
+        s.put("CFC1.4", "0001");
+        s.put("CFC1.6", "Y");
+        s.put("CFC1.7", "假地址1號");
+        s.put("CFC1.8", "Y");
+        s.put("CFC1.9", "5");
+        s.put("CFC1.10", "N");
+        s.put("CFC1.12", "Y");
+        s.put("CFC1.14", "N");
+        s.put("CFC1.21", "1");
+        fillSeq(s, "CFC1.", 22, 28, "0");
+        s.put("CFC1.22", "1000000");
+        s.put("CFC1.29", "N");
+        s.put("CFC1.36", "0");
+        s.put("CFC1.37", "60.00");
+        s.put("CFC合計.4", "1000000");
+        s.put("CFC虧損1.4", "0001");
+        s.put("CFC虧損1.5", "110");
+        s.put("CFC虧損1.7", "200000");
+        s.put("CFC虧損1.8", "50000");
+        s.put("CFC虧損1.9", "0");
+        s.put("CFC虧損1.10", "100000");
+        s.put("CFC獲配1.4", "0001");
+        s.put("CFC獲配1.5", "300000");
+        s.put("CFC獲配1.6", "10000");
+        s.put("CFC收益1.4", "0001");
+        s.put("CFC收益1.5", "110");
+        fillSeq(s, "CFC收益1.", 6, 16, "0");
+        s.put("CFC收益1.6", "500000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> b60 = tableRecords(result.content(), "B60");
+        assertEquals(2, b60.size());
+        assertEquals(10, b60.get(0).length);
+        assertEquals("0000", b60.get(0)[2]);
+        assertEquals(7, b60.get(1).length);
+        List<String[]> b61 = tableRecords(result.content(), "B61");
+        assertEquals(26, b61.get(0).length);
+        assertEquals(7, b61.get(1).length);
+        List<String[]> b70 = tableRecords(result.content(), "B70");
+        assertEquals(2, b70.size());
+        assertEquals(37, b70.get(0).length);
+        assertEquals("0001", b70.get(0)[2]);
+        assertEquals(4, b70.get(1).length);
+        assertEquals("0000", b70.get(1)[2]); // 合計卡在明細之後（官方目錄序）
+        assertEquals(10, tableRecords(result.content(), "B71").get(0).length);
+        assertEquals(6, tableRecords(result.content(), "B72").get(0).length);
+        assertEquals(16, tableRecords(result.content(), "B73").get(0).length);
+        // B71 盈餘／虧損同時填寫拒絕
+        Map<String, String> both = new LinkedHashMap<>(s);
+        both.put("CFC虧損1.6", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(both)));
+        // 表四序號 18=N 與 CFC 明細矛盾
+        Map<String, String> conflict = supplement();
+        conflict.put("CFC1.4", "0001");
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(conflict)));
+        assertFalse(ex.getMessage().contains("TIN-FAKE"));
+    }
+
+    @Test
+    @DisplayName("X: C1 房地合一 C10/C11/C12/C20（欄數、交易所得衍生）")
+    void realEstate() {
+        Map<String, String> s = supplement();
+        s.put("房地合一適用", "Y");
+        s.put("房地44填寫", "Y");
+        s.put("房地245填寫", "Y");
+        fillSeq(s, "房地合計.", 4, 9, "0");
+        s.put("房地合計.4", "100000");
+        // C11 房屋及其坐落基地
+        s.put("房地441.4", "1");
+        s.put("房地441.5", "1");
+        s.put("房地441.6", "0");
+        s.put("房地441.7", "A");
+        s.put("房地441.8", "中正區");
+        s.put("房地441.9", "測試");
+        s.put("房地441.11", "0001");
+        s.put("房地441.12", "0000");
+        s.put("房地441.13", "1");
+        s.put("房地441.14", "2");
+        s.put("房地441.15", "1100101");
+        s.put("房地441.16", "TAX123");
+        s.put("房地441.20", "臺北市中正區測試路1號");
+        s.put("房地441.21", "1");
+        s.put("房地441.22", "2");
+        s.put("房地441.23", "1100101");
+        s.put("房地441.40", "1140601");
+        s.put("房地441.41", "10000000");
+        s.put("房地441.42", "6000000");
+        s.put("房地441.43", "500000");
+        s.put("房地441.45", "1000000");
+        // C11 股份或出資額＋C12 表五
+        s.put("房地442.4", "2");
+        s.put("房地442.6", "4");
+        s.put("房地442.29", "0001");
+        s.put("房地442.30", "被投資公司");
+        s.put("房地442.32", "TW");
+        s.put("房地442.33", "12345678");
+        s.put("房地442.34", "60.00");
+        s.put("房地442.35", "8000000");
+        s.put("房地442.36", "10000000");
+        s.put("房地442.39", "1100101");
+        s.put("房地442.40", "1140701");
+        s.put("房地442.41", "5000000");
+        s.put("房地442.42", "3000000");
+        s.put("房地442.43", "100000");
+        s.put("房地442.45", "0");
+        s.put("房地表五1.4", "0001");
+        s.put("房地表五1.5", "1");
+        s.put("房地表五1.6", "A");
+        s.put("房地表五1.7", "中正區");
+        // C20
+        s.put("房地2451.4", "3");
+        s.put("房地2451.5", "A");
+        s.put("房地2451.6", "中正區");
+        s.put("房地2451.7", "測試");
+        s.put("房地2451.8", "一");
+        s.put("房地2451.9", "0001");
+        s.put("房地2451.10", "0000");
+        s.put("房地2451.11", "1");
+        s.put("房地2451.12", "2");
+        s.put("房地2451.13", "TAX123");
+        s.put("房地2451.14", "測試");
+        s.put("房地2451.15", "一");
+        s.put("房地2451.16", "0001");
+        s.put("房地2451.17", "臺北市中正區測試路1號");
+        s.put("房地2451.18", "1");
+        s.put("房地2451.19", "2");
+        s.put("房地2451.20", "1140601");
+        s.put("房地2451.21", "1100101");
+        s.put("房地2451.22", "1100101");
+        s.put("房地2451.23", "8000000");
+        s.put("房地2451.24", "5000000");
+        s.put("房地2451.25", "200000");
+        s.put("房地2451.27", "500000");
+        s.put("房地2451.28", "500000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        assertEquals(9, tableRecords(result.content(), "C10").get(0).length);
+        List<String[]> c11 = tableRecords(result.content(), "C11");
+        assertEquals(47, c11.get(0).length);
+        assertEquals("3500000", c11.get(0)[43]);
+        assertEquals("1900000", c11.get(1)[43]);
+        assertEquals(20, tableRecords(result.content(), "C12").get(0).length);
+        List<String[]> c20 = tableRecords(result.content(), "C20");
+        assertEquals(30, c20.get(0).length);
+        assertEquals("2800000", c20.get(0)[25]);
+        // 衍生欄人工輸入拒絕
+        Map<String, String> derived = new LinkedHashMap<>(s);
+        derived.put("房地441.44", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(derived)));
+        // C12 序號未對應拒絕且不回顯地址
+        Map<String, String> mismatch = new LinkedHashMap<>(s);
+        mismatch.put("房地表五1.4", "0002");
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(mismatch)));
+        assertFalse(ex.getMessage().contains("測試路"));
+        // 適用註記 N 與宣告矛盾
+        Map<String, String> conflict = supplement();
+        conflict.put("房地44填寫", "Y");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(conflict)));
+    }
+
+    @Test
+    @DisplayName("X: 補充新鍵解析（宣告／序號鍵）與未知鍵拒絕")
+    void supplementalXKeys() {
+        var parsed = exporter.parseSupplementalText(
+                "表三填寫=N\n表四.15=Y\n表四.16=Y\n表四.18=N\n"
+                        + "關係人明細填寫=N\n關係人彙總填寫=N\n"
+                        + "關係人交易明細填寫=N\n跨國揭露填寫=N\n"
+                        + "房地44填寫=N\n房地245填寫=N\n"
+                        + "外籍1.4=假外籍人士\n關係人1.5=關係企業甲\n"
+                        + "CFC1.4=0001\n房地441.4=1\n");
+        assertEquals("Y", parsed.values().get("表四.15"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("關係人.5=關係企業甲"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("表五填寫=Y"));
+    }
+
 }
