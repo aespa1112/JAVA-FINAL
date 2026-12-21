@@ -31,7 +31,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * U／V 批營所稅官方媒體檔案（.001）測試：引擎型態／長度／必填／
+ * U／V／W／X／Y 批營所稅官方媒體檔案（.001）測試：引擎型態／長度／必填／
  * 固定值檢核、001/010/030/040/05A/05B/05C/060/151/160/110 組裝、
  * 與現行 10 欄 CSV 對帳、跨表勾稽、帳面虧損表達、勾稽拒絕、
  * 個資不回顯、DB 組裝整合。
@@ -152,6 +152,14 @@ public class CitOfficialExportTest {
         s.put("跨國揭露填寫", "N");
         s.put("房地44填寫", "N");
         s.put("房地245填寫", "N");
+        // Y 批：租減 A1–A13 逐頁／逐表宣告免填（19 鍵必填）
+        for (String key : List.of("租減A1填寫", "租減A20填寫", "租減A3填寫",
+                "租減A4填寫", "租減A7填寫", "租減A81填寫", "租減A82填寫",
+                "租減A84填寫", "租減A85填寫", "租減A91填寫", "租減A92填寫",
+                "租減A93填寫", "租減A94填寫", "租減AA1填寫", "租減AA2填寫",
+                "租減AA3填寫", "租減AB1填寫", "租減AC1填寫", "租減AD填寫")) {
+            s.put(key, "N");
+        }
         return s;
     }
 
@@ -247,7 +255,7 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W+X: 完整匯出（87 筆、107/167 項目、對帳數字、表號序）")
+    @DisplayName("U+V+W+X+Y: 完整匯出（87 筆、107/167 項目、對帳數字、表號序）")
     void exportThreeTables() {
         var result = exporter.exportOfficial(book(0, 0, 0), supp(supplement()));
         assertEquals("22099131.001", result.fileName());
@@ -519,7 +527,7 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W+X: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
+    @DisplayName("U+V+W+X+Y: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
     void positioning() {
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
                 .contains("INTERNAL_ESTIMATE_ONLY"));
@@ -530,6 +538,9 @@ public class CitOfficialExportTest {
                 "09A", "09B", "09C", "09D", "130", "151", "160", "05D",
                 "B10", "B20", "B30", "B40", "B50", "B51", "B60", "B61",
                 "B70", "C10", "C11", "C12", "C20", "110", "120",
+                "A11", "A12", "A20", "A31", "A33", "A41", "A42", "A43",
+                "A44", "A61", "A62", "A64", "AP1", "AP9", "A81", "AA3",
+                "AB1", "AC1", "AD1", "AD2", "第 A14 頁起",
                 "租稅減免", "另採媒申")) {
             assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains(table),
                     table);
@@ -1723,6 +1734,436 @@ public class CitOfficialExportTest {
                 () -> exporter.parseSupplementalText("關係人.5=關係企業甲"));
         assertThrows(BusinessException.class,
                 () -> exporter.parseSupplementalText("表五填寫=Y"));
+    }
+
+
+    // ------------------------------------------------------------------
+    // Y 批測試（租稅減免前段 A1–A13）
+    // ------------------------------------------------------------------
+
+    private List<String[]> reliefRows(String content, String table) {
+        return records(content).stream()
+                .filter(r -> table.equals(r[1])).toList();
+    }
+
+    @Test
+    @DisplayName("Y: 都更抵減 A11/A12＋通報單 A20/A81/AA2（共用 builder、未用組空白、租減接本稅後）")
+    void reliefUrbanRenewalAndNotices() {
+        Map<String, String> s = supplement();
+        s.put("租減A1填寫", "Y");
+        s.put("租減A11明細1.5", "測試都更地區");
+        for (int seq = 6; seq <= 10; seq++) {
+            s.put("租減A11明細1." + seq, "1140101");
+        }
+        s.put("租減A11明細1.11", "測都更字第1號");
+        fillSeq(s, "租減A11明細1.", 12, 18, "10000");
+        s.put("租減A11明細1.19", "20.00");
+        fillSeq(s, "租減A11明細1.", 20, 23, "5000");
+        fillSeq(s, "租減A12.", 5, 9, "1000");
+        fillSeq(s, "租減A12.", 11, 15, "2000");
+        fillSeq(s, "租減A12.", 17, 21, "3000");
+        s.put("租減A20填寫", "Y");
+        s.put("租減A20明細1.4", "0711");
+        s.put("租減A20明細1.5", "C");
+        s.put("租減A20明細1.6", "7000");
+        s.put("租減A20明細1.7", "0711");
+        s.put("租減A20明細1.8", "D");
+        s.put("租減A20明細1.9", "3000");
+        s.put("租減A81填寫", "Y");
+        s.put("租減A81明細1.4", "3700");
+        s.put("租減A81明細1.5", "C");
+        s.put("租減A81明細1.6", "8000");
+        s.put("租減AA2填寫", "Y");
+        s.put("租減AA2明細1.4", "1000");
+        s.put("租減AA2明細1.5", "E");
+        s.put("租減AA2明細1.6", "9000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        assertEquals(87 + 5, result.recordCount());
+        List<String[]> rows = records(result.content());
+        // 租減表接在本稅表之後、依租減目錄序（推定口徑）
+        assertEquals(List.of("A11", "A12", "A20", "A81", "AA2"),
+                rows.subList(87, rows.size()).stream().map(r -> r[1]).toList());
+        assertEquals(23, reliefRows(result.content(), "A11").get(0).length);
+        assertEquals("001", reliefRows(result.content(), "A11").get(0)[3]);
+        assertEquals(21, reliefRows(result.content(), "A12").get(0).length);
+        assertEquals("1", reliefRows(result.content(), "A12").get(0)[3]);
+        assertEquals("2", reliefRows(result.content(), "A12").get(0)[9]);
+        assertEquals("3", reliefRows(result.content(), "A12").get(0)[15]);
+        String[] notice = reliefRows(result.content(), "A20").get(0);
+        assertEquals(42, notice.length);
+        assertEquals("0711", notice[3]);
+        assertEquals("", notice[9]); // 未用尾組空白（推定口徑）
+        assertEquals("E", reliefRows(result.content(), "AA2").get(0)[4]);
+    }
+
+    @Test
+    @DisplayName("Y: 各年度投資抵減 A31/A33（法條對照、A33 勾稽 010-95/160-24）")
+    void reliefAnnualCredit() {
+        Map<String, String> s = supplement();
+        s.put("租減A3填寫", "Y");
+        s.put("租減A31明細1.4", "1");
+        s.put("租減A31明細1.5", "1000");
+        s.put("租減A31明細1.6", "1");
+        fillSeq(s, "租減A31明細1.", 7, 11, "10000");
+        s.put("租減A31明細1.12", "3");
+        fillSeq(s, "租減A31明細1.", 13, 17, "4000");
+        s.put("租減A33.4", "30000");
+        s.put("租減A33.5", "2000");
+        s.put("稅額.95", "30000");
+        s.put("未分配.24", "2000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        assertEquals(17, reliefRows(result.content(), "A31").get(0).length);
+        assertEquals(5, reliefRows(result.content(), "A33").get(0).length);
+        assertEquals("30000", reliefRows(result.content(), "A33").get(0)[3]);
+        // A33 與 010 第 95 欄不一致拒絕
+        Map<String, String> mismatch = new LinkedHashMap<>(s);
+        mismatch.put("稅額.95", "29999");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(mismatch)));
+        // 適用法條不在官方表一列示代號拒絕
+        Map<String, String> badLaw = new LinkedHashMap<>(s);
+        badLaw.put("租減A31明細1.5", "9999");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(badLaw)));
+    }
+
+    @Test
+    @DisplayName("Y: 合併分割收購 A41-A44/A61/A62/A64（衍生、成對成套、A64 十一筆年度列）")
+    void reliefMerger() {
+        Map<String, String> s = supplement();
+        s.put("租減A4填寫", "Y");
+        s.put("租減A41明細1.4", "01");
+        s.put("租減A41明細1.6", "消滅公司甲");
+        s.put("租減A41明細1.7", "12345678");
+        s.put("租減A41明細1.8", "1140101");
+        s.put("租減A41明細1.9", "1");
+        s.put("租減A42明細1.4", "01");
+        s.put("租減A42明細1.6", "1");
+        s.put("租減A42明細1.7", "4222");
+        s.put("租減A42明細1.8", "1000");
+        fillSeq(s, "租減A42明細1.", 10, 14, "1000");
+        fillSeq(s, "租減A42明細1.", 16, 20, "2000");
+        fillSeq(s, "租減A42明細1.", 22, 26, "3000");
+        fillSeq(s, "租減A42明細1.", 28, 32, "4000");
+        s.put("租減A42明細1.33", "50000");
+        s.put("租減A43.5", "100000");
+        s.put("租減A43.6", "30000");
+        s.put("租減A43.7", "40000");
+        s.put("租減A43.8", "10000");
+        s.put("租減A43.10", "20000");
+        s.put("租減A43.11", "50000");
+        s.put("租減A43.12", "10000");
+        s.put("租減A43.13", "20000");
+        s.put("租減A43.14", "5000");
+        s.put("租減A43.16", "5000");
+        s.put("租減A44.5", "10000");
+        s.put("租減A44.6", "5000");
+        s.put("租減A44.7", "1000");
+        s.put("租減A44.8", "2000");
+        s.put("租減A44.9", "3000");
+        s.put("租減A44.10", "30000");
+        s.put("租減A44.11", "10000");
+        s.put("租減A44.12", "4000");
+        s.put("租減A44.13", "5000");
+        s.put("租減A44.14", "6000");
+        s.put("租減A61明細1.4", "1");
+        s.put("租減A61明細1.5", "01");
+        s.put("租減A61明細1.6", "1");
+        s.put("租減A61明細1.7", "1000000");
+        s.put("租減A61明細1.8", "1140101");
+        s.put("租減A62明細1.4", "1");
+        s.put("租減A62明細1.5", "01");
+        s.put("租減A62明細1.6", "1");
+        s.put("租減A62明細1.7", "01");
+        s.put("租減A62明細1.8", "400000");
+        s.put("租減A62明細1.9", "40.00");
+        s.put("租減A62明細1.10", "0");
+        s.put("租減A62明細1.11", "0");
+        s.put("租減A62明細1.12", "1140101");
+        for (int row = 1; row <= 11; row++) {
+            String prefix = "租減A64明細" + row + ".";
+            s.put(prefix + "4", "1");
+            s.put(prefix + "5", "01");
+            s.put(prefix + "6", "1");
+            s.put(prefix + "7", "01");
+            s.put(prefix + "8", String.format("%03d", 115 - row));
+            s.put(prefix + "9", "100000");
+            s.put(prefix + "10", "40000");
+            s.put(prefix + "11", row <= 2 ? "0" : "10000");
+            s.put(prefix + "12", row == 1 ? "0" : "5000");
+        }
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        assertEquals(33, reliefRows(result.content(), "A42").get(0).length);
+        assertEquals("1", reliefRows(result.content(), "A42").get(0)[8]);
+        String[] a43 = reliefRows(result.content(), "A43").get(0);
+        assertEquals("60000", a43[8]); // 序號 9 = (1)-(2) 衍生
+        assertEquals("30000", a43[14]); // 序號 15 衍生
+        List<String[]> a64 = reliefRows(result.content(), "A64");
+        assertEquals(11, a64.size());
+        assertEquals("0001", a64.get(0)[2]);
+        assertEquals("0011", a64.get(10)[2]);
+        assertEquals("0", a64.get(0)[13]); // 申報年度列 I2 填 0（官方備註）
+        assertEquals("15000", a64.get(2)[12]); // H2=F2+G2 衍生
+        assertEquals("25000", a64.get(2)[13]); // I2=E2-H2 衍生
+        assertEquals("01", reliefRows(result.content(), "A61").get(0)[4]);
+    }
+
+    @Test
+    @DisplayName("Y: 讓與分割免稅 AP1-AP9（公式衍生、合計列、股東明細）")
+    void reliefTransfer() {
+        Map<String, String> s = supplement();
+        s.put("租減A7填寫", "Y");
+        s.put("租減AP1明細1.4", "01");
+        s.put("租減AP1明細1.5", "1");
+        s.put("租減AP1明細1.6", "受讓公司乙");
+        s.put("租減AP1明細1.7", "87654321");
+        s.put("租減AP1明細1.8", "1140101");
+        s.put("租減AP2.4", "測試營業項目");
+        fillSeq(s, "租減AP2.", 5, 7, "600000");
+        fillSeq(s, "租減AP2.", 8, 10, "1000000");
+        fillSeq(s, "租減AP2.", 11, 13, "60.00");
+        s.put("租減AP2.14", "500000");
+        s.put("租減AP2.15", "300000");
+        s.put("租減AP3明細1.4", "測試財產");
+        s.put("租減AP3明細1.5", "200000");
+        s.put("租減AP3明細1.6", "50000");
+        s.put("租減AP4.4", "200000");
+        s.put("租減AP4.5", "50000");
+        s.put("租減AP4.7", "1000000");
+        s.put("租減AP4.8", "15.00");
+        s.put("租減AP4.9", "250000");
+        s.put("租減AP4.11", "300000");
+        s.put("租減AP4.12", "0");
+        s.put("租減AP5明細1.4", "01");
+        s.put("租減AP5明細1.5", "10000");
+        s.put("租減AP5明細1.6", "600000");
+        s.put("租減AP5明細1.7", "750000");
+        s.put("租減AP5明細1.8", "80.00");
+        s.put("租減AP5明細1.9", "300000");
+        s.put("租減AP6明細1.5", "假股東甲");
+        s.put("租減AP6明細1.6", "A123456789");
+        s.put("租減AP6明細1.7", "0");
+        s.put("租減AP6明細1.8", "0700101");
+        s.put("租減AP6明細1.9", "臺北市測試路9號");
+        s.put("租減AP6明細1.10", "10000");
+        s.put("租減AP6明細1.11", "60.0");
+        for (int row = 1; row <= 3; row++) {
+            String prefix = "租減AP7明細" + row + ".";
+            s.put(prefix + "4", "01");
+            s.put(prefix + "10", "5000");
+            s.put(prefix + "11", "300000");
+            s.put(prefix + "12", "80.00");
+        }
+        s.put("租減AP7明細1.5", "存貨");
+        s.put("租減AP7明細1.6", "100000");
+        s.put("租減AP7明細1.7", "120000");
+        s.put("租減AP7明細2.5", "設備");
+        s.put("租減AP7明細2.6", "200000");
+        s.put("租減AP7明細2.7", "180000");
+        s.put("租減AP7明細3.5", "合計");
+        s.put("租減AP7明細3.6", "300000");
+        s.put("租減AP7明細3.7", "300000");
+        s.put("租減AP8明細1.4", "01");
+        s.put("租減AP8明細1.5", "0");
+        s.put("租減AP9明細1.4", "01");
+        s.put("租減AP9明細1.6", "假股東乙");
+        s.put("租減AP9明細1.7", "B123456789");
+        s.put("租減AP9明細1.8", "0");
+        s.put("租減AP9明細1.9", "0700101");
+        s.put("租減AP9明細1.10", "臺北市測試路10號");
+        s.put("租減AP9明細1.11", "5000");
+        s.put("租減AP9明細1.12", "60.0");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        assertEquals("200000",
+                reliefRows(result.content(), "AP2").get(0)[15]);
+        assertEquals("150000",
+                reliefRows(result.content(), "AP3").get(0)[6]);
+        assertEquals("100000",
+                reliefRows(result.content(), "AP4").get(0)[9]);
+        assertEquals("1", reliefRows(result.content(), "AP6").get(0)[3]);
+        assertEquals("2", reliefRows(result.content(), "AP9").get(0)[4]);
+        assertEquals("0", reliefRows(result.content(), "AP7").get(2)[7]);
+        // AP2 比例未大於 50 拒絕（官方備註）
+        Map<String, String> badRatio = new LinkedHashMap<>(s);
+        badRatio.put("租減AP2.11", "50.00");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(badRatio)));
+    }
+
+    @Test
+    @DisplayName("Y: 觀光 AB1＋縮短耐用年數 AC1＋設備技術 AD1/AD2（公式衍生）")
+    void reliefTourismAcceleratedEquipment() {
+        Map<String, String> s = supplement();
+        s.put("租減AB1填寫", "Y");
+        fillSeq(s, "租減AB1卡1.", 4, 21, "10000");
+        fillSeq(s, "租減AB1卡2.", 5, 9, "1000");
+        fillSeq(s, "租減AB1卡2.", 11, 15, "2000");
+        fillSeq(s, "租減AB1卡2.", 17, 21, "3000");
+        fillSeq(s, "租減AB1卡2.", 23, 27, "4000");
+        s.put("租減AC1填寫", "Y");
+        s.put("租減AC1明細1.4", "6");
+        s.put("租減AC1明細1.5", "3");
+        s.put("租減AC1明細1.6", "1");
+        s.put("租減AC1明細1.7", "測試設備");
+        s.put("租減AC1明細1.8", "1140101");
+        s.put("租減AC1明細1.9", "測字第1號");
+        s.put("租減AC1明細1.10", "台");
+        s.put("租減AC1明細1.11", "1");
+        s.put("租減AC1明細1.12", "1140101");
+        s.put("租減AC1明細1.13", "1000000");
+        s.put("租減AC1明細1.14", "100000");
+        s.put("租減AC1明細1.16", "10");
+        s.put("租減AC1明細1.17", "90000");
+        s.put("租減AC1明細1.18", "5");
+        s.put("租減AC1明細1.19", "180000");
+        s.put("租減AC1明細1.21", "0");
+        s.put("租減AD填寫", "Y");
+        s.put("租減AD1明細1.4", "3700");
+        s.put("租減AD1明細1.5", "1");
+        s.put("租減AD1明細1.6", "測試機器");
+        s.put("租減AD1明細1.7", "1");
+        s.put("租減AD1明細1.8", "台");
+        for (int seq = 9; seq <= 12; seq++) {
+            s.put("租減AD1明細1." + seq, "1140101");
+        }
+        s.put("租減AD1明細1.13", "測字第2號");
+        s.put("租減AD1明細1.14", "1");
+        s.put("租減AD1明細1.15", "1000000");
+        s.put("租減AD1明細1.16", "10.00");
+        s.put("租減AD1明細1.17", "100000");
+        s.put("租減AD1明細1.18", "20000");
+        s.put("租減AD1明細1.19", "30000");
+        s.put("租減AD1明細1.20", "0");
+        s.put("租減AD1明細1.22", "114");
+        s.put("租減AD1明細1.23", "118");
+        s.put("租減AD2明細1.4", "3700");
+        fillSeq(s, "租減AD2明細1.", 6, 10, "100000");
+        fillSeq(s, "租減AD2明細1.", 12, 16, "20000");
+        fillSeq(s, "租減AD2明細1.", 18, 22, "30000");
+        fillSeq(s, "租減AD2明細1.", 24, 28, "50000");
+        var result = exporter.exportOfficial(book(0, 0, 0), supp(s));
+        List<String[]> ab1 = reliefRows(result.content(), "AB1");
+        assertEquals(2, ab1.size());
+        assertEquals("0001", ab1.get(0)[2]);
+        assertEquals("0002", ab1.get(1)[2]);
+        assertEquals(21, ab1.get(0).length);
+        assertEquals(27, ab1.get(1).length);
+        String[] ac1 = reliefRows(result.content(), "AC1").get(0);
+        assertEquals(25, ac1.length);
+        assertEquals("900000", ac1[14]); // (A-B) 衍生
+        assertEquals("90000", ac1[19]); // (D)-(C) 衍生
+        assertEquals("180000", ac1[21]); // F=E+D 衍生
+        assertEquals("820000", ac1[23]); // G=A-F 衍生
+        assertEquals("50000",
+                reliefRows(result.content(), "AD1").get(0)[20]); // Q 衍生
+        assertEquals(28, reliefRows(result.content(), "AD2").get(0).length);
+    }
+
+    @Test
+    @DisplayName("Y: 宣告矛盾／缺鍵／衍生覆寫／通報組別／非整元拒絕")
+    void reliefRejections() {
+        // 宣告免填但有明細鍵
+        Map<String, String> exemptWithDetail = supplement();
+        exemptWithDetail.put("租減A81明細1.4", "3700");
+        assertThrows(BusinessException.class, () -> exporter.exportOfficial(
+                book(0, 0, 0), supp(exemptWithDetail)));
+        // 宣告應填但缺明細
+        Map<String, String> declaredNoDetail = supplement();
+        declaredNoDetail.put("租減AC1填寫", "Y");
+        assertThrows(BusinessException.class, () -> exporter.exportOfficial(
+                book(0, 0, 0), supp(declaredNoDetail)));
+        // 缺宣告鍵（既有補充文字缺新鍵被拒，比照 X 批）
+        Map<String, String> missingDeclaration = supplement();
+        missingDeclaration.remove("租減A1填寫");
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0),
+                        supp(missingDeclaration)));
+        assertTrue(ex.getMessage().contains("租減A1填寫"));
+        // 衍生欄人工覆寫（A12 項次別）
+        Map<String, String> override = supplement();
+        override.put("租減A1填寫", "Y");
+        override.put("租減A12.4", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(override)));
+        // 通報單組別跳號
+        Map<String, String> gap = supplement();
+        gap.put("租減A82填寫", "Y");
+        gap.put("租減A82明細1.7", "7000");
+        gap.put("租減A82明細1.8", "C");
+        gap.put("租減A82明細1.9", "1000");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(gap)));
+        // 通報單（條文代號，金額類別）重複
+        Map<String, String> duplicate = supplement();
+        duplicate.put("租減A82填寫", "Y");
+        duplicate.put("租減A82明細1.4", "7000");
+        duplicate.put("租減A82明細1.5", "C");
+        duplicate.put("租減A82明細1.6", "1000");
+        duplicate.put("租減A82明細1.7", "7000");
+        duplicate.put("租減A82明細1.8", "C");
+        duplicate.put("租減A82明細1.9", "2000");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(duplicate)));
+        // A20 條文代號不在官方六碼內
+        Map<String, String> badCode = supplement();
+        badCode.put("租減A20填寫", "Y");
+        badCode.put("租減A20明細1.4", "9999");
+        badCode.put("租減A20明細1.5", "C");
+        badCode.put("租減A20明細1.6", "1000");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(badCode)));
+        // 非整元金額
+        Map<String, String> fractional = supplement();
+        fractional.put("租減A81填寫", "Y");
+        fractional.put("租減A81明細1.4", "3700");
+        fractional.put("租減A81明細1.5", "C");
+        fractional.put("租減A81明細1.6", "1000.5");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(fractional)));
+        // 未知序號
+        Map<String, String> unknownSeq = supplement();
+        unknownSeq.put("租減A81填寫", "Y");
+        unknownSeq.put("租減A81明細1.99", "1");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(unknownSeq)));
+    }
+
+    @Test
+    @DisplayName("Y: 股東識別資料錯誤不回顯（假資料）")
+    void reliefPersonalDataNotEchoed() {
+        Map<String, String> s = supplement();
+        s.put("租減A7填寫", "Y");
+        s.put("租減AP1明細1.4", "01");
+        s.put("租減AP1明細1.5", "1");
+        s.put("租減AP1明細1.6", "受讓公司乙");
+        s.put("租減AP1明細1.7", "87654321");
+        s.put("租減AP1明細1.8", "1140101");
+        s.put("租減AP6明細1.5", "假股東丙");
+        s.put("租減AP6明細1.6", "C123456789");
+        s.put("租減AP6明細1.7", "0");
+        s.put("租減AP6明細1.8", "0700101");
+        s.put("租減AP6明細1.9", "臺北市假地址路99號");
+        // 缺序號 10 分配股份數觸發拒絕
+        var ex = assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(s)));
+        assertFalse(ex.getMessage().contains("假股東丙"));
+        assertFalse(ex.getMessage().contains("C123456789"));
+        assertFalse(ex.getMessage().contains("假地址"));
+    }
+
+    @Test
+    @DisplayName("Y: 補充新鍵解析（宣告／序號鍵）與未知鍵拒絕")
+    void supplementalYKeys() {
+        var parsed = exporter.parseSupplementalText(
+                "租減A1填寫=N\n租減A20填寫=N\n租減AD填寫=Y\n"
+                        + "租減A11明細1.5=測試地區\n租減A12.5=1000\n"
+                        + "租減AB1卡1.4=10000\n租減AB1卡2.5=1000\n"
+                        + "租減AA2明細1.4=1000\n");
+        assertEquals("Y", parsed.values().get("租減AD填寫"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("租減A14填寫=N"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("租減A11.5=測試地區"));
     }
 
 }
