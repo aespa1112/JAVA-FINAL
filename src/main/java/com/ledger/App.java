@@ -1,6 +1,7 @@
 package com.ledger;
 
 import com.ledger.config.DbManager;
+import com.ledger.util.HeaderFont;
 import javafx.application.Application;
 import javafx.fxml.FXMLLoader;
 import javafx.scene.Parent;
@@ -13,6 +14,9 @@ public class App extends Application {
     public void start(Stage primaryStage) throws Exception {
         // 啟動時檢查並恢復未完成的年度結帳狀態
         new com.ledger.service.YearEndClosingService().checkAndRecoverOnStartup();
+
+        // 表頭中文字型：偵測實際存在的字型注入（CSS 字型鏈缺席不 fallback，AC 批）
+        HeaderFont.install(primaryStage);
 
         // 啟動時進入登入畫面
         FXMLLoader loader = new FXMLLoader(getClass().getResource("/fxml/login.fxml"));
