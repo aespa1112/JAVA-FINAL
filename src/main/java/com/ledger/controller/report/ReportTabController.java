@@ -33,6 +33,7 @@ import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
+import javafx.stage.DirectoryChooser;
 import javafx.stage.FileChooser;
 
 import java.io.File;
@@ -926,23 +927,20 @@ host.showError("匯出失敗", e.getMessage());
     }
 
     /**
-     * 營所稅官方媒體檔案 .001 匯出（U／V／W／X／Y 批）：基本資料（001）、
-     * 損益及稅額計算表（010）、基本稅額（020）、資產負債表（030）、
-     * 營業成本（040）、其他費用（05A）、製造費用（05B）、研究發展費
-     * （05C）、限額表（060）、扣繳調節（09A／09B）、外籍專業人士
-     * （09C）、關係人揭露檢核（09D）、投資人明細（130）、盈餘分配
-     * （151）、未分配盈餘（160）、退稅同意書（05D）、關係人／移轉
-     * 訂價／跨國／CFC（B10–B73）、房地合一（C10–C20）、財產目錄
-     * （110）、股東轉讓（120），以及租稅減免前段第 A1–A13 頁
-     * （A11／A12、A20、A31／A33、A41–A44／A61／A62／A64、
-     * AP1–AP9、通報單 A81／A82／A84／A85／A91–A94／AA1–AA3、
-     * AB1、AC1、AD1／AD2；全手動、逐頁／逐表宣告），格式對照
-     * 財政資訊中心 114 年度本稅及租稅減免檔案格式 Ver114.1；
-     * 帳載／餘額自動組裝，基本資料與
-     * 調整欄由下方補充文字區人工輸入（鍵=值逐行，見
-     * CitOfficialExportService.parseSupplementalText）；勾稽不一致、
-     * 缺必填、非整元整份拒絕。檔案仍不完整，不可作為完整
-     * 申報檔（INTERNAL_ESTIMATE_ONLY）。JavaFX 視覺未驗證。
+     * 營所稅官方媒體檔案匯出（U–AA 批）：主檔 .001 含本稅全表
+     * （001/010/020/030/040/05A/05B/05C/060/09A–09D/130/151/
+     * 160/05D/B10–B73/C10–C20/110/120）與租稅減免全表
+     * （A1–A32 頁），另採七頁宣告另採時明細另產獨立檔
+     * （.K01/.X01/.G01/.B01/.C01/.E01/.A01），格式對照財政
+     * 資訊中心 114 年度本稅及租稅減免檔案格式 Ver114.1 與
+     * 單獨頁次另採媒申檔案格式 Ver114.00；帳載／餘額自動
+     * 組裝，基本資料與調整／明細欄由下方補充文字區人工輸入
+     * （鍵=值逐行，見 CitOfficialExportService
+     * .parseSupplementalText；租減另採五頁宣告鍵 Y 主檔／
+     * S 另採／N 免填，媒體遞送單填遞送機關代號才產出）；
+     * 勾稽不一致、缺必填、非整元整份拒絕。先完整組裝驗證，
+     * 再選目錄一次寫入全部檔案（官方檔名）。仍非申報本身
+     * （INTERNAL_ESTIMATE_ONLY）。JavaFX 視覺未驗證。
      */
     @FXML
     public void onExportCitOfficial() {
@@ -955,16 +953,40 @@ host.showError("匯出失敗", e.getMessage());
                     parseMoneyField(citLossField, "虧損扣抵"));
             var supplement = citOfficialExportService.parseSupplementalText(
                     citOfficialSupplementArea.getText());
-            var result = citOfficialExportService.exportOfficial(book, supplement);
-            String summary = "營所稅官方媒體檔案 " + taxYear + " 年度（001/010/020/030/040/05A/05B/05C/060/09A/09B/09C/09D/130/151/160/05D/B10/B20/B30/B40/B50/B51/B60/B61/B70/B71/B72/B73/C10/C11/C12/C20/110/120/A11/A12/A20/A31/A33/A41/A42/A43/A44/A61/A62/A64/AP1/AP2/AP3/AP4/AP5/AP6/AP7/AP8/AP9/A81/A82/A84/A85/A91/A92/A93/A94/AA1/AA2/AA3/AB1/AC1/AD1/AD2、共 "
-                    + result.recordCount() + " 筆紀錄）：帳面淨利 " + result.bookNetYuan()
-                    + "、課稅所得額 " + result.taxableYuan() + "、應納稅額 "
-                    + result.taxYuan() + "、資產總額 " + result.balanceTotalYuan() + "（元）";
-            exportTaxFile("匯出營所稅官方媒體檔案 .001", result.fileName(),
-                    "媒體檔案 (*.001)", "*.001", summary,
-                    target -> citOfficialExportService.exportOfficialToFile(
-                            book, supplement, target),
-                    CitOfficialExportService.OFFICIAL_POSITIONING);
+            // 先完整組裝驗證（勾稽失敗在此拒絕，不開啟目錄選擇）
+            var result = citOfficialExportService.exportOfficialMulti(
+                    book, supplement);
+            var main = result.main();
+            StringBuilder summary = new StringBuilder(
+                    "營所稅官方媒體檔案 " + taxYear + " 年度（主檔 "
+                            + main.fileName() + " 共 " + main.recordCount()
+                            + " 筆紀錄");
+            for (var file : result.separateFiles()) {
+                summary.append("；另採 ").append(file.fileName())
+                        .append(" 共 ").append(file.recordCount()).append(" 筆");
+            }
+            summary.append("）：帳面淨利 ").append(main.bookNetYuan())
+                    .append("、課稅所得額 ").append(main.taxableYuan())
+                    .append("、應納稅額 ").append(main.taxYuan())
+                    .append("、資產總額 ").append(main.balanceTotalYuan())
+                    .append("（元）");
+            DirectoryChooser chooser = new DirectoryChooser();
+            chooser.setTitle("選擇營所稅官方媒體檔案匯出目錄（主檔＋另採獨立檔一次寫入）");
+            File directory = chooser.showDialog(null);
+            if (directory == null) {
+                return;
+            }
+            var written = citOfficialExportService.writeMultiToDirectory(
+                    result, directory.toPath());
+            StringBuilder paths = new StringBuilder();
+            for (var path : written) {
+                paths.append("\n").append(path.toAbsolutePath());
+            }
+            taxExportResultLabel.setText(summary + "；已匯出至 "
+                    + directory.getAbsolutePath()
+                    + "（INTERNAL_ESTIMATE_ONLY，非申報本身）");
+            host.showInfo("匯出成功", summary + "\n已成功匯出至:" + paths
+                    + "\n\n" + CitOfficialExportService.OFFICIAL_POSITIONING);
         } catch (Exception e) {
             taxExportResultLabel.setText("匯出失敗：" + e.getMessage());
             host.showError("營所稅官方格式匯出失敗", e.getMessage());

@@ -20,8 +20,13 @@ import java.util.Set;
  *
  * <p>本引擎只做機械格式檢核（型態、長度、必填、固定值、允許值、
  * 可為負值、紀錄組裝順序）；官方跨表審核條件不在格式文件內，本引擎
- * 不宣稱通過官方審核程式檢核。後續 V–AA 批逐表加入時，以
- * {@link CardDef} 卡片定義擴充，不改引擎。</p>
+ * 不宣稱通過官方審核程式檢核。V–Z 批逐表加入時以 {@link CardDef}
+ * 卡片定義擴充；AA 批加入另採媒申獨立檔（第 9 頁 .K01、租減
+ * A13 .X01、A18-1 .G01、A19 .B01、A20 .C01、A30 .E01、第 C4 頁
+ * .A01，格式 Ver114.00，114 年 10–11 月）：無表號欄、流水號
+ * V(7)、媒體遞送單 01 卡流水號固定 {@code A000000} 且官方允許
+ * 免填，組裝順序檢核以呼叫端給定之卡別序為準（同
+ * {@link #assembleFile}）。</p>
  *
  * <p>錯誤訊息只指出表號／流水號／欄位序號與欄項名稱，不回顯欄位值
  * （手動補充含個資，見 {@link CitOfficialExportService}）。</p>
@@ -109,10 +114,21 @@ public final class CitMediaFormatEngine {
 
     /** 檔名：統一編號＋{@code .001}（官方通則第 5 點）。 */
     public static String fileName(String gui) {
+        return fileName(gui, ".001");
+    }
+
+    /**
+     * 檔名：統一編號＋副檔名（AA 批另採媒申獨立檔副檔名依各頁
+     * 格式通則第 5 點：.K01／.X01／.G01／.B01／.C01／.E01／.A01）。
+     */
+    public static String fileName(String gui, String extension) {
         if (gui == null || !gui.trim().matches("\\d{8}")) {
             throw new BusinessException("營利事業統一編號格式無效（須為 8 碼數字）");
         }
-        return gui.trim() + ".001";
+        if (extension == null || !extension.matches("\\.[A-Z0-9]{3}")) {
+            throw new BusinessException("媒體檔案副檔名格式無效");
+        }
+        return gui.trim() + extension;
     }
 
     /**
