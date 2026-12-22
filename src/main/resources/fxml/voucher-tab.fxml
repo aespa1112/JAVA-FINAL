@@ -17,6 +17,7 @@
         <Button text="📎 原始憑證" onAction="#onManageAttachments" styleClass="button-secondary"/>
         <Button text="⇩ 匯出傳票" onAction="#onExportVoucher" styleClass="button-secondary"/>
         <Button text="⇩ 批次匯出" onAction="#onExportVouchersBatch" styleClass="button-secondary"/>
+        <Button text="🖨 列印 PDF" onAction="#onPrintVoucherPdf" styleClass="button-secondary"/>
         <Button text="✎ 簽核歷程" onAction="#onShowSignatures" styleClass="button-secondary"/>
         <Button text="✔ 記錄核准" onAction="#onRecordApproval" styleClass="button-secondary"/>
         <Button text="🗄 保管登記" onAction="#onRegisterCustody" styleClass="button-secondary"/>
