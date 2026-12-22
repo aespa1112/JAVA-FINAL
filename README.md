@@ -79,6 +79,11 @@ A30 .E01、第 C4 頁 .A01，逐卡核對 359 欄含媒體遞送單），
 全表完成（U–AA 批結案），仍 INTERNAL_ESTIMATE_ONLY、
 官方審核程式檢核與遞送不在範圍（見
 docs/tax-and-regulation-note.md §2.7）；
+AC 批（不升 schema）：表格表頭中文字型改程式偵測注入
+（正黑體 → Noto Sans CJK TC → 蘋方，選實際存在者）——
+JavaFX CSS 字型鏈只取第一順位、缺席落 System 不 fallback
+（2026-12-22 實測），原 CSS 鏈在 Windows 有表頭豆腐字風險；
+範圍僅表頭，內文字型未動；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。

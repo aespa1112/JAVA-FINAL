@@ -92,9 +92,12 @@
     -fx-font-family: "Consolas", "Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", sans-serif;
 }
 
-/* 金額欄標題為中文，等寬字型無 CJK 時改用中文字型，避免豆腐字 */
+/* 金額欄標題為中文，須用中文字型避免豆腐字。
+   注意：JavaFX CSS 只取字型鏈第一順位、缺席不 fallback（2026-12-22 實測），
+   故此處僅為預設（Linux Noto）；實際字型由程式啟動時偵測存在者注入覆寫
+   （com.ledger.util.HeaderFont，AC 批：正黑體 → Noto → 蘋方）。 */
 .table-view .column-header .label {
-    -fx-font-family: "Noto Sans CJK TC", "Microsoft JhengHei", "PingFang TC", sans-serif;
+    -fx-font-family: "Noto Sans CJK TC";
 }
 
 /* 按鈕樣式 */
