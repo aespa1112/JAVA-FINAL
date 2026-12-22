@@ -31,7 +31,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * U／V／W／X／Y 批營所稅官方媒體檔案（.001）測試：引擎型態／長度／必填／
+ * U／V／W／X／Y／Z／AA 批營所稅官方媒體檔案（.001＋另採獨立檔）測試：引擎型態／長度／必填／
  * 固定值檢核、001/010/030/040/05A/05B/05C/060/151/160/110 組裝、
  * 與現行 10 欄 CSV 對帳、跨表勾稽、帳面虧損表達、勾稽拒絕、
  * 個資不回顯、DB 組裝整合。
@@ -537,12 +537,19 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("U+V+W+X+Y+Z: 定位文字含 INTERNAL_ESTIMATE_ONLY 與已含表別／仍不完整揭露")
+    @DisplayName("U+V+W+X+Y+Z+AA: 定位文字含 INTERNAL_ESTIMATE_ONLY 與全表完成／不可直接申報揭露")
     void positioning() {
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
                 .contains("INTERNAL_ESTIMATE_ONLY"));
-        assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("不完整"));
+        // AA 批全表完成後不再宣稱檔案不完整，改揭露全表完成
+        // 但仍非申報本身、不可直接申報
+        assertFalse(CitOfficialExportService.OFFICIAL_POSITIONING.contains("不完整"));
+        assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
+                .contains("本稅＋租稅減免＋另採媒申全表完成"));
+        assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING
+                .contains("不宣稱可直接申報"));
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("Ver114.1"));
+        assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("Ver114.00"));
         assertTrue(CitOfficialExportService.OFFICIAL_POSITIONING.contains("機關團體"));
         for (String table : List.of("020", "040", "05A", "05B", "05C", "060",
                 "09A", "09B", "09C", "09D", "130", "151", "160", "05D",
@@ -1126,7 +1133,7 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("W: 130 免填 ****/另採 A000 僅 01 卡、明細鍵矛盾拒絕")
+    @DisplayName("W+AA: 130 免填 **** 主檔僅 01 卡、明細鍵矛盾拒絕；另採缺明細拒絕")
     void investorsExemptAndSeparate() {
         var result = exporter.exportOfficial(book(0, 0, 0), supp(supplement()));
         List<String[]> rows = tableRecords(result.content(), "130");
@@ -1135,14 +1142,12 @@ public class CitOfficialExportTest {
         assertEquals("****", rows.get(0)[2]);
         assertEquals("", rows.get(0)[3]);
         assertEquals("N", rows.get(0)[15]); // 是否需填 C4
+        // AA 批起另採須附明細產出 .K01，缺明細整份拒絕
         Map<String, String> separate = supplement();
         separate.put("投資人情形", "另採媒申");
         separate.put("投資人另採方式", "1");
-        var separateResult = exporter.exportOfficial(book(0, 0, 0), supp(separate));
-        List<String[]> separateRows = tableRecords(separateResult.content(), "130");
-        assertEquals(1, separateRows.size());
-        assertEquals("A000", separateRows.get(0)[2]);
-        assertEquals("1", separateRows.get(0)[18]);
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(separate)));
         Map<String, String> conflict = supplement();
         conflict.put("投資人1.姓名", "王小明");
         BusinessException e = assertThrows(BusinessException.class, () ->
@@ -1242,7 +1247,7 @@ public class CitOfficialExportTest {
     }
 
     @Test
-    @DisplayName("W: 120 C4 一致性（N 矛盾拒絕、一般兩卡自動帶資產負債、另採 A000）")
+    @DisplayName("W+AA: 120 C4 一致性（N 矛盾拒絕、一般兩卡自動帶資產負債、另採缺明細拒絕）")
     void shareTransfer() {
         Map<String, String> conflict = supplement();
         conflict.put("轉讓1.出讓人姓名", "王小明");
@@ -1282,16 +1287,13 @@ public class CitOfficialExportTest {
         List<String> sequence = records(result.content()).stream()
                 .map(r -> r[1]).distinct().toList();
         assertEquals("120", sequence.get(sequence.size() - 1));
-        // 另採媒申僅 01 卡 A000
+        // AA 批起另採須附明細產出 .A01，缺明細整份拒絕
         Map<String, String> separate = supplement();
         separate.put("是否需填C4", "Y");
         separate.put("股東轉讓情形", "另採媒申");
         separate.put("股東另採方式", "2");
-        var separateResult = exporter.exportOfficial(book(0, 0, 0), supp(separate));
-        List<String[]> separateRows = tableRecords(separateResult.content(), "120");
-        assertEquals(1, separateRows.size());
-        assertEquals("A000", separateRows.get(0)[2]);
-        assertEquals("2", separateRows.get(0)[9]);
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(separate)));
         // 原因 6 缺其他原因拒絕；身分證字號不回顯於錯誤訊息
         Map<String, String> badReason = new LinkedHashMap<>(s);
         badReason.put("轉讓1.轉讓原因", "6");
@@ -2274,6 +2276,521 @@ public class CitOfficialExportTest {
                 () -> exporter.parseSupplementalText("租減A26填寫=N"));
         assertThrows(BusinessException.class,
                 () -> exporter.parseSupplementalText("租減AW1.4=1"));
+    }
+
+
+    // ------------------------------------------------------------------
+    // AA 批測試（另採媒申七檔、三態宣告、遞送單、多檔寫入）
+    // ------------------------------------------------------------------
+
+    private void fillInvestorsDetail(Map<String, String> s) {
+        s.put("投資人資本.B", "900000");
+        s.put("投資人資本.C", "100000");
+        s.put("投資人1.姓名", "王小明");
+        s.put("投資人1.統編", "A123456789");
+        s.put("投資人1.證號註記", "0");
+        s.put("投資人1.出生年度", "070");
+        s.put("投資人1.其他投資", "600000");
+        s.put("投資人1.現金股利", "120000");
+        s.put("投資人1.房地所得", "20000");
+        s.put("投資人2.姓名", "測試公司");
+        s.put("投資人2.統編", "22099131");
+        s.put("投資人2.證號註記", "4");
+        s.put("投資人2.出生年度", "000");
+        s.put("投資人2.其他投資", "400000");
+    }
+
+    private void fillShareTransferDetail(Map<String, String> s) {
+        s.put("股東發行代號", "Y");
+        s.put("股東每股面額", "10");
+        s.put("股東每股淨值", "20.5");
+        s.put("股東已發行股數", "100000");
+        s.put("轉讓1.出讓人姓名", "王小明");
+        s.put("轉讓1.出讓人統編", "A123456789");
+        s.put("轉讓1.出讓人註記", "0");
+        s.put("轉讓1.受讓人姓名", "陳小華");
+        s.put("轉讓1.受讓人統編", "B123456789");
+        s.put("轉讓1.受讓人註記", "0");
+        s.put("轉讓1.轉讓日期", "1140601");
+        s.put("轉讓1.成交單價", "25.5");
+        s.put("轉讓1.轉讓股數", "1000");
+        s.put("轉讓1.成交總金額", "25500");
+        s.put("轉讓1.轉讓原因", "1");
+        s.put("轉讓1.證券交易稅", "76");
+        s.put("轉讓1.財產交易", "N");
+    }
+
+    private void fillEquipmentDetail(Map<String, String> s) {
+        s.put("租減AD1明細1.4", "3700");
+        s.put("租減AD1明細1.5", "1");
+        s.put("租減AD1明細1.6", "測試機器");
+        s.put("租減AD1明細1.7", "1");
+        s.put("租減AD1明細1.8", "台");
+        for (int seq = 9; seq <= 12; seq++) {
+            s.put("租減AD1明細1." + seq, "1140101");
+        }
+        s.put("租減AD1明細1.13", "測字第2號");
+        s.put("租減AD1明細1.14", "1");
+        s.put("租減AD1明細1.15", "1000000");
+        s.put("租減AD1明細1.16", "10.00");
+        s.put("租減AD1明細1.17", "100000");
+        s.put("租減AD1明細1.18", "20000");
+        s.put("租減AD1明細1.19", "30000");
+        s.put("租減AD1明細1.20", "0");
+        s.put("租減AD1明細1.22", "114");
+        s.put("租減AD1明細1.23", "118");
+        s.put("租減AD2明細1.4", "3700");
+        fillSeq(s, "租減AD2明細1.", 6, 10, "100000");
+        fillSeq(s, "租減AD2明細1.", 12, 16, "20000");
+        fillSeq(s, "租減AD2明細1.", 18, 22, "30000");
+        fillSeq(s, "租減AD2明細1.", 24, 28, "50000");
+    }
+
+    private void fillSalaryDetail(Map<String, String> s) {
+        s.put("租減AO3卡1.4", "1");
+        s.put("租減AO3卡1.5", "1000000");
+        s.put("租減AO3卡1.6", "Y");
+        s.put("租減AO3卡1.7", "Y");
+        s.put("租減AO3卡1.8", "0");
+        s.put("租減AO3卡1.9", "50000");
+        fillSeq(s, "租減AO3卡2.", 4, 51, "1");
+        s.put("租減AO4卡3明細1.4", "假員工甲");
+        s.put("租減AO4卡3明細1.5", "A123456789");
+        s.put("租減AO4卡3明細1.6", "0");
+        s.put("租減AO4卡3明細1.7", "1140101");
+        s.put("租減AO4卡3明細1.9", "1140601");
+        s.put("租減AO4卡3明細1.10", "30000");
+        s.put("租減AO4卡3明細1.11", "33000");
+        s.put("租減AO4卡3明細1.12", "36000");
+        s.put("租減AO4卡3明細1.13", "0");
+    }
+
+    private void fillStockDeferredDetail(Map<String, String> s) {
+        s.put("租減AU1卡1明細1.4", "DOC123");
+        s.put("租減AU1卡1明細1.5", "1140101");
+        s.put("租減AU1卡1明細1.6", "假股東乙");
+        s.put("租減AU1卡1明細1.7", "B123456789");
+        s.put("租減AU1卡1明細1.8", "1");
+        s.put("租減AU1卡1明細1.9", "10.5");
+        s.put("租減AU1卡1明細1.10", "1140201");
+        s.put("租減AU1卡1明細1.11", "1150201");
+        s.put("租減AU1卡1明細1.12", "25.5");
+        s.put("租減AU1卡1明細1.13", "1150201");
+        s.put("租減AU1卡1明細1.14", "1000");
+        s.put("租減AU1卡1明細1.15", "1000");
+        s.put("租減AU1卡1明細1.16", "0");
+        s.put("租減AU1卡1明細1.17", "00000001");
+        s.put("租減AU1卡1明細1.18", "00000001");
+        s.put("租減AU1卡1明細1.19", "22099131");
+        s.put("租減AU1卡1明細1.20", "1");
+    }
+
+    private void fillTechDetail(Map<String, String> s) {
+        s.put("租減AQ1卡1明細1.4", "1");
+        s.put("租減AQ1卡1明細1.5", "測試專利");
+        s.put("租減AQ1卡1明細1.6", "DOC456");
+        s.put("租減AQ1卡1明細1.7", "114");
+        s.put("租減AQ1卡1明細1.8", "6");
+        s.put("租減AQ2卡2明細1.4", "1");
+        s.put("租減AQ2卡2明細1.5", "假股東丙");
+        s.put("租減AQ2卡2明細1.6", "C123456789");
+        s.put("租減AQ2卡2明細1.7", "0");
+        s.put("租減AQ2卡2明細1.8", "10.5");
+        s.put("租減AQ2卡2明細1.9", "1000");
+        s.put("租減AQ2卡2明細1.10", "10500");
+        s.put("租減AQ2卡2明細1.11", "1");
+        s.put("租減AQ2卡2明細1.12", "1000");
+        s.put("租減AQ2卡2明細1.13", "0");
+        s.put("租減AQ2卡2明細1.14", "6");
+        s.put("租減AQ2卡2明細1.15", "00000002");
+        s.put("租減AQ2卡2明細1.16", "00000002");
+        s.put("租減AQ2卡2明細1.17", "22099131");
+        s.put("租減AQ2卡2明細1.18", "12345678");
+    }
+
+    private void fillSubstantiveDetail(Map<String, String> s) {
+        s.put("租減AX1卡1明細1.4", "2");
+        s.put("租減AX1卡1明細1.5", "測試設備");
+        s.put("租減AX1卡1明細1.6", "1");
+        s.put("租減AX1卡1明細1.7", "台");
+        s.put("租減AX1卡1明細1.8", "1140301");
+        s.put("租減AX1卡1明細1.9", "500000");
+        s.put("租減AX1卡1明細1.10", "500000");
+        s.put("租減AX2卡2.4", "Y");
+        s.put("租減AX2卡2.5", "1");
+        s.put("租減AX2卡2.6", "1000000");
+        s.put("租減AX2卡2.7", "500000");
+    }
+
+    private CitOfficialExportService.SeparateFile separateFile(
+            CitOfficialExportService.MultiExportResult result, String ext) {
+        return result.separateFiles().stream()
+                .filter(f -> f.fileName().endsWith(ext)).findFirst()
+                .orElseThrow(() -> new AssertionError("missing " + ext));
+    }
+
+    @Test
+    @DisplayName("AA: 第9頁另採 .K01（主檔A000宣告、02/03/04卡18/6/25欄、年度欄衍生）")
+    void separateInvestorsK01() {
+        Map<String, String> s = supplement();
+        s.put("投資人情形", "另採媒申");
+        s.put("投資人另採方式", "1");
+        fillInvestorsDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> main130 = tableRecords(result.main().content(), "130");
+        assertEquals(1, main130.size());
+        assertEquals("A000", main130.get(0)[2]);
+        assertEquals("1", main130.get(0)[18]);
+        var file = separateFile(result, ".K01");
+        assertEquals("22099131.K01", file.fileName());
+        List<String[]> rows = records(file.content());
+        assertEquals(4, rows.size()); // 02＋03＋04×2（無遞送單）
+        assertEquals(18, rows.get(0).length);
+        assertEquals("0000000", rows.get(0)[1]);
+        assertEquals("1000000", rows.get(0)[2]); // 資本總額 A 衍生
+        assertEquals("N", rows.get(0)[14]); // 是否需填 C4（另採序號15）
+        assertEquals("114", rows.get(0)[17]); // 年度欄由課稅年度衍生
+        assertEquals(6, rows.get(1).length);
+        assertEquals("0000001", rows.get(1)[1]);
+        assertEquals(25, rows.get(2).length);
+        assertEquals("0000002", rows.get(2)[1]);
+        assertEquals("王小明", rows.get(2)[2]);
+        assertEquals("0000003", rows.get(3)[1]);
+        // 單檔匯出含另採檔拒絕（不靜默遺失明細）
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(s)));
+    }
+
+    @Test
+    @DisplayName("AA: C4另採 .A01（主檔A000、02/03卡9/20欄、每股面額另採必填）")
+    void separateShareTransferA01() {
+        Map<String, String> s = supplement();
+        s.put("是否需填C4", "Y");
+        s.put("股東轉讓情形", "另採媒申");
+        s.put("股東另採方式", "2");
+        fillShareTransferDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> main120 = tableRecords(result.main().content(), "120");
+        assertEquals(1, main120.size());
+        assertEquals("A000", main120.get(0)[2]);
+        assertEquals("2", main120.get(0)[9]);
+        var file = separateFile(result, ".A01");
+        List<String[]> rows = records(file.content());
+        assertEquals(2, rows.size());
+        assertEquals(9, rows.get(0).length);
+        assertEquals("0000000", rows.get(0)[1]);
+        assertEquals("10", rows.get(0)[3]); // 每股面額（另採序號4）
+        assertEquals("114", rows.get(0)[8]); // 年度欄
+        assertEquals(20, rows.get(1).length);
+        assertEquals("0000001", rows.get(1)[1]);
+        assertEquals("25.5", rows.get(1)[13]); // 成交單價（另採序號14）
+        // 每股面額主檔選填、另採必填：缺填拒絕
+        Map<String, String> noPar = new LinkedHashMap<>(s);
+        noPar.remove("股東每股面額");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficialMulti(book(0, 0, 0), supp(noPar)));
+        // 一般情形每股面額仍選填
+        Map<String, String> general = new LinkedHashMap<>(s);
+        general.put("股東轉讓情形", "一般");
+        general.remove("股東另採方式");
+        general.remove("股東每股面額");
+        assertDoesNotThrow(
+                () -> exporter.exportOfficial(book(0, 0, 0), supp(general)));
+    }
+
+    @Test
+    @DisplayName("AA: A13另採 .X01（S宣告、主檔AD1 A000空白宣告卡、資料別1/2、24/28欄）")
+    void separateEquipmentX01() {
+        Map<String, String> s = supplement();
+        s.put("租減AD填寫", "S");
+        fillEquipmentDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> mainAd1 = reliefRows(result.main().content(), "AD1");
+        assertEquals(1, mainAd1.size());
+        assertEquals("A000", mainAd1.get(0)[2]);
+        assertEquals(23, mainAd1.get(0).length);
+        assertEquals("", mainAd1.get(0)[3]); // 宣告卡本體空白
+        assertEquals(0, reliefRows(result.main().content(), "AD2").size());
+        var file = separateFile(result, ".X01");
+        List<String[]> rows = records(file.content());
+        assertEquals(2, rows.size());
+        assertEquals(24, rows.get(0).length);
+        assertEquals("0000001", rows.get(0)[1]);
+        assertEquals("1", rows.get(0)[2]); // 資料別
+        assertEquals("3700", rows.get(0)[3]); // 本體序號與主檔對齊
+        assertEquals("50000", rows.get(0)[20]); // Q 衍生
+        assertEquals("114", rows.get(0)[23]); // 年度欄
+        assertEquals(28, rows.get(1).length);
+        assertEquals("0000001", rows.get(1)[1]);
+        assertEquals("2", rows.get(1)[2]);
+    }
+
+    @Test
+    @DisplayName("AA: A18-1另採 .G01（主檔AO3 A000、9/50/12欄流水號0/1/2起）＋Y模式AO3流水號0001修正")
+    void separateSalaryG01AndAo3SerialFix() {
+        Map<String, String> s = supplement();
+        s.put("租減A181填寫", "S");
+        fillSalaryDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> mainAo3 = reliefRows(result.main().content(), "AO3");
+        assertEquals(1, mainAo3.size());
+        assertEquals("A000", mainAo3.get(0)[2]);
+        assertEquals("", mainAo3.get(0)[3]);
+        assertEquals(0, reliefRows(result.main().content(), "AO4").size());
+        var file = separateFile(result, ".G01");
+        List<String[]> rows = records(file.content());
+        assertEquals(3, rows.size());
+        assertEquals(9, rows.get(0).length);
+        assertEquals("0000000", rows.get(0)[1]);
+        assertEquals("114", rows.get(0)[8]); // 年度欄
+        assertEquals(50, rows.get(1).length);
+        assertEquals("0000001", rows.get(1)[1]);
+        assertEquals(12, rows.get(2).length);
+        assertEquals("0000002", rows.get(2)[1]);
+        assertEquals("假員工甲", rows.get(2)[2]);
+        // Y 模式主檔 AO3 01 卡正常流水號 0001（Z 批誤寫 A000 修正）
+        Map<String, String> general = supplement();
+        general.put("租減A181填寫", "Y");
+        fillSalaryDetail(general);
+        var generalResult = exporter.exportOfficial(book(0, 0, 0), supp(general));
+        List<String[]> ao3 = reliefRows(generalResult.content(), "AO3");
+        assertEquals(2, ao3.size());
+        assertEquals("0001", ao3.get(0)[2]);
+        assertEquals("0002", ao3.get(1)[2]);
+    }
+
+    @Test
+    @DisplayName("AA: A19另採 .B01（主檔AU1 A000、20欄含年度欄）")
+    void separateStockDeferredB01() {
+        Map<String, String> s = supplement();
+        s.put("租減A19填寫", "S");
+        fillStockDeferredDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> mainAu1 = reliefRows(result.main().content(), "AU1");
+        assertEquals(1, mainAu1.size());
+        assertEquals("A000", mainAu1.get(0)[2]);
+        var file = separateFile(result, ".B01");
+        List<String[]> rows = records(file.content());
+        assertEquals(1, rows.size());
+        assertEquals(20, rows.get(0).length);
+        assertEquals("0000001", rows.get(0)[1]);
+        assertEquals("假股東乙", rows.get(0)[4]); // 本體序號前移1
+        assertEquals("114", rows.get(0)[19]);
+    }
+
+    @Test
+    @DisplayName("AA: A20另採 .C01（主檔AQ1 A000、資料別1/2、9/18欄）")
+    void separateTechC01() {
+        Map<String, String> s = supplement();
+        s.put("租減A20頁填寫", "S");
+        fillTechDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> mainAq1 = reliefRows(result.main().content(), "AQ1");
+        assertEquals(1, mainAq1.size());
+        assertEquals("A000", mainAq1.get(0)[2]);
+        assertEquals(0, reliefRows(result.main().content(), "AQ2").size());
+        var file = separateFile(result, ".C01");
+        List<String[]> rows = records(file.content());
+        assertEquals(2, rows.size());
+        assertEquals(9, rows.get(0).length);
+        assertEquals("1", rows.get(0)[2]); // 資料別
+        assertEquals("114", rows.get(0)[8]); // 年度欄
+        assertEquals(18, rows.get(1).length);
+        assertEquals("2", rows.get(1)[2]);
+        assertEquals("假股東丙", rows.get(1)[4]);
+    }
+
+    @Test
+    @DisplayName("AA: A30另採 .E01（主檔AX1 A000、卡序對調金額計算8欄在前）")
+    void separateSubstantiveE01() {
+        Map<String, String> s = supplement();
+        s.put("租減A30填寫", "S");
+        fillSubstantiveDetail(s);
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        List<String[]> mainAx1 = reliefRows(result.main().content(), "AX1");
+        assertEquals(1, mainAx1.size());
+        assertEquals("A000", mainAx1.get(0)[2]);
+        assertEquals(0, reliefRows(result.main().content(), "AX2").size());
+        var file = separateFile(result, ".E01");
+        List<String[]> rows = records(file.content());
+        assertEquals(2, rows.size());
+        // 02 卡金額計算（AX2）在前、03 卡明細（AX1）在後
+        assertEquals(8, rows.get(0).length);
+        assertEquals("0000000", rows.get(0)[1]);
+        assertEquals("114", rows.get(0)[7]); // 年度欄
+        assertEquals(12, rows.get(1).length);
+        assertEquals("0000001", rows.get(1)[1]);
+        assertEquals("測試設備", rows.get(1)[3]);
+    }
+
+    @Test
+    @DisplayName("AA: 七檔全另採＋遞送單（逐卡欄數合計359、主檔七張A000宣告卡）")
+    void separateAllSeven359() {
+        Map<String, String> s = supplement();
+        s.put("投資人情形", "另採媒申");
+        s.put("投資人另採方式", "1");
+        s.put("是否需填C4", "Y");
+        fillInvestorsDetail(s);
+        s.put("股東轉讓情形", "另採媒申");
+        s.put("股東另採方式", "2");
+        fillShareTransferDetail(s);
+        s.put("租減AD填寫", "S");
+        fillEquipmentDetail(s);
+        s.put("租減A181填寫", "S");
+        fillSalaryDetail(s);
+        s.put("租減A19填寫", "S");
+        fillStockDeferredDetail(s);
+        s.put("租減A20頁填寫", "S");
+        fillTechDetail(s);
+        s.put("租減A30填寫", "S");
+        fillSubstantiveDetail(s);
+        s.put("遞送機關代號", "01");
+        var result = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        assertEquals(7, result.separateFiles().size());
+        // 逐卡欄數合計（含遞送單 13×7；投資人明細 2 筆多一筆 25 欄）
+        int totalFields = result.separateFiles().stream()
+                .flatMap(f -> records(f.content()).stream())
+                .mapToInt(r -> r.length).sum();
+        assertEquals(359 + 25, totalFields);
+        for (var file : result.separateFiles()) {
+            List<String[]> rows = records(file.content());
+            assertEquals(13, rows.get(0).length); // 遞送單 01 卡
+            assertEquals("A000000", rows.get(0)[1]);
+            assertEquals("測試公司", rows.get(0)[2]);
+            assertEquals("A", rows.get(0)[3]); // 縣市別共用
+            assertEquals("01", rows.get(0)[4]); // 機關代號
+            assertTrue(file.content().endsWith("\r\n"));
+        }
+        // 主檔七頁皆僅 A000 宣告卡
+        for (String table : List.of("130", "120", "AD1", "AO3", "AU1",
+                "AQ1", "AX1")) {
+            List<String[]> rows = tableRecords(result.main().content(), table);
+            assertEquals(1, rows.size(), table);
+            assertEquals("A000", rows.get(0)[2], table);
+        }
+    }
+
+    @Test
+    @DisplayName("AA: 三態宣告拒絕（非另採頁填S、非法值、S缺明細）")
+    void separateDeclarationRejections() {
+        Map<String, String> badPage = supplement();
+        badPage.put("租減A14填寫", "S");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficialMulti(book(0, 0, 0), supp(badPage)));
+        Map<String, String> badValue = supplement();
+        badValue.put("租減AD填寫", "X");
+        assertThrows(BusinessException.class,
+                () -> exporter.exportOfficialMulti(book(0, 0, 0), supp(badValue)));
+        Map<String, String> missingDetail = supplement();
+        missingDetail.put("租減A181填寫", "S");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(missingDetail)));
+        Map<String, String> contradiction = supplement();
+        contradiction.put("租減AU1卡1明細1.6", "假股東乙");
+        BusinessException e = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(contradiction)));
+        assertFalse(e.getMessage().contains("假股東乙"));
+    }
+
+    @Test
+    @DisplayName("AA: 遞送單填鍵才產出（未填無01卡、缺機關代號/無另採檔矛盾拒絕）")
+    void deliverySlipRules() {
+        Map<String, String> s = supplement();
+        s.put("租減A19填寫", "S");
+        fillStockDeferredDetail(s);
+        var noSlip = exporter.exportOfficialMulti(book(0, 0, 0), supp(s));
+        assertEquals(1, records(separateFile(noSlip, ".B01").content()).size());
+        Map<String, String> withSlip = new LinkedHashMap<>(s);
+        withSlip.put("遞送機關代號", "02");
+        withSlip.put("遞送姓名", "假遞送人");
+        withSlip.put("遞送電話", "0212345678");
+        var slip = exporter.exportOfficialMulti(book(0, 0, 0), supp(withSlip));
+        List<String[]> rows = records(separateFile(slip, ".B01").content());
+        assertEquals(2, rows.size());
+        assertEquals("A000000", rows.get(0)[1]);
+        assertEquals("假遞送人", rows.get(0)[8]);
+        // 部分遞送鍵缺機關代號拒絕、不回顯個資
+        Map<String, String> partial = new LinkedHashMap<>(s);
+        partial.put("遞送姓名", "假遞送人");
+        BusinessException e1 = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(partial)));
+        assertFalse(e1.getMessage().contains("假遞送人"));
+        // 無另採檔填遞送鍵拒絕
+        Map<String, String> noSeparate = supplement();
+        noSeparate.put("遞送機關代號", "02");
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(noSeparate)));
+        // 機關代號超長拒絕、不回顯姓名
+        Map<String, String> badCode = new LinkedHashMap<>(withSlip);
+        badCode.put("遞送機關代號", "012");
+        BusinessException e2 = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(badCode)));
+        assertFalse(e2.getMessage().contains("假遞送人"));
+        assertFalse(e2.getMessage().contains("0212345678"));
+    }
+
+    @Test
+    @DisplayName("AA: 另採明細個資錯誤不回顯（假資料）")
+    void separatePersonalDataNotEchoed() {
+        Map<String, String> s = supplement();
+        s.put("租減A19填寫", "S");
+        fillStockDeferredDetail(s);
+        s.remove("租減AU1卡1明細1.20"); // 缺必填觸發拒絕
+        BusinessException e = assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMulti(book(0, 0, 0), supp(s)));
+        assertFalse(e.getMessage().contains("假股東乙"));
+        assertFalse(e.getMessage().contains("B123456789"));
+    }
+
+    @Test
+    @DisplayName("AA: 多檔選目錄一次寫入（官方檔名、CRLF、UTF-8無BOM）")
+    void multiDirectoryWrite(@TempDir Path dir) throws Exception {
+        Map<String, String> s = supplement();
+        s.put("租減AD填寫", "S");
+        fillEquipmentDetail(s);
+        s.put("遞送機關代號", "01");
+        var written = exporter.exportOfficialMultiToDirectory(
+                book(0, 0, 0), supp(s), dir);
+        assertEquals(2, written.size());
+        assertEquals("22099131.001", written.get(0).getFileName().toString());
+        assertEquals("22099131.X01", written.get(1).getFileName().toString());
+        for (Path path : written) {
+            byte[] bytes = Files.readAllBytes(path);
+            assertFalse(bytes.length >= 3 && bytes[0] == (byte) 0xEF
+                    && bytes[1] == (byte) 0xBB && bytes[2] == (byte) 0xBF);
+            String content = new String(bytes, StandardCharsets.UTF_8);
+            assertTrue(content.endsWith("\r\n"));
+        }
+        assertThrows(BusinessException.class, () ->
+                exporter.exportOfficialMultiToDirectory(book(0, 0, 0), supp(s),
+                        dir.resolve("missing-dir")));
+    }
+
+    @Test
+    @DisplayName("AA: 補充新鍵解析（遞送鍵、三態宣告值）與引擎另採檔名")
+    void supplementalAAKeysAndEngineFileName() {
+        var parsed = exporter.parseSupplementalText(
+                "租減AD填寫=S\n遞送機關代號=01\n遞送姓名=假遞送人\n");
+        assertEquals("S", parsed.values().get("租減AD填寫"));
+        assertEquals("01", parsed.values().get("遞送機關代號"));
+        assertThrows(BusinessException.class,
+                () -> exporter.parseSupplementalText("遞送x=1"));
+        assertEquals("22099131.K01",
+                CitMediaFormatEngine.fileName("22099131", ".K01"));
+        assertThrows(BusinessException.class,
+                () -> CitMediaFormatEngine.fileName("22099131", "K01"));
+    }
+
+    @Test
+    @DisplayName("AA: 無另採時多檔結果僅主檔（與單檔匯出一致）")
+    void multiWithoutSeparate() {
+        var multi = exporter.exportOfficialMulti(book(0, 0, 0),
+                supp(supplement()));
+        assertTrue(multi.separateFiles().isEmpty());
+        assertEquals(87, multi.main().recordCount());
+        assertEquals(multi.main().content(),
+                exporter.exportOfficial(book(0, 0, 0), supp(supplement()))
+                        .content());
     }
 
 }
