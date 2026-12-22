@@ -34,10 +34,10 @@ import org.apache.poi.xssf.streaming.SXSSFWorkbook;
  * vouchers.company_name），不以目前 system_meta 設定回填舊傳票；
  * 快照為空時如實顯示未設定。簽名圖檔（K 批，schema v14）匯出
  * 制單／審核簽名版本與 SHA-256 雜湊欄位（單張與批次共用列建構、
- * 行為一致）；xlsx 不嵌入簽名圖片（僅版本與雜湊，圖片呈現留待
- * 列印批次處理），未設定簽名時版本欄明示「未設定簽名圖檔」。
- * 簽名圖檔為內部簽核圖檔，不是政府 CA 電子簽章。列印仍延後
- * （見 docs/voucher-fields-note.md）。</p>
+ * 行為一致）；xlsx 不嵌入簽名圖片（僅版本與雜湊，圖片呈現由
+ * AD 批列印 PDF 嵌入），未設定簽名時版本欄明示「未設定簽名圖檔」。
+ * 簽名圖檔為內部簽核圖檔，不是政府 CA 電子簽章。列印 PDF 見
+ * {@link VoucherPdfExportService}。</p>
  *
  * <p>公式注入防護沿用 {@code ReportService} 模式：CSV 以 tab 前綴中和
  * {@code =、+、-、@} 開頭文字並加引號；xlsx 一律以 STRING 儲存格寫入

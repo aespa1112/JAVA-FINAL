@@ -93,7 +93,7 @@
   目前操作者、不自做角色檢查。JavaFX 視覺啟動與圖檔預覽渲染
   尚未在桌面環境驗證（靜態接線檢查見 `FxmlWiringTest`）。
 
-## 4. 傳票匯出（列印延後）
+## 4. 傳票匯出與列印 PDF（AD 批）
 
 - 單張：`VoucherExportService.exportVoucherCsv(voucherId, target)`／
   `exportVoucherXlsx(voucherId, target)`。
@@ -110,9 +110,24 @@
 - **簽名欄位（K 批）**：單張與批次匯出（CSV／xlsx，共用列建構、
   行為一致）皆加制單／審核簽名版本與 SHA-256 欄位；未設定時版本
   欄明示「未設定簽名圖檔」。**xlsx 不嵌入簽名圖片**（僅版本與
-  雜湊，圖片呈現留待列印批次處理）。
-- **列印延後（E5）**：JavaFX 視覺啟動尚未驗證，傳票列印待桌面
-  視覺驗證後以 PDF 產生方式處理；簽名圖檔已於 K 批實作（§3）。
+  雜湊，圖片呈現由 AD 批列印 PDF 嵌入）。
+- **列印 PDF（AD 批）**：`VoucherPdfExportService.exportVoucherPdf(voucherId, target)`，
+  傳票分頁「列印 PDF」按鈕存檔。零新依賴手寫最小 PDF 1.4
+  產生器（純 JDK；既有依賴無 PDF 能力、新依賴本機無法驗證）。
+  中文字型採 Adobe 標準 CJK 參照（MSung-Light／
+  UniCNS-UCS2-H）不內嵌子集：呈現依賴閱讀器提供的 CJK
+  字型，字形／字寬跨閱讀器可能略有差異；Poppler 系閱讀器
+  需 poppler-data 提供 UniCNS-UCS2-H CMap，缺之中文不呈現
+  （2026-12-22 本機實測；Acrobat／Chrome 內建對映）。
+  identity CMap 替代方案實測字形錯位，不採（已知限制）；
+  附 ToUnicode CMap，文字可搜尋／複製。ASCII 金額用
+  Helvetica。僅已過帳傳票可列印，草稿／作廢拒絕；列印為
+  唯讀動作、沿用傳票檢視權限。內容含公司名稱快照、傳票
+  號碼／日期／名稱／摘要、分錄明細、借貸合計、制單／審核／
+  核准簽名欄；簽名圖僅驗證通過時嵌入（JPEG 直嵌
+  DCTDecode、PNG／GIF 解碼嵌入、透明 SMask），未設定或
+  異常留姓名與空白欄並註明；PDF 明示簽名圖為內部簽核、
+  非政府 CA 電子簽章。分錄多列自動分頁、表頭重複、頁碼。
 
 ## 5. 必要附件規則（原始憑證）
 

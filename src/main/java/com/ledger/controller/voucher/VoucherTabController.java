@@ -18,6 +18,7 @@ import com.ledger.service.AttachmentService;
 import com.ledger.service.CustodyService;
 import com.ledger.service.SignatureImageService;
 import com.ledger.service.VoucherExportService;
+import com.ledger.service.VoucherPdfExportService;
 import com.ledger.service.VoucherService;
 import com.ledger.util.MoneyUtil;
 import javafx.beans.property.SimpleStringProperty;
@@ -99,6 +100,7 @@ public class VoucherTabController {
     private AuditDao auditDao;
     private AttachmentService attachmentService;
     private VoucherExportService exportService;
+    private VoucherPdfExportService pdfExportService;
     private CustodyService custodyService;
     private AdjustmentService adjustmentService;
     private SignatureImageService signatureImageService;
@@ -117,6 +119,7 @@ public class VoucherTabController {
         voucherService = new VoucherService(voucherDao, periodDao, auditDao);
         attachmentService = new AttachmentService();
         exportService = new VoucherExportService();
+        pdfExportService = new VoucherPdfExportService();
         custodyService = new CustodyService();
         adjustmentService = new AdjustmentService();
         signatureImageService = new SignatureImageService();
@@ -396,6 +399,35 @@ public class VoucherTabController {
             host.showInfo("匯出成功", "傳票 " + selected.voucherNo() + " 已匯出至:\n" + file.getAbsolutePath());
         } catch (Exception e) {
             host.showError("匯出失敗", e.getMessage());
+        }
+    }
+
+    /**
+     * AD：傳票列印 PDF（僅已過帳，服務層拒絕草稿／作廢）。
+     * 列印為唯讀動作，沿用傳票檢視權限，不做角色檢查、不寫入資料。
+     */
+    @FXML
+    public void onPrintVoucherPdf() {
+        Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            host.showWarn("提示", "請先選取要列印的傳票");
+            return;
+        }
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("列印傳票 PDF " + selected.voucherNo());
+        chooser.setInitialFileName(selected.voucherNo() + ".pdf");
+        chooser.getExtensionFilters().add(
+                new FileChooser.ExtensionFilter("PDF", "*.pdf"));
+        File file = chooser.showSaveDialog(voucherTable.getScene().getWindow());
+        if (file == null) {
+            return;
+        }
+        try {
+            pdfExportService.exportVoucherPdf(selected.id(), file.toPath());
+            host.showInfo("列印 PDF 成功", "傳票 " + selected.voucherNo()
+                    + " 已產生 PDF 至:\n" + file.getAbsolutePath());
+        } catch (Exception e) {
+            host.showError("列印 PDF 失敗", e.getMessage());
         }
     }
 
