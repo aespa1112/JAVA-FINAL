@@ -7,7 +7,7 @@
 <VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.voucher.VoucherTabController"
       spacing="10" style="-fx-padding: 12px;">
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Button text="+ 新增傳票" onAction="#onNewVoucher" styleClass="button"/>
         <Button text="✎ 修改草稿" onAction="#onEditVoucher" styleClass="button-secondary"/>
         <Button text="✔ 審核過帳" onAction="#onPostVoucher" styleClass="button-success"/>
@@ -20,12 +20,11 @@
         <Button text="✎ 簽核歷程" onAction="#onShowSignatures" styleClass="button-secondary"/>
         <Button text="✔ 記錄核准" onAction="#onRecordApproval" styleClass="button-secondary"/>
         <Button text="🗄 保管登記" onAction="#onRegisterCustody" styleClass="button-secondary"/>
-        <Region HBox.hgrow="ALWAYS"/>
         <Label text="狀態:"/>
         <ComboBox fx:id="voucherStatusFilter" prefWidth="110"/>
         <TextField fx:id="voucherKeywordFilter" promptText="搜尋摘要或編號..." onAction="#loadVouchers" prefWidth="180"/>
         <Button text="查詢" onAction="#loadVouchers" styleClass="button-secondary"/>
-    </HBox>
+    </FlowPane>
 
     <Label text="傳票主檔清單（點選查看下方分錄明細，雙擊草稿可編輯）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <TableView fx:id="voucherTable" prefHeight="260" VBox.vgrow="ALWAYS">

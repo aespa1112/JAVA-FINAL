@@ -89,7 +89,12 @@
 /* 金額數值靠右 */
 .money-cell {
     -fx-alignment: CENTER_RIGHT;
-    -fx-font-family: "Consolas", "Courier New", monospace;
+    -fx-font-family: "Consolas", "Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", sans-serif;
+}
+
+/* 金額欄標題為中文，等寬字型無 CJK 時改用中文字型，避免豆腐字 */
+.table-view .column-header .label {
+    -fx-font-family: "Noto Sans CJK TC", "Microsoft JhengHei", "PingFang TC", sans-serif;
 }
 
 /* 按鈕樣式 */

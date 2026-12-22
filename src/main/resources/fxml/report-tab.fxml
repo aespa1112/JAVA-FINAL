@@ -6,7 +6,7 @@
 <VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.report.ReportTabController"
       spacing="10" style="-fx-padding: 12px;">
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="查詢區間:"/>
         <DatePicker fx:id="reportStartDatePicker" promptText="開始日期" prefWidth="130"/>
         <Label text="至"/>
@@ -15,24 +15,24 @@
         <Button text="匯出試算表 CSV" onAction="#onExportReportCsv" styleClass="button-success"/>
         <Button text="匯出試算表 Excel" onAction="#onExportReportXlsx" styleClass="button-success"/>
         <Button text="報表勾稽檢查" onAction="#onReconcileReports" styleClass="button-secondary"/>
-    </HBox>
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    </FlowPane>
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="Excel 匯出:"/>
         <Button text="匯出資產負債表 Excel" onAction="#onExportBalanceSheetXlsx" styleClass="button-success"/>
         <Button text="匯出損益表 Excel" onAction="#onExportIncomeStatementXlsx" styleClass="button-success"/>
         <Button text="匯出權益變動表 Excel" onAction="#onExportEquityChangesXlsx" styleClass="button-success"/>
         <Button text="匯出現金流量表 Excel" onAction="#onExportCashFlowXlsx" styleClass="button-success"/>
         <Button text="匯出總分類帳 Excel" onAction="#onExportGeneralLedgerXlsx" styleClass="button-success"/>
-    </HBox>
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    </FlowPane>
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="CSV 匯出:"/>
         <Button text="匯出資產負債表 CSV" onAction="#onExportBalanceSheetCsv" styleClass="button-success"/>
         <Button text="匯出損益表 CSV" onAction="#onExportIncomeStatementCsv" styleClass="button-success"/>
         <Button text="匯出權益變動表 CSV" onAction="#onExportEquityChangesCsv" styleClass="button-success"/>
         <Button text="匯出現金流量表 CSV" onAction="#onExportCashFlowCsv" styleClass="button-success"/>
         <Button text="匯出總分類帳 CSV" onAction="#onExportGeneralLedgerCsv" styleClass="button-success"/>
-    </HBox>
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    </FlowPane>
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="比較期（上期）區間:"/>
         <DatePicker fx:id="priorStartDatePicker" promptText="上期開始日期" prefWidth="130"/>
         <Label text="至"/>
@@ -43,15 +43,15 @@
         <Button text="損益表比較期 Excel" onAction="#onExportIncomeStatementComparisonXlsx" styleClass="button-success"/>
         <Button text="權益變動表比較期 Excel" onAction="#onExportEquityChangesComparisonXlsx" styleClass="button-success"/>
         <Button text="現金流量表比較期 Excel" onAction="#onExportCashFlowComparisonXlsx" styleClass="button-success"/>
-    </HBox>
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    </FlowPane>
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="比較期 CSV 匯出:"/>
         <Button text="試算表比較期 CSV" onAction="#onExportTrialBalanceComparisonCsv" styleClass="button-success"/>
         <Button text="資負表比較期 CSV" onAction="#onExportBalanceSheetComparisonCsv" styleClass="button-success"/>
         <Button text="損益表比較期 CSV" onAction="#onExportIncomeStatementComparisonCsv" styleClass="button-success"/>
         <Button text="權益變動表比較期 CSV" onAction="#onExportEquityChangesComparisonCsv" styleClass="button-success"/>
         <Button text="現金流量表比較期 CSV" onAction="#onExportCashFlowComparisonCsv" styleClass="button-success"/>
-    </HBox>
+    </FlowPane>
 
     <TabPane VBox.vgrow="ALWAYS" tabClosingPolicy="UNAVAILABLE">
         <Tab text="試算表">
