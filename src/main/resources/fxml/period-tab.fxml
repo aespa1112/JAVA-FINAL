@@ -6,25 +6,24 @@
 <VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.period.PeriodTabController"
       spacing="10" style="-fx-padding: 12px;">
-    <HBox spacing="10" alignment="CENTER_LEFT">
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Button text="🔒 執行期末結帳（鎖定）" onAction="#onClosePeriod" styleClass="button-warning"/>
         <Button text="🔓 反結帳（重新開啟）" onAction="#onReopenPeriod" styleClass="button-secondary"/>
         <Button text="📅 年度結帳分錄" onAction="#onYearEndClose" styleClass="button-warning"/>
         <Button text="年度反結帳" onAction="#onYearEndReopen" styleClass="button-secondary"/>
         <Button text="期初餘額匯入" onAction="#onImportOpening" styleClass="button-secondary"/>
         <Button text="重新整理" onAction="#loadPeriods" styleClass="button-secondary"/>
-        <Region HBox.hgrow="ALWAYS"/>
-        <Label text="結帳鎖定後該期間將嚴格禁止新增或更動憑證（資料庫觸發器自動保護）" style="-fx-text-fill: #b45309; -fx-font-weight: bold;"/>
-    </HBox>
-    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="結帳鎖定後該期間將嚴格禁止新增或更動憑證（資料庫觸發器自動保護）" style="-fx-text-fill: #b45309; -fx-font-weight: bold;" wrapText="true" maxWidth="320"/>
+    </FlowPane>
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="決算完成日（保存起算日）:"/>
         <Button text="查詢決算完成日" onAction="#onQueryClosingCompletion" styleClass="button-secondary"/>
         <Button text="登記決算完成日" onAction="#onRecordClosingCompletion" styleClass="button-warning"/>
         <Button text="更正決算完成日" onAction="#onCorrectClosingCompletion" styleClass="button-warning"/>
         <Button text="決算完成日更正歷程" onAction="#onListClosingCorrections" styleClass="button-secondary"/>
-        <Label text="登記／更正僅會計師（CHECKER）；未登錄時保存起算預設為次年 6 月 30 日" style="-fx-text-fill: #6b7280;"/>
-    </HBox>
-    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Label text="登記／更正僅會計師（CHECKER）；未登錄時保存起算預設為次年 6 月 30 日" style="-fx-text-fill: #6b7280;" wrapText="true" maxWidth="560"/>
+    </FlowPane>
+    <FlowPane hgap="10" vgap="8" alignment="CENTER_LEFT">
         <Label text="保存屆滿銷毀（雙人批次）:"/>
         <Button text="申請銷毀" onAction="#onRequestDestruction" styleClass="button-warning"/>
         <Button text="核准銷毀" onAction="#onApproveDestruction" styleClass="button-warning"/>
@@ -33,8 +32,8 @@
         <Button text="銷毀批次／證明" onAction="#onListDestructionBatches" styleClass="button-secondary"/>
         <Button text="申請簽名銷毀" onAction="#onRequestSignatureDestruction" styleClass="button-warning"/>
         <Button text="提前刪除銷毀前備份" onAction="#onDeletePreDestructionBackupEarly" styleClass="button-secondary"/>
-        <Label text="附件／保管銷毀與簽名銷毀（未被傳票引用之版本）皆雙人批次；申請與核准須為不同 CHECKER，執行人不得為申請人，執行前自動加密備份（只含資料庫、不含附件／簽名圖檔，豁免排程修剪，執行滿 90 天且已有銷毀後備份時自動清理）" style="-fx-text-fill: #6b7280;"/>
-    </HBox>
+        <Label text="附件／保管銷毀與簽名銷毀（未被傳票引用之版本）皆雙人批次；申請與核准須為不同 CHECKER，執行人不得為申請人，執行前自動加密備份（只含資料庫、不含附件／簽名圖檔，豁免排程修剪，執行滿 90 天且已有銷毀後備份時自動清理）" style="-fx-text-fill: #6b7280;" wrapText="true" maxWidth="560"/>
+    </FlowPane>
     <TableView fx:id="periodTable" VBox.vgrow="ALWAYS">
         <columns>
             <TableColumn fx:id="colPeriodYear" text="年度" prefWidth="120"/>
