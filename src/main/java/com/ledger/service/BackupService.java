@@ -868,7 +868,13 @@ public class BackupService {
     public static final int DEFAULT_BACKUP_RETENTION_COUNT = 14;
     private static final DateTimeFormatter SCHEDULE_TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-    /** 讀取排程設定（未設定時回傳預設：停用、每 24 小時、保留 14 份）。 */
+    /**
+     * 讀取排程設定。AG 批起全新帳套初始化即寫入啟用、每 24 小時、
+     * 保留 14 份；既有帳套未設定時維持舊預設回傳（停用、每 24 小時、
+     * 保留 14 份），須由 CHECKER 以 {@link #updateScheduleSettings}
+     * 自行啟用，不自動改變既有帳套。排程仍僅程式開啟且 CHECKER
+     * 登入時執行，不開 session 後門。
+     */
     public BackupScheduleSettings getScheduleSettings() {
         try (Connection conn = DbManager.get()) {
             boolean enabled = "true".equalsIgnoreCase(readMetaValue(conn, "backup_schedule_enabled"));

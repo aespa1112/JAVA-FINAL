@@ -451,7 +451,16 @@ public class BackupSecurityTest {
         createPostedVoucher("2026-11-05", "排程測試", "1000.00");
         java.time.LocalDateTime now = java.time.LocalDateTime.of(2026, 11, 6, 10, 0);
 
-        // 預設停用：不備份
+        // AG 批：全新帳套排程預設啟用（間隔 24 小時、保留 14 份）；
+        // 既有帳套未設定維持停用，見 BatchAgTest。
+        var defaults = backupService.getScheduleSettings();
+        assertTrue(defaults.enabled(), "全新帳套排程應預設啟用");
+        assertEquals("INTERVAL", defaults.mode());
+        assertEquals(24, defaults.intervalHours());
+        assertEquals(14, defaults.retentionCount());
+
+        // CHECKER 停用後：不備份（DISABLED 路徑維持原斷言）
+        backupService.updateScheduleSettings(false, "INTERVAL", 24, "02:00", 14, "Bob");
         var disabled = backupService.runScheduledBackupIfDue(
                 Paths.get(TEST_DB_PATH), backupDir, "Bob", now);
         assertEquals(BackupService.ScheduledBackupStatus.DISABLED, disabled.status());
@@ -464,7 +473,8 @@ public class BackupSecurityTest {
         assertThrows(Exception.class, () -> backupService.updateScheduleSettings(
                 true, "WEEKLY", 24, "02:00", 14, "Bob"));
         backupService.updateScheduleSettings(true, "INTERVAL", 24, "02:00", 14, "Bob");
-        assertEquals(1, auditActionCount("BACKUP_SCHEDULE_SET"));
+        // AG 批 fixture：上方先停用一次，本次啟用為第二次設定寫入
+        assertEquals(2, auditActionCount("BACKUP_SCHEDULE_SET"));
 
         // 非 CHECKER 登入：跳過、不備份（不繞過 session／職責分離）
         var skipped = backupService.runScheduledBackupIfDue(

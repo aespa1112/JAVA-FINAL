@@ -80,7 +80,8 @@ import java.util.Map;
  * <p>D4：同分頁另含必要附件規則設定（P0-02）：顯示現行模式／適用種類／
  * 金額門檻，可切換 WARN／ENFORCE、勾選適用傳票種類、設定門檻。
  * CHECKER 強制在 {@link VoucherService#setAttachmentRule} 服務層；
- * UI 只傳目前登入操作者、不做自己的角色判斷。預設 WARN＋未啟用不變。</p>
+ * UI 只傳目前登入操作者、不做自己的角色判斷。AG 批起全新帳套
+ * 預設 WARN＋收款／付款傳票啟用，既有帳套未設定者維持未啟用。</p>
  * <p>K 批：同分頁另含本人簽名圖檔上傳／更換與預覽（PNG／JPEG、
  * 512KB 上限、更換保留舊版本）。本人／角色強制在
  * {@link SignatureImageService} 服務層；UI 只傳目前登入操作者、

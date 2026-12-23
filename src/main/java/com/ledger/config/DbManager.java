@@ -1125,6 +1125,10 @@ public final class DbManager {
             // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v16，含全部
             // v9／v10／v11／v12／v13／v14／v15／v16 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
+            // AG 批：全新帳套預設啟用必要附件規則與備份排程（寫入明確
+            // system_meta 值）；既有帳套走下方升級／現行版本路徑、完全
+            // 不寫入，維持未設定時的舊預設回傳，須由 CHECKER 自行啟用。
+            seedNewDatabaseDefaults(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
             // 內含 v7／v9／v10／v11／v12／v13／v14／v15／v16 物件，此九遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
@@ -1409,6 +1413,43 @@ public final class DbManager {
                 if (!sql.trim().isEmpty()) {
                     st.execute(sql);
                 }
+            }
+        }
+    }
+
+    /**
+     * AG 批：全新帳套（{@link #migrateSchema} 的 {@code !tablesExist} 路徑）
+     * 初始化時寫入明確的 {@code system_meta} 預設值，使新帳套開箱即啟用：
+     * <ul>
+     *   <li>必要附件規則：{@code WARN} 模式、適用收款傳票與付款傳票、
+     *       金額門檻 0 分（無附件過帳須 CHECKER 填例外理由，見
+     *       {@code VoucherService.getAttachmentRule}）；</li>
+     *   <li>備份排程：啟用、間隔 24 小時、保留 14 份（模式未寫入，
+     *       沿用讀取端預設 {@code INTERVAL}；排程仍僅程式開啟且 CHECKER
+     *       登入時執行，不開 session 後門，見
+     *       {@code BackupService.getScheduleSettings}）。</li>
+     * </ul>
+     * 既有帳套不經本方法、完全不寫入：未設定者維持舊預設回傳（附件
+     * 規則種類為空未啟用、排程停用），須由 CHECKER 自行啟用，不自動
+     * 改變既有帳套行為。以 {@code INSERT OR IGNORE} 寫入為冪等，且不
+     * 覆寫 schema.sql 或其他初始化步驟可能已種入的同鍵值。不升 schema
+     * 版本（僅 system_meta 資料列）。
+     */
+    private static void seedNewDatabaseDefaults(Connection conn) throws SQLException {
+        String[][] defaults = {
+                {"attachment_rule_mode", "WARN"},
+                {"attachment_rule_types", "收款傳票,付款傳票"},
+                {"attachment_rule_threshold_minor", "0"},
+                {"backup_schedule_enabled", "true"},
+                {"backup_schedule_interval_hours", "24"},
+                {"backup_retention_count", "14"},
+        };
+        try (PreparedStatement ps = conn.prepareStatement(
+                "INSERT OR IGNORE INTO system_meta (meta_key, meta_value) VALUES (?, ?)")) {
+            for (String[] kv : defaults) {
+                ps.setString(1, kv[0]);
+                ps.setString(2, kv[1]);
+                ps.executeUpdate();
             }
         }
     }

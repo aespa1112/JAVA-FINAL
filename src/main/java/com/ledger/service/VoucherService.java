@@ -185,7 +185,12 @@ public class VoucherService implements VoucherCommandService {
 
     // ---- 必要附件規則（商業會計處理準則第 7 條；設定見 docs/voucher-fields-note.md） ----
 
-    /** 讀取目前附件規則。預設：WARN 模式、適用種類為空（規則未啟用）、門檻 0 分。 */
+    /**
+     * 讀取目前附件規則。AG 批起全新帳套初始化即寫入 WARN＋收款／付款
+     * 傳票＋門檻 0 分（規則啟用）；既有帳套未設定時維持舊預設回傳
+     * （WARN、適用種類為空＝規則未啟用、門檻 0 分），須由 CHECKER
+     * 以 {@link #setAttachmentRule} 自行啟用，不自動改變既有帳套。
+     */
     public AttachmentRule getAttachmentRule() {
         try (Connection conn = DbManager.get()) {
             return getAttachmentRule(conn);
