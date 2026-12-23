@@ -30,6 +30,10 @@ docs/depreciation-methods-note.md。
 （含前導空白）加單引號前綴；CSV 加 tab 前綴。
 - 報表僅計已過帳傳票；附件上傳存 SHA-256 雜湊、讀取時驗證，限 10 MB、
 副檔名白名單 pdf／jpg／jpeg／png／txt／csv／xlsx。
+- 必要附件規則（WARN／ENFORCE、適用種類、金額門檻，僅 CHECKER 可改）：
+AG 批起全新帳套初始化即預設啟用（WARN＋收款傳票、付款傳票＋門檻 0，
+無有效附件過帳須 CHECKER 填例外理由）；既有帳套不自動改變，未設定
+者維持規則未啟用，須由 CHECKER 自行啟用。
 
 **程式未提供、企業制度面須另行落實：**
 

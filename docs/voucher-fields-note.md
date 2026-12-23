@@ -135,7 +135,8 @@
 - 設定存於 `system_meta`：
   - `attachment_rule_mode`：`WARN`（預設）／`ENFORCE`；
   - `attachment_rule_types`：適用傳票名稱清單，以逗號分隔
-    （如 `收款傳票,付款傳票`；預設為空＝規則未啟用）；
+    （如 `收款傳票,付款傳票`；全新帳套初始化即寫入此二種類＝規則
+    啟用，既有帳套未設定時為空＝規則未啟用）；
   - `attachment_rule_threshold_minor`：金額門檻（分，傳票借方總額達門檻才適用；預設 0）。
 - 設定方法：`VoucherService.setAttachmentRule(mode, types, thresholdMinor, operator)`，
   僅 CHECKER 可改；讀取：`getAttachmentRule()`。系統設定分頁「必要附件規則」
@@ -146,8 +147,12 @@
   - `WARN`：須由 CHECKER 填寫例外理由方可過帳（`post(id, reviewer, reason)`），
     理由寫入審計紀錄（`ATTACH_RULE_WARN_EXCEPTION`）；未填理由即拒絕並提示。
   - `ENFORCE`：一律拒絕過帳，即使有例外理由。
-- 預設 `WARN`＋種類清單為空，規則未啟用，不會一上線就擋住既有流程；
-  啟用前請先由 CHECKER 設定適用種類。
+- AG 批（2026-12-23，不升 schema）：**全新帳套**初始化時即寫入
+  `WARN`＋收款傳票、付款傳票＋門檻 0，規則開箱啟用——收款／付款
+  傳票無有效附件過帳須 CHECKER 填例外理由（轉帳傳票不適用）；
+  **既有帳套不自動改變**，未設定者維持種類清單為空、規則未啟用，
+  須由 CHECKER 自行設定適用種類啟用（或調整模式／門檻／種類）。
+  本批不改變整體 FAIL 判定與教學／內部原型定位。
 
 ## 6. 另行保管索引
 

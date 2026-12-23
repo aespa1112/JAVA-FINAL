@@ -230,7 +230,8 @@ public class VoucherFieldsTest {
                 VoucherKind.RECEIPT, "Amy", List.of(
                         memoEntry("1101", "=2+2", "5000.00", "0"),
                         memoEntry("4101", "銷貨收入", "0", "5000.00")));
-        voucherService.post(draft.id(), "Bob");
+        // AG 批：全新帳套收款傳票預設須附件，WARN 模式以例外理由過帳
+        voucherService.post(draft.id(), "Bob", "匯出測試，原始憑證另行保管");
         voucherService.recordApproval(draft.id(), "David", "Bob");
 
         VoucherExportService exportService = new VoucherExportService();
@@ -269,14 +270,28 @@ public class VoucherFieldsTest {
     // ---- P0-02：必要附件規則 ----
 
     @Test
-    @DisplayName("VF-08: 附件規則預設未啟用（種類清單為空），無附件亦可正常過帳")
-    void testVf08_AttachmentRuleDefaultInactive() throws SQLException {
+    @DisplayName("VF-08: AG 批全新帳套附件規則預設啟用（WARN＋收款／付款），無附件須例外理由；轉帳不適用")
+    void testVf08_AttachmentRuleDefaultActiveOnNewDatabase() throws SQLException {
+        // 本測試每案以全新 DB 起始＝新帳套，初始化即寫入預設規則。
+        // 既有帳套未設定維持未啟用，見 BatchAgTest。
         VoucherService.AttachmentRule rule = voucherService.getAttachmentRule();
         assertEquals("WARN", rule.mode());
-        assertTrue(rule.types().isEmpty());
+        assertEquals(List.of("收款傳票", "付款傳票"), rule.types());
         assertEquals(0L, rule.thresholdMinor());
-        Voucher posted = postedVoucher(LocalDate.now().toString(), "無附件亦可過帳", VoucherKind.RECEIPT);
-        assertTrue(posted.isPosted());
+
+        Voucher receipt = voucherService.createDraft(LocalDate.now().toString(), "收款無附件",
+                VoucherKind.RECEIPT, "Amy", List.of(
+                        entry("1101", "5000.00", "0"), entry("4101", "0", "5000.00")));
+        BusinessException noReason = assertThrows(BusinessException.class,
+                () -> voucherService.post(receipt.id(), "Bob"));
+        assertTrue(noReason.getMessage().contains("例外理由"), noReason.getMessage());
+        voucherService.post(receipt.id(), "Bob", "原始憑證另行保管，索引編號另案登記");
+        assertTrue(voucherDao.findById(receipt.id()).orElseThrow().isPosted());
+        assertTrue(auditHas("ATTACH_RULE_WARN_EXCEPTION", receipt.id()));
+
+        // 轉帳傳票不在預設種類內，無附件、無理由亦可過帳
+        Voucher transfer = postedVoucher(LocalDate.now().toString(), "轉帳無附件", VoucherKind.TRANSFER);
+        assertTrue(transfer.isPosted());
     }
 
     @Test
