@@ -33,8 +33,11 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -134,13 +137,20 @@ public final class Operations {
     private final CitOfficialExportService citOfficial = new CitOfficialExportService();
     private final Map<String, Upload> uploads = new ConcurrentHashMap<>();
 
+    /** 上傳暫存 TTL（Batch AS 健檢 P2）：預設 30 分鐘，逾時於寫入前／存取時清理。 */
+    static Duration uploadTtl() {
+        return Duration.ofMillis(Long.getLong("ledger.upload.ttlMillis", 30L * 60 * 1000));
+    }
+
     private static final class Upload {
         final String owner;
         final String target;
-        final String fileName;
+        final String fileName; // 已淨化（見 sanitizeUploadFileName）
         final long totalLen;
         final String sha256;
-        final List<byte[]> chunks = new ArrayList<>();
+        final Instant createdAt = Instant.now();
+        // Batch AS（健檢 P1）：以序號 TreeMap 記錄，驗重複／連續，亂序到達可組裝
+        final TreeMap<Long, byte[]> chunks = new TreeMap<>();
         long received;
 
         Upload(String owner, String target, String fileName, long totalLen, String sha256) {
@@ -662,21 +672,37 @@ public final class Operations {
             if (total < 0 || total > MAX_UPLOAD_BYTES) {
                 throw new BusinessException("檔案大小不合法: " + total);
             }
+            // Batch AS（健檢 P1）：強制非空 SHA-256，缺漏不得略過雜湊驗證
+            String sha256 = req.getString(F_SHA256);
+            if (sha256 == null || sha256.isBlank()) {
+                throw new BusinessException("上傳須提供檔案 SHA-256（F_SHA256 不可為空）");
+            }
+            // Batch AS（健檢 P1）：檔名先淨化，特殊字元回業務錯誤而非內部錯誤
+            String fileName = sanitizeUploadFileName(req.getString(F_FILE_NAME));
+            purgeExpiredUploads();
             String uploadId = UUID.randomUUID().toString();
             uploads.put(uploadId, new Upload(s.username(), req.getString(F_TARGET),
-                    req.getString(F_FILE_NAME), total, req.getString(F_SHA256)));
+                    fileName, total, sha256.trim()));
             return Payload.create().putString(F_UPLOAD_ID, uploadId);
         });
         server.registerHandler(Protocol.MSG_FILE_CHUNK, (s, req, confirmed, rid) -> {
             Upload up = requireUpload(s, req);
             byte[] data = req.getBytes(F_CHUNK_DATA);
-            if (data == null || data.length > CHUNK_BYTES) {
-                throw new BusinessException("分塊大小不合法");
+            long seq = req.getLongOr(F_CHUNK_SEQ, -1);
+            if (data == null || data.length > CHUNK_BYTES || seq < 0) {
+                throw new BusinessException("分塊序號或大小不合法");
             }
             synchronized (up) {
-                up.chunks.add(data);
+                // Batch AS（健檢 P1）：序號重複拒絕（亂序到達允許，END 驗連續）
+                if (up.chunks.containsKey(seq)) {
+                    throw new BusinessException("分塊序號重複: " + seq);
+                }
+                if (up.received + data.length > up.totalLen) {
+                    uploads.values().remove(up);
+                    throw new BusinessException("上傳超過宣告總長，廢棄本次上傳");
+                }
+                up.chunks.put(seq, data);
                 up.received += data.length;
-                if (up.received > up.totalLen) throw new BusinessException("上傳超過宣告總長");
             }
             return Payload.create().putLong(F_TOTAL_LEN, up.received);
         });
@@ -690,13 +716,18 @@ public final class Operations {
                 }
                 all = new byte[(int) up.totalLen];
                 int pos = 0;
-                for (byte[] c : up.chunks) {
-                    System.arraycopy(c, 0, all, pos, c.length);
-                    pos += c.length;
+                long expectedSeq = 0;
+                for (var e : up.chunks.entrySet()) {
+                    // Batch AS（健檢 P1）：序號須自 0 連續，缺塊／跳號拒絕
+                    if (e.getKey() != expectedSeq++) {
+                        throw new BusinessException("分塊序號不連續，廢棄本次上傳");
+                    }
+                    System.arraycopy(e.getValue(), 0, all, pos, e.getValue().length);
+                    pos += e.getValue().length;
                 }
             }
             String actual = sha256Hex(all);
-            if (up.sha256 != null && !up.sha256.equalsIgnoreCase(actual)) {
+            if (!up.sha256.equalsIgnoreCase(actual)) {
                 throw new BusinessException("檔案雜湊不符，廢棄上傳");
             }
             return finishUpload(s, up, all);
@@ -735,25 +766,83 @@ public final class Operations {
             return Payload.create().putLong(F_ATTACHMENT_ID, sig.id());
         }
         if (up.target != null && up.target.startsWith("attachment:")) {
-            long voucherId = Long.parseLong(up.target.substring("attachment:".length()));
-            Path tmp = Files.createTempFile("ledger-upload-", "-" + up.fileName);
+            long voucherId;
+            try {
+                voucherId = Long.parseLong(up.target.substring("attachment:".length()));
+            } catch (NumberFormatException e) {
+                // Batch AS（健檢 P1）：格式錯誤回業務錯誤，不回內部錯誤
+                throw new BusinessException("上傳目標傳票編號格式錯誤");
+            }
+            // Batch AS（健檢 P1）：暫存目錄內以淨化後原檔名寫入，
+            // AttachmentService 取 sourceFile 檔名為原始檔名，不被暫存前綴污染
+            Path tmpDir = Files.createTempDirectory("ledger-upload-");
+            Path tmp = tmpDir.resolve(up.fileName);
             try {
                 Files.write(tmp, all);
                 var att = attachmentService.addAttachment(voucherId, tmp, null, s.username());
                 return Payload.create().putLong(F_ATTACHMENT_ID, att.id());
             } finally {
                 Files.deleteIfExists(tmp);
+                Files.deleteIfExists(tmpDir);
             }
         }
         throw new BusinessException("未知上傳目標: " + up.target);
     }
 
     private Upload requireUpload(CustomerServer.Session s, Payload req) {
-        Upload up = uploads.get(req.getString(F_UPLOAD_ID));
+        String uploadId = req.getString(F_UPLOAD_ID);
+        Upload up = uploadId == null ? null : uploads.get(uploadId);
+        if (up != null && isExpired(up)) {
+            uploads.remove(uploadId, up);
+            up = null;
+        }
         if (up == null || !up.owner.equals(s.username())) {
             throw new BusinessException("上傳工作不存在或不屬於此 session");
         }
         return up;
+    }
+
+    private static boolean isExpired(Upload up) {
+        return Instant.now().isAfter(up.createdAt.plus(uploadTtl()));
+    }
+
+    /** 寫入前清理逾時上傳暫存（Batch AS 健檢 P2），避免中途斷線洩漏記憶體。 */
+    void purgeExpiredUploads() {
+        uploads.values().removeIf(Operations::isExpired);
+    }
+
+    /** 伺服器關閉時清空上傳暫存（Batch AS 健檢 P2）。 */
+    void clearUploads() {
+        uploads.clear();
+    }
+
+    /**
+     * 上傳檔名淨化（Batch AS 健檢 P1）：去除路徑部分（/ 與 \\ 之後取
+     * 最後一段）與控制字元；空白、"."、".."、含 ".." 或過長者拒絕並回
+     * 業務錯誤，不讓特殊字元在暫存檔建立時拋內部錯誤。
+     */
+    static String sanitizeUploadFileName(String fileName) {
+        if (fileName == null) {
+            throw new BusinessException("上傳檔名不可為空");
+        }
+        String name = fileName;
+        int sep = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (sep >= 0) name = name.substring(sep + 1);
+        StringBuilder sb = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || c == 0x7F) continue; // 控制字元去除
+            sb.append(c);
+        }
+        String cleaned = sb.toString().trim();
+        if (cleaned.isEmpty() || cleaned.equals(".") || cleaned.equals("..")
+                || cleaned.contains("..")) {
+            throw new BusinessException("上傳檔名不合法");
+        }
+        if (cleaned.getBytes(StandardCharsets.UTF_8).length > 240) {
+            throw new BusinessException("上傳檔名過長");
+        }
+        return cleaned;
     }
 
     private static boolean isWarningTrigger(BusinessException e) {
@@ -766,10 +855,16 @@ public final class Operations {
         int line = 1;
         for (String raw : req.getStrings(F_ENTRY)) {
             String[] parts = raw.split("\\|", 4);
-            if (parts.length < 3) throw new BusinessException("分錄格式錯誤: " + raw);
-            entries.add(new VoucherEntry(null, null, line++,
-                    Long.parseLong(parts[0]), parts.length > 3 ? parts[3] : "",
-                    Long.parseLong(parts[1]), Long.parseLong(parts[2]), null, null));
+            if (parts.length < 3) throw new BusinessException("分錄格式錯誤（第 " + line + " 行）");
+            try {
+                entries.add(new VoucherEntry(null, null, line++,
+                        Long.parseLong(parts[0].trim()), parts.length > 3 ? parts[3] : "",
+                        Long.parseLong(parts[1].trim()), Long.parseLong(parts[2].trim()),
+                        null, null));
+            } catch (NumberFormatException e) {
+                // Batch AS（健檢 P1）：數字格式錯誤回業務錯誤，不回內部錯誤
+                throw new BusinessException("分錄數字格式錯誤（第 " + (line - 1) + " 行）");
+            }
         }
         return entries;
     }

@@ -42,6 +42,10 @@ public class MainController implements TabHost {
 
     private BackupController backupController;
 
+    // Batch AS（健檢 P2）：排程備份定時器為成員欄位，登出／切換帳套時停止，
+    // 避免殘留定時器強參照舊 controller 並在背景重複觸發
+    private javafx.animation.Timeline scheduleTimer;
+
     @FXML
     public void initialize() {
         backupController = new BackupController(this);
@@ -61,7 +65,7 @@ public class MainController implements TabHost {
         // F1：啟動時檢查排程備份，運行中每 30 分鐘再檢查；僅 CHECKER
         // 登入時實際備份（service 層把關，不繞過 session 規則）。
         checkScheduledBackupAndNotify();
-        javafx.animation.Timeline scheduleTimer = new javafx.animation.Timeline(
+        scheduleTimer = new javafx.animation.Timeline(
                 new javafx.animation.KeyFrame(javafx.util.Duration.minutes(30),
                         e -> checkScheduledBackupAndNotify()));
         scheduleTimer.setCycleCount(javafx.animation.Animation.INDEFINITE);
@@ -217,6 +221,7 @@ public class MainController implements TabHost {
 
     @FXML
     public void onLogout() {
+        if (scheduleTimer != null) scheduleTimer.stop();
         SessionContext.clear();
         try {
             DbManager.closeCurrent();
@@ -234,6 +239,7 @@ public class MainController implements TabHost {
 
     @FXML
     public void onSwitchClient() {
+        if (scheduleTimer != null) scheduleTimer.stop();
         try {
             javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(getClass().getResource("/fxml/clientSelect.fxml"));
             javafx.scene.Parent root = loader.load();

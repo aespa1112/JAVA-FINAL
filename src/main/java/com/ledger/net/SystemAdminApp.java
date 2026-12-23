@@ -23,6 +23,9 @@ import javafx.stage.Stage;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -63,27 +66,36 @@ public class SystemAdminApp extends Application {
     private void connect(Stage stage, String host, String portText, String user, String pass) {
         String pinned = System.getProperty("ledger.systemPinnedFingerprint", "");
         new Thread(() -> {
+            WorkstationClient c = null;
             try {
-                WorkstationClient c = WorkstationClient.connect(host, Integer.parseInt(portText), fp -> {
+                c = WorkstationClient.connect(host, Integer.parseInt(portText), fp -> {
                     if (!pinned.isEmpty()) return fp.equalsIgnoreCase(pinned);
-                    boolean[] accepted = {false};
+                    // Batch AS（健檢 P2）：CountDownLatch 取代 wait/notify，避免 lost-wakeup
+                    AtomicBoolean accepted = new AtomicBoolean(false);
+                    CountDownLatch latch = new CountDownLatch(1);
                     Platform.runLater(() -> {
                         Alert alert = new Alert(Alert.AlertType.CONFIRMATION,
                                 "系統伺服器憑證指紋：\n" + fp + "\n\n確認後釘選？",
                                 ButtonType.OK, ButtonType.CANCEL);
-                        accepted[0] = alert.showAndWait().filter(b -> b == ButtonType.OK).isPresent();
-                        synchronized (accepted) { accepted.notifyAll(); }
+                        accepted.set(alert.showAndWait()
+                                .filter(b -> b == ButtonType.OK).isPresent());
+                        latch.countDown();
                     });
-                    synchronized (accepted) {
-                        try { accepted.wait(120_000); } catch (InterruptedException ignored) { }
+                    try {
+                        latch.await(120, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
                     }
-                    if (accepted[0]) System.setProperty("ledger.systemPinnedFingerprint", fp);
-                    return accepted[0];
+                    if (accepted.get()) System.setProperty("ledger.systemPinnedFingerprint", fp);
+                    return accepted.get();
                 });
                 c.login(user, pass);
                 client = c;
                 Platform.runLater(() -> showMain(stage));
             } catch (Exception e) {
+                // Batch AS（健檢 P2）：登入失敗關閉已建立連線，不洩漏 TLS 連線／reader
+                if (c != null) c.close();
                 Platform.runLater(() -> statusLabel.setText("連線／登入失敗: " + e.getMessage()));
             }
         }, "system-admin-connect").start();
@@ -160,6 +172,12 @@ public class SystemAdminApp extends Application {
             }
         });
         publish.setOnAction(e -> {
+            // Batch AS（健檢 P2）：未選更新包直接發布回提示，不拋 NPE
+            File pkgFile = packageFile.get();
+            if (pkgFile == null) {
+                statusLabel.setText("請先選擇更新包檔案再發布");
+                return;
+            }
             // AO 批 §9 預設 (e)：mandatory 發布二次確認對話框
             if (mandatory.isSelected()) {
                 Alert alert = new Alert(Alert.AlertType.CONFIRMATION,
@@ -172,7 +190,7 @@ public class SystemAdminApp extends Application {
             }
             runAsync(() -> {
                 // AO 批：分塊上傳發布（BEGIN→CHUNK×n→END，總長上限 64 MiB）
-                byte[] pkg = Files.readAllBytes(packageFile.get().toPath());
+                byte[] pkg = Files.readAllBytes(pkgFile.toPath());
                 Payload begin = Payload.create()
                         .putString(SystemServer.F_VERSION, versionField.getText().trim())
                         .putString(SystemServer.F_SIGNATURE, signatureField.getText().trim())

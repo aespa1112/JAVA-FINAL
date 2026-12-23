@@ -27,6 +27,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -121,6 +122,9 @@ public final class CustomerServer implements AutoCloseable {
     private final Map<String, Session> sessions = new ConcurrentHashMap<>(); // tokenHash -> session
     private final Map<String, PendingWarning> pendingWarnings = new ConcurrentHashMap<>();
     private final Map<Integer, Handler> handlers = new ConcurrentHashMap<>();
+    // Batch AS（健檢 P2）：追蹤活躍連線，close() 時逐一關閉 socket
+    private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
+    private final Operations operations;
     private final Object dispatchLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private SSLServerSocket serverSocket;
@@ -142,7 +146,7 @@ public final class CustomerServer implements AutoCloseable {
         this.dbPath = dbPath;
         this.idleTimeout = idleTimeout;
         registerBuiltins();
-        new Operations(this);
+        operations = new Operations(this);
     }
 
     /** 後續批次逐項接通操作時註冊 handler（msgType 不得與內建重複）。 */
@@ -200,10 +204,15 @@ public final class CustomerServer implements AutoCloseable {
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (IOException ignored) { }
         }
+        // Batch AS（健檢 P2）：關閉活躍連線 socket（setSoTimeout(0) 阻塞讀取
+        // 不回應執行緒中斷，須關 socket 才解除工作執行緒）
+        for (Connection c : connections) c.closeSocket();
+        connections.clear();
         if (executor != null) executor.shutdownNow();
         if (backupScheduler != null) backupScheduler.shutdownNow();
         sessions.clear();
         pendingWarnings.clear();
+        operations.clearUploads();
     }
 
     public String dbPath() {
@@ -228,7 +237,9 @@ public final class CustomerServer implements AutoCloseable {
         while (running.get()) {
             try {
                 SSLSocket socket = (SSLSocket) serverSocket.accept();
-                executor.submit(new Connection(socket));
+                Connection conn = new Connection(socket);
+                connections.add(conn);
+                executor.submit(conn);
             } catch (IOException e) {
                 if (running.get()) LOG.log(Level.WARNING, "accept 失敗", e);
             }
@@ -308,10 +319,13 @@ public final class CustomerServer implements AutoCloseable {
      * @return 本次檢查結果；未執行回 null
      */
     public BackupService.ScheduledBackupResult checkScheduledBackup() {
+        purgeExpiredWarnings(); // 定期清理（排程檢查每 10 分鐘觸發，Batch AS 健檢 P2）
         if (dbPath == null) return null;
         Session checker = null;
         for (Session s : sessions.values()) {
-            if (s.role() == OperatorRole.CHECKER) {
+            // Batch AS（健檢 P2）：已閒置逾時的 CHECKER 不觸發備份（不開 session 後門）
+            if (s.role() == OperatorRole.CHECKER
+                    && !isIdleExpired(s.lastSeen, Instant.now(), idleTimeout)) {
                 checker = s;
                 break;
             }
@@ -326,6 +340,17 @@ public final class CustomerServer implements AutoCloseable {
                 SessionContext.clear();
             }
         }
+    }
+
+    /** 閒置逾時判斷（session 驗證與排程備份 CHECKER 檢核共用）。 */
+    static boolean isIdleExpired(Instant lastSeen, Instant now, Duration idleTimeout) {
+        return Duration.between(lastSeen, now).compareTo(idleTimeout) > 0;
+    }
+
+    /** 清理逾時警告憑證（Batch AS 健檢 P2）：寫入前與定期檢查時呼叫。 */
+    void purgeExpiredWarnings() {
+        Instant now = Instant.now();
+        pendingWarnings.values().removeIf(w -> now.isAfter(w.expiry()));
     }
 
     private static void requireRole(Session session, OperatorRole... allowed) {
@@ -375,7 +400,12 @@ public final class CustomerServer implements AutoCloseable {
                 LOG.fine("連線結束: " + e.getMessage());
             } finally {
                 if (sessionHash != null) sessions.remove(sessionHash);
+                connections.remove(this);
             }
+        }
+
+        void closeSocket() {
+            try { socket.close(); } catch (IOException ignored) { }
         }
 
         void sendPush(String kind) {
@@ -455,6 +485,8 @@ public final class CustomerServer implements AutoCloseable {
                     byte[] raw = new byte[32];
                     new SecureRandom().nextBytes(raw);
                     String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+                    // Batch AS（健檢 P2）：同連線重複登入先移除舊 session，不洩漏
+                    if (sessionHash != null) sessions.remove(sessionHash);
                     sessionHash = hashToken(token);
                     Session session = new Session(canonical, display, role,
                             String.valueOf(socket.getRemoteSocketAddress()));
@@ -484,7 +516,7 @@ public final class CustomerServer implements AutoCloseable {
                 replyError(frame.requestId(), Protocol.ERR_UNAUTHENTICATED, "未登入或 session 已失效");
                 return;
             }
-            if (Duration.between(session.lastSeen, Instant.now()).compareTo(idleTimeout) > 0) {
+            if (isIdleExpired(session.lastSeen, Instant.now(), idleTimeout)) {
                 sessions.remove(hashToken(token));
                 replyError(frame.requestId(), Protocol.ERR_SESSION_EXPIRED, "session 閒置逾時");
                 return;
@@ -521,6 +553,7 @@ public final class CustomerServer implements AutoCloseable {
                     byte[] raw = new byte[24];
                     new SecureRandom().nextBytes(raw);
                     String warningToken = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+                    purgeExpiredWarnings();
                     pendingWarnings.put(hashToken(warningToken), new PendingWarning(
                             hashToken(token), frame.msgType(), payloadHash(frame, req),
                             Instant.now().plus(Duration.ofMinutes(5))));

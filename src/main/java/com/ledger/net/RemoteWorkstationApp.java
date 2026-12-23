@@ -21,6 +21,9 @@ import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -75,36 +78,46 @@ public class RemoteWorkstationApp extends Application {
         String pinned = System.getProperty("ledger.pinnedFingerprint", "");
         AtomicReference<String> seen = new AtomicReference<>();
         new Thread(() -> {
+            WorkstationClient c = null;
             try {
-                WorkstationClient c = WorkstationClient.connect(host, port, fp -> {
+                c = WorkstationClient.connect(host, port, fp -> {
                     seen.set(fp);
                     if (!pinned.isEmpty()) return fp.equalsIgnoreCase(pinned);
                     // TOFU：首次連線顯示指紋供人工核對
-                    boolean[] accepted = {false};
+                    // Batch AS（健檢 P2）：CountDownLatch 取代 wait/notify
+                    AtomicBoolean accepted = new AtomicBoolean(false);
+                    CountDownLatch latch = new CountDownLatch(1);
                     Platform.runLater(() -> {
                         Alert alert = new Alert(Alert.AlertType.CONFIRMATION,
                                 "伺服器憑證指紋（請與伺服器端顯示核對）：\n" + fp
                                         + "\n\n確認無誤後釘選此指紋？",
                                 ButtonType.OK, ButtonType.CANCEL);
                         alert.setHeaderText("首次連線指紋確認");
-                        accepted[0] = alert.showAndWait().filter(b -> b == ButtonType.OK).isPresent();
-                        synchronized (accepted) { accepted.notifyAll(); }
+                        accepted.set(alert.showAndWait()
+                                .filter(b -> b == ButtonType.OK).isPresent());
+                        latch.countDown();
                     });
-                    synchronized (accepted) {
-                        try { accepted.wait(120_000); } catch (InterruptedException ignored) { }
+                    try {
+                        latch.await(120, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
                     }
-                    if (accepted[0]) System.setProperty("ledger.pinnedFingerprint", fp);
-                    return accepted[0];
+                    if (accepted.get()) System.setProperty("ledger.pinnedFingerprint", fp);
+                    return accepted.get();
                 });
                 Payload login = c.login(user, pass);
                 client = c;
                 username = login.getString(Protocol.F_USERNAME);
                 role = login.getString(Protocol.F_ROLE);
-                c.setPushListener(kind -> Platform.runLater(() ->
+                WorkstationClient connected = c;
+                connected.setPushListener(kind -> Platform.runLater(() ->
                         statusLabel.setText("伺服器推送: " + kind
                                 + ("SESSION_EXPIRED".equals(kind) ? "（已被強制登出）" : ""))));
                 Platform.runLater(() -> showMain(stage));
             } catch (Exception e) {
+                // Batch AS（健檢 P2）：登入失敗關閉已建立連線，不洩漏 TLS 連線／reader
+                if (c != null) c.close();
                 Platform.runLater(() -> statusLabel.setText("連線／登入失敗: " + e.getMessage()));
             }
         }, "remote-connect").start();
@@ -142,19 +155,22 @@ public class RemoteWorkstationApp extends Application {
                     client.request(Protocol.MSG_VOUCHER_POST,
                             Payload.create().putLong(Operations.F_VOUCHER_ID, id));
                 } catch (WorkstationClient.WarningException w) {
-                    // 警告→確認→重送
-                    boolean[] ok = {false};
+                    // 警告→確認→重送（Batch AS 健檢 P2：CountDownLatch 取代 wait/notify）
+                    AtomicBoolean ok = new AtomicBoolean(false);
+                    CountDownLatch latch = new CountDownLatch(1);
                     Platform.runLater(() -> {
                         Alert alert = new Alert(Alert.AlertType.CONFIRMATION,
                                 w.warning.message() + "\n\n確認仍要過帳？",
                                 ButtonType.OK, ButtonType.CANCEL);
-                        ok[0] = alert.showAndWait().filter(b -> b == ButtonType.OK).isPresent();
-                        synchronized (ok) { ok.notifyAll(); }
+                        ok.set(alert.showAndWait().filter(b -> b == ButtonType.OK).isPresent());
+                        latch.countDown();
                     });
-                    synchronized (ok) {
-                        try { ok.wait(120_000); } catch (InterruptedException ignored) { }
+                    try {
+                        latch.await(120, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
                     }
-                    if (ok[0]) {
+                    if (ok.get()) {
                         client.confirmAndResend(Protocol.MSG_VOUCHER_POST,
                                 Payload.create().putLong(Operations.F_VOUCHER_ID, id), w.warning);
                     }

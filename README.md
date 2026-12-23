@@ -196,6 +196,18 @@ FVOCI 評價（資產標識＋帳面／公允價值 minor 差額入 3401）、
 過帳；傳票分頁「OCI 分錄」入口。評價／匯率／精算結果由使用
 者輸入，系統不取價不判斷適用性，不處理稅影響與重分類
 （見 docs/oci-and-notes-note.md）；
+AS 批（不升 schema）：2026-12-24 專案健檢報告 10 項全修——
+MigrationV17Test 基準改釘遠端 main 歷史 v16 合併提交 ccd7f43
+（原本地提交 squash 合併後不存在）；遠端附件上傳檔名淨化且不被
+暫存前綴污染；SystemServer 非 HELLO 訊息拒絕、admin session
+閒置逾時 30 分鐘／登出／斷線清理；上傳分塊序號驗重複與連續、
+F_SHA256 強制、數字格式錯誤回業務錯誤；keytool 密碼改環境變數
+傳入不入命令列；主畫面排程 Timeline 登出／切換帳套停止；
+雙伺服器 close 關閉活躍連線、重複登入舊 session 失效、排程備份
+檢核 CHECKER 閒置、上傳／發布／警告暫存 TTL 清理；遠端 JavaFX
+發布 null 檢查、登入失敗關連線、CountDownLatch 取代 wait/notify、
+下載長度邊界檢查；pom 加 log4j-jul 橋接 JUL；.gitignore 忽略
+attachments/；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。

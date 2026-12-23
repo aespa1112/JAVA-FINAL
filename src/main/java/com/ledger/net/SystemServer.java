@@ -18,12 +18,14 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,8 +66,24 @@ public final class SystemServer implements AutoCloseable {
     private final SSLContext sslContext;
     private final String dbPath;
     private final PublicKey releasePublicKey;
-    private final Map<String, String> adminSessions = new ConcurrentHashMap<>(); // tokenHash->admin
+    /** Admin session 閒置逾時（Batch AS 健檢 P1）：預設 30 分鐘。 */
+    public static final Duration DEFAULT_ADMIN_IDLE_TIMEOUT = Duration.ofMinutes(30);
+
+    /** 系統管理員 session（token 僅存雜湊，記錄最後活躍時間供閒置逾時）。 */
+    private static final class AdminSession {
+        final String username;
+        volatile Instant lastSeen = Instant.now();
+
+        AdminSession(String username) {
+            this.username = username;
+        }
+    }
+
+    private final Duration adminIdleTimeout;
+    private final Map<String, AdminSession> adminSessions = new ConcurrentHashMap<>(); // tokenHash->session
     private final Map<String, ReleaseUpload> releaseUploads = new ConcurrentHashMap<>();
+    // Batch AS（健檢 P2）：追蹤活躍連線，close() 時逐一關閉（阻塞 read 不回應中斷）
+    private final Set<SSLSocket> connections = ConcurrentHashMap.newKeySet();
 
     /** 分塊發布暫存（AO 批）：組裝中不落 DB，END 驗證通過才寫 sys_releases。 */
     private static final class ReleaseUpload {
@@ -76,6 +94,7 @@ public final class SystemServer implements AutoCloseable {
         final long totalLen;
         final String sha256;
         final java.util.TreeMap<Long, byte[]> chunks = new java.util.TreeMap<>();
+        final Instant createdAt = Instant.now(); // TTL 清理用（Batch AS 健檢 P2）
         long received;
 
         ReleaseUpload(String admin, String version, String signature, boolean mandatory,
@@ -101,9 +120,18 @@ public final class SystemServer implements AutoCloseable {
      */
     public SystemServer(SSLContext sslContext, String dbPath, PublicKey releasePublicKey,
                         String adminUsername, String adminPassword) throws Exception {
+        this(sslContext, dbPath, releasePublicKey, adminUsername, adminPassword,
+                DEFAULT_ADMIN_IDLE_TIMEOUT);
+    }
+
+    /** 閒置逾時可注入（測試用）；正式路徑用預設 30 分鐘。 */
+    SystemServer(SSLContext sslContext, String dbPath, PublicKey releasePublicKey,
+                 String adminUsername, String adminPassword, Duration adminIdleTimeout)
+            throws Exception {
         this.sslContext = sslContext;
         this.dbPath = dbPath;
         this.releasePublicKey = releasePublicKey;
+        this.adminIdleTimeout = adminIdleTimeout;
         initDb(adminUsername, adminPassword);
     }
 
@@ -164,17 +192,33 @@ public final class SystemServer implements AutoCloseable {
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (IOException ignored) { }
         }
+        // Batch AS（健檢 P2）：關閉活躍連線，解除阻塞於 readFrame 的工作執行緒
+        for (SSLSocket conn : connections) {
+            try { conn.close(); } catch (IOException ignored) { }
+        }
+        connections.clear();
+        adminSessions.clear();
+        releaseUploads.clear();
         if (executor != null) executor.shutdownNow();
     }
 
     private void handleConnection(SSLSocket socket) {
         boolean[] helloDone = {false};
+        // 本連線核發的 admin token 雜湊：登出／重複登入／斷線時清理（Batch AS 健檢 P1）
+        Set<String> connTokens = ConcurrentHashMap.newKeySet();
+        connections.add(socket);
         try (socket) {
             socket.setUseClientMode(false);
             while (running.get()) {
                 Protocol.Frame frame = Protocol.readFrame(socket.getInputStream());
                 if (frame == null) break;
                 Payload req = Payload.decode(frame.payload());
+                // Batch AS（健檢 P1）：所有非 HELLO 訊息須先完成版本協商
+                if (frame.msgType() != Protocol.MSG_HELLO && !helloDone[0]) {
+                    replyError(socket, frame.requestId(), Protocol.ERR_PROTOCOL,
+                            "須先 HELLO 完成版本協商");
+                    continue;
+                }
                 switch (frame.msgType()) {
                     case Protocol.MSG_HELLO -> {
                         if (req.getLongOr(Protocol.F_VERSION_MAJOR, -1) != Protocol.VERSION_MAJOR) {
@@ -187,7 +231,20 @@ public final class SystemServer implements AutoCloseable {
                                     .putString(Protocol.F_SERVER_NAME, "JAVA-FINAL system-server"));
                         }
                     }
-                    case Protocol.MSG_LOGIN -> handleAdminLogin(socket, frame, req);
+                    case Protocol.MSG_LOGIN -> handleAdminLogin(socket, frame, req, connTokens);
+                    case Protocol.MSG_LOGOUT -> {
+                        // Batch AS（健檢 P1）：登出即失效 token（帶 token 者移除該 token，
+                        // 未帶者移除本連線核發的全部 token）
+                        String token = req.getString(Protocol.F_SESSION_TOKEN);
+                        if (token != null) {
+                            adminSessions.remove(hashToken(token));
+                            connTokens.remove(hashToken(token));
+                        } else {
+                            connTokens.forEach(adminSessions::remove);
+                            connTokens.clear();
+                        }
+                        reply(socket, Protocol.MSG_RESPONSE, frame.requestId(), Payload.create());
+                    }
                     case Protocol.MSG_NODE_HEARTBEAT, Protocol.MSG_UPDATE_CHECK ->
                             handleNode(socket, frame, req);
                     case Protocol.MSG_UPDATE_DOWNLOAD -> handleDownload(socket, frame, req);
@@ -196,10 +253,15 @@ public final class SystemServer implements AutoCloseable {
             }
         } catch (Exception e) {
             LOG.fine("系統伺服器連線結束: " + e.getMessage());
+        } finally {
+            connections.remove(socket);
+            // Batch AS（健檢 P1）：斷線清理本連線核發的 admin session
+            connTokens.forEach(adminSessions::remove);
         }
     }
 
-    private void handleAdminLogin(SSLSocket socket, Protocol.Frame frame, Payload req)
+    private void handleAdminLogin(SSLSocket socket, Protocol.Frame frame, Payload req,
+                                  Set<String> connTokens)
             throws Exception {
         String user = req.getString(Protocol.F_USERNAME);
         String pass = req.getString(CustomerServer.F_PASSWORD);
@@ -221,7 +283,11 @@ public final class SystemServer implements AutoCloseable {
         byte[] raw = new byte[32];
         new SecureRandom().nextBytes(raw);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
-        adminSessions.put(hashToken(token), user);
+        // 同連線重複登入：先失效舊 token，不洩漏舊 session（Batch AS 健檢 P2）
+        connTokens.forEach(adminSessions::remove);
+        connTokens.clear();
+        connTokens.add(hashToken(token));
+        adminSessions.put(hashToken(token), new AdminSession(user));
         reply(socket, Protocol.MSG_LOGIN_RESULT, frame.requestId(), Payload.create()
                 .putString(Protocol.F_SESSION_TOKEN, token)
                 .putString(Protocol.F_USERNAME, user)
@@ -315,10 +381,19 @@ public final class SystemServer implements AutoCloseable {
 
     private void handleAdmin(SSLSocket socket, Protocol.Frame frame, Payload req) throws Exception {
         String token = req.getString(Protocol.F_SESSION_TOKEN);
-        if (token == null || !adminSessions.containsKey(hashToken(token))) {
+        AdminSession session = token == null ? null : adminSessions.get(hashToken(token));
+        if (session == null) {
             replyError(socket, frame.requestId(), Protocol.ERR_UNAUTHENTICATED, "須系統管理員登入");
             return;
         }
+        // Batch AS（健檢 P1）：admin session 閒置逾時（預設 30 分鐘）即失效
+        if (Duration.between(session.lastSeen, Instant.now()).compareTo(adminIdleTimeout) > 0) {
+            adminSessions.remove(hashToken(token));
+            replyError(socket, frame.requestId(), Protocol.ERR_SESSION_EXPIRED,
+                    "系統管理員 session 閒置逾時，請重新登入");
+            return;
+        }
+        session.lastSeen = Instant.now();
         synchronized (dbLock) {
             try (Connection c = open()) {
                 switch (frame.msgType()) {
@@ -402,7 +477,8 @@ public final class SystemServer implements AutoCloseable {
 
     private String adminUser(Payload req) {
         String token = req.getString(Protocol.F_SESSION_TOKEN);
-        return token == null ? null : adminSessions.get(hashToken(token));
+        AdminSession session = token == null ? null : adminSessions.get(hashToken(token));
+        return session == null ? null : session.username;
     }
 
     /**
@@ -451,6 +527,7 @@ public final class SystemServer implements AutoCloseable {
                     "強制升級（mandatory）發布為敏感操作，須二次確認（confirm=true）後再送出");
             return;
         }
+        purgeExpiredReleaseUploads();
         String uploadId = java.util.UUID.randomUUID().toString();
         releaseUploads.put(uploadId, new ReleaseUpload(admin, version, signature,
                 mandatory, totalLen, sha256));
@@ -529,9 +606,27 @@ public final class SystemServer implements AutoCloseable {
         storeRelease(socket, frame, c, up.version, pkg, up.signature, up.mandatory);
     }
 
+    /** 分塊發布暫存 TTL（Batch AS 健檢 P2）：預設 30 分鐘，寫入前／存取時清理。 */
+    static Duration releaseUploadTtl() {
+        return Duration.ofMillis(Long.getLong("ledger.releaseUpload.ttlMillis", 30L * 60 * 1000));
+    }
+
+    private static boolean isExpired(ReleaseUpload up) {
+        return Instant.now().isAfter(up.createdAt.plus(releaseUploadTtl()));
+    }
+
+    void purgeExpiredReleaseUploads() {
+        releaseUploads.values().removeIf(SystemServer::isExpired);
+    }
+
     private ReleaseUpload requireReleaseUpload(Payload req, String admin) {
+        purgeExpiredReleaseUploads();
         String uploadId = req.getString(Operations.F_UPLOAD_ID);
         ReleaseUpload up = uploadId == null ? null : releaseUploads.get(uploadId);
+        if (up != null && isExpired(up)) {
+            releaseUploads.remove(uploadId, up);
+            up = null;
+        }
         if (up == null && uploadId == null) {
             // 相容未帶 uploadId 的呼叫端：該管理員僅一個進行中工作時採用之
             for (ReleaseUpload candidate : releaseUploads.values()) {

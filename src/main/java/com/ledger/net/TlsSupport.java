@@ -30,21 +30,33 @@ public final class TlsSupport {
     private TlsSupport() {
     }
 
-    /** keystore 不存在時以 keytool 產生自簽憑證（RSA 2048、效期 10 年、CN=ledger-server）。 */
-    public static void ensureSelfSignedKeyStore(Path keyStorePath, char[] password) throws IOException {
-        if (Files.exists(keyStorePath)) return;
-        if (keyStorePath.getParent() != null) Files.createDirectories(keyStorePath.getParent());
+    /** keytool 密碼環境變數名（Batch AS 健檢 P1）：密碼經子程序環境傳入，不出現在命令列。 */
+    static final String KEYSTORE_PASSWORD_ENV = "LEDGER_KEYSTORE_PASSWORD";
+
+    /**
+     * keytool 命令列（不含密碼）：以 -storepass:env／-keypass:env 指示
+     * keytool 自環境變數讀取密碼，避免 ps／/proc/&lt;pid&gt;/cmdline 外洩。
+     */
+    static java.util.List<String> keytoolCommand(Path keyStorePath) {
         String keytool = Path.of(System.getProperty("java.home"), "bin",
                 System.getProperty("os.name", "").toLowerCase().contains("win") ? "keytool.exe" : "keytool")
                 .toString();
-        ProcessBuilder pb = new ProcessBuilder(keytool,
+        return java.util.List.of(keytool,
                 "-genkeypair", "-alias", "ledger-server",
                 "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650",
                 "-dname", "CN=ledger-server",
                 "-keystore", keyStorePath.toString(),
                 "-storetype", "PKCS12",
-                "-storepass", new String(password),
-                "-keypass", new String(password));
+                "-storepass:env", KEYSTORE_PASSWORD_ENV,
+                "-keypass:env", KEYSTORE_PASSWORD_ENV);
+    }
+
+    /** keystore 不存在時以 keytool 產生自簽憑證（RSA 2048、效期 10 年、CN=ledger-server）。 */
+    public static void ensureSelfSignedKeyStore(Path keyStorePath, char[] password) throws IOException {
+        if (Files.exists(keyStorePath)) return;
+        if (keyStorePath.getParent() != null) Files.createDirectories(keyStorePath.getParent());
+        ProcessBuilder pb = new ProcessBuilder(keytoolCommand(keyStorePath));
+        pb.environment().put(KEYSTORE_PASSWORD_ENV, new String(password));
         pb.redirectErrorStream(true);
         Process proc = pb.start();
         String out = new String(proc.getInputStream().readAllBytes());
