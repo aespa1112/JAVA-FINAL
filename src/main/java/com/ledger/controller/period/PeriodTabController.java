@@ -10,6 +10,7 @@ import com.ledger.model.OperatorRole;
 import com.ledger.service.ClosingService;
 import com.ledger.service.DestructionExecutionService;
 import com.ledger.service.OpeningBalanceService;
+import com.ledger.service.ReportNoteService;
 import com.ledger.service.RetentionPolicyService;
 import com.ledger.service.YearEndClosingService;
 import javafx.beans.property.SimpleStringProperty;
@@ -164,6 +165,9 @@ yearDlg.setContentText("會計年度：");
 yearDlg.showAndWait().ifPresent(yearStr -> {
 try {
 int year = Integer.parseInt(yearStr.trim());
+// AF 批附註缺漏警告：只警告、不阻擋年結，警告寫入審計。
+new ReportNoteService().recordMissingNoteWarning(year, sessionUser, "年結")
+.ifPresent(w -> host.showWarn("附註缺漏警告", w));
 if (sr == OperatorRole.MAKER) {
 long draftId = yearEndClosingService.createYearEndDraft(year, sessionUser);
 host.showInfo("年度結帳草稿已建立", "已成功建立 " + year + " 年度結帳草稿（傳票 ID: " + draftId + "）。\n狀態已持久化為 DRAFT。\n依內控職責分離原則，請由審核會計師（CHECKER）登入系統審核並過帳。");

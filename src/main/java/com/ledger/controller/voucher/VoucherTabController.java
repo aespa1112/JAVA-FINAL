@@ -373,6 +373,156 @@ public class VoucherTabController {
         }
     }
 
+    /**
+     * 應計收入／預收實現快速入口（AF 批）：選類型與借方科目
+     * （應計收入：1122 應收帳款／1125 合約資產；預收實現：
+     * 2135 合約負債／2130 預收款項）帶入調整草稿。UI 僅入口與帶入，
+     * MAKER 建草稿與職責分離由服務層強制；過帳走既有調整傳票過帳。
+     */
+    @FXML
+    public void onAccruedAdjustment() {
+        String operator = host.getOperator();
+        if (OperatorRole.resolve(operator) != OperatorRole.MAKER) {
+            host.showWarn("權限不足", "僅記帳員（制單人）可建立應計／預收調整草稿。");
+            return;
+        }
+        try {
+            List<Account> accounts = accountDao.findAll();
+            List<Account> revenueAccounts = accounts.stream()
+                    .filter(a -> "REVENUE".equals(a.type()) && a.isLeaf() && a.enabled())
+                    .toList();
+            ComboBox<String> typeCombo = new ComboBox<>(FXCollections.observableArrayList(
+                    "應計收入", "預收收入實現"));
+            typeCombo.setValue("應計收入");
+            ComboBox<String> debitCombo = new ComboBox<>();
+            Runnable refreshDebit = () -> {
+                List<String> options = "應計收入".equals(typeCombo.getValue())
+                        ? List.of(AdjustmentService.DEFAULT_RECEIVABLE_CODE + " 應收帳款（無條件收款權）",
+                                  AdjustmentService.DEFAULT_CONTRACT_ASSET_CODE + " 合約資產（未具無條件收款權）")
+                        : List.of(AdjustmentService.DEFAULT_CONTRACT_LIABILITY_CODE + " 合約負債",
+                                  "2130 預收款項（非合約負債部分）");
+                debitCombo.setItems(FXCollections.observableArrayList(options));
+                debitCombo.setValue(options.get(0));
+            };
+            refreshDebit.run();
+            typeCombo.valueProperty().addListener((o, ov, nv) -> refreshDebit.run());
+            ComboBox<Account> revenueCombo = new ComboBox<>(
+                    FXCollections.observableArrayList(revenueAccounts));
+            revenueCombo.setConverter(new javafx.util.StringConverter<>() {
+                @Override public String toString(Account a) {
+                    return a == null ? "" : a.code() + " " + a.name();
+                }
+                @Override public Account fromString(String s) { return null; }
+            });
+            if (!revenueAccounts.isEmpty()) {
+                revenueCombo.setValue(revenueAccounts.get(0));
+            }
+            DatePicker datePicker = new DatePicker(LocalDate.now());
+            TextField amountField = new TextField();
+            amountField.setPromptText("金額（元）");
+            TextField descField = new TextField();
+            descField.setPromptText("說明（選填）");
+
+            GridPane grid = new GridPane();
+            grid.setHgap(10);
+            grid.setVgap(8);
+            grid.setPadding(new Insets(12));
+            grid.addRow(0, new Label("調整類型:"), typeCombo);
+            grid.addRow(1, new Label("借方科目:"), debitCombo);
+            grid.addRow(2, new Label("收入科目:"), revenueCombo);
+            grid.addRow(3, new Label("傳票日期:"), datePicker);
+            grid.addRow(4, new Label("金額（元）:"), amountField);
+            grid.addRow(5, new Label("說明:"), descField);
+
+            Dialog<ButtonType> dialog = new Dialog<>();
+            dialog.setTitle("應計／預收調整草稿");
+            dialog.setHeaderText("建立調整草稿（MAKER 制單，CHECKER 以「調整傳票過帳」審核）");
+            dialog.getDialogPane().setContent(grid);
+            dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+            dialog.showAndWait().ifPresent(button -> {
+                if (button != ButtonType.OK) {
+                    return;
+                }
+                try {
+                    if (revenueCombo.getValue() == null || datePicker.getValue() == null) {
+                        host.showWarn("提示", "請選取收入科目與傳票日期");
+                        return;
+                    }
+                    String debitCode = debitCombo.getValue().substring(0, 4);
+                    long amountMinor = MoneyUtil.toMinor(amountField.getText().trim());
+                    Voucher created = "應計收入".equals(typeCombo.getValue())
+                            ? adjustmentService.createAccruedRevenueDraft(
+                                    datePicker.getValue().toString(), operator, debitCode,
+                                    revenueCombo.getValue().code(), amountMinor, descField.getText())
+                            : adjustmentService.createUnearnedRevenueDraft(
+                                    datePicker.getValue().toString(), operator, debitCode,
+                                    revenueCombo.getValue().code(), amountMinor, descField.getText());
+                    host.showInfo("調整草稿已建立",
+                            "傳票 " + created.voucherNo() + "（" + typeCombo.getValue()
+                                    + "）已建立為草稿，請由 CHECKER 審核過帳。");
+                    loadVouchers();
+                    host.refreshAudits();
+                } catch (Exception e) {
+                    host.showError("建立調整草稿失敗", e.getMessage());
+                }
+            });
+        } catch (Exception e) {
+            host.showError("應計／預收調整失敗", e.getMessage());
+        }
+    }
+
+    /**
+     * 逾期草稿清單（AF 批）：建立超過
+     * {@link VoucherService#OVERDUE_DRAFT_DAYS} 天仍未過帳的草稿唯讀清單；
+     * 選取後跳轉至傳票清單該草稿。不自動作廢、不阻擋任何操作。
+     */
+    @FXML
+    public void onOverdueDrafts() {
+        try {
+            List<VoucherService.OverdueDraft> overdue = voucherService.listOverdueDrafts();
+            if (overdue.isEmpty()) {
+                host.showInfo("逾期草稿",
+                        "目前沒有建立超過 " + VoucherService.OVERDUE_DRAFT_DAYS + " 天未過帳的草稿。");
+                return;
+            }
+            ListView<VoucherService.OverdueDraft> listView = new ListView<>(
+                    FXCollections.observableArrayList(overdue));
+            listView.setCellFactory(lv -> new ListCell<>() {
+                @Override
+                protected void updateItem(VoucherService.OverdueDraft item, boolean empty) {
+                    super.updateItem(item, empty);
+                    setText(empty || item == null ? null
+                            : item.voucher().voucherNo() + "｜" + item.voucher().voucherDate()
+                                    + "｜建立 " + item.ageDays() + " 天｜制單 "
+                                    + item.voucher().preparer() + "｜" + item.voucher().summary());
+                }
+            });
+            listView.getSelectionModel().select(0);
+            Dialog<ButtonType> dialog = new Dialog<>();
+            dialog.setTitle("逾期草稿清單");
+            dialog.setHeaderText("建立超過 " + VoucherService.OVERDUE_DRAFT_DAYS
+                    + " 天未過帳的草稿（唯讀提醒，不自動作廢）");
+            dialog.getDialogPane().setContent(listView);
+            dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+            dialog.showAndWait().ifPresent(button -> {
+                VoucherService.OverdueDraft selected = listView.getSelectionModel().getSelectedItem();
+                if (button == ButtonType.OK && selected != null) {
+                    voucherStatusFilter.setValue("DRAFT");
+                    loadVouchers();
+                    voucherTable.getItems().stream()
+                            .filter(v -> v.id() == selected.voucher().id())
+                            .findFirst()
+                            .ifPresent(v -> {
+                                voucherTable.getSelectionModel().select(v);
+                                voucherTable.scrollTo(v);
+                            });
+                }
+            });
+        } catch (Exception e) {
+            host.showError("逾期草稿查詢失敗", e.getMessage());
+        }
+    }
+
     @FXML
     public void onExportVoucher() {
         Voucher selected = voucherTable.getSelectionModel().getSelectedItem();
