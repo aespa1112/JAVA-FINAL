@@ -1188,7 +1188,7 @@ public class AttachmentService {
         return HexFormat.of().formatHex(keyBytes);
     }
 
-    private static String signPayload(String hexKey, String keyVersion, long voucherId, String docNo, String docDate,
+    static String signPayload(String hexKey, String keyVersion, long voucherId, String docNo, String docDate,
                                       String sha256, String operator) throws Exception {
         String payload = (keyVersion != null ? keyVersion : "v1") + "|"
                 + voucherId + "|" + (docNo != null ? docNo : "") + "|"

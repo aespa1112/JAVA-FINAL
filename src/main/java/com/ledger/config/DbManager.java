@@ -67,7 +67,7 @@ import com.ledger.dao.AuditDao;
  *       備份租賃（kind=BACKUP）豁免逾時回收（計入上限），避免長備份／演練
  *       中途斷連。唯讀身分探測 {@link #readInternalClientIdReadOnly} 不納入
  *       記帳（理由見該方法說明）。</li>
- *   <li>遷移：schema v16；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
+ *   <li>遷移：schema v17；{@link #verifyAndRepairSchemaIntegrity} 完整性檢查。</li>
  * </ul>
  *
  * <p><b>Lease 語意與交易約定（2026-12-10，leftover-r13-items）</b>：舊版 main 維持
@@ -85,7 +85,7 @@ import com.ledger.dao.AuditDao;
  */
 public final class DbManager {
 
-    public static final int CURRENT_SCHEMA_VERSION = 16;
+    public static final int CURRENT_SCHEMA_VERSION = 17;
 
     private static final String[] PRAGMAS = {
             "PRAGMA journal_mode = WAL;",     // 讀寫並行，查報表時不阻塞寫入
@@ -1122,8 +1122,8 @@ public final class DbManager {
         }
 
         if (!tablesExist) {
-            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v16，含全部
-            // v9／v10／v11／v12／v13／v14／v15／v16 新表／新欄位／種子資料與 7a 節收納的服務層建表）
+            // 全新資料庫，執行全套建表腳本（schema.sql 已為完整 v17，含全部
+            // v9／v10／v11／v12／v13／v14／v15／v16／v17 新表／新欄位／種子資料與 7a 節收納的服務層建表）
             initFullSchema(conn);
             // AG 批：全新帳套預設啟用必要附件規則與備份排程（寫入明確
             // system_meta 值）；既有帳套走下方升級／現行版本路徑、完全
@@ -1131,7 +1131,7 @@ public final class DbManager {
             seedNewDatabaseDefaults(conn);
             // v7 結構（更正歷程表；destruction_log／voucher_attachments 由各服務
             // ensureTable 建立時即含 v7 欄位與 UNIQUE 索引）。schema.sql 既已
-            // 內含 v7／v9／v10／v11／v12／v13／v14／v15／v16 物件，此九遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
+            // 內含 v7／v9／v10／v11／v12／v13／v14／v15／v16／v17 物件，此十遷移皆為冪等補齊，確保新鮮庫與升級庫一致。
             migrateToV7(conn);
             migrateToV9(conn);
             migrateToV10(conn);
@@ -1141,6 +1141,7 @@ public final class DbManager {
             migrateToV14(conn);
             migrateToV15(conn);
             migrateToV16(conn);
+            migrateToV17(conn);
             setSchemaVersion(conn, CURRENT_SCHEMA_VERSION);
             recordMigrationAudit(conn, 0, CURRENT_SCHEMA_VERSION);
             getOrInitClientId(conn, dbPath);
@@ -1161,13 +1162,14 @@ public final class DbManager {
         if (version < CURRENT_SCHEMA_VERSION) {
             // 升級舊資料庫：包覆於交易中以保證結構遷移原子性（版本號寫入 system_meta 隨交易回滾）
             boolean originAutoCommit = conn.getAutoCommit();
-            // v12／v13 含表重建（custody_records 被 custody_access_log 外鍵參照）：
+            // v12／v13／v17 含表重建（custody_records 被 custody_access_log
+            // 外鍵參照；v17 destruction_batches 被項目／證明表參照）：
             // 依 SQLite 官方重建程序，foreign_keys 須於交易外關閉、提交前
             // foreign_key_check、提交後還原原設定。呼叫端已在交易內時無法
-            // 切換（PRAGMA 在交易內為 no-op），改由 migrateToV12 以
+            // 切換（PRAGMA 在交易內為 no-op），改由各遷移以
             // legacy_alter_table＋defer_foreign_keys 完成重建。
             boolean originForeignKeys = foreignKeysEnabled(conn);
-            boolean toggleForeignKeys = originAutoCommit && version < 13;
+            boolean toggleForeignKeys = originAutoCommit && version < 17;
             if (toggleForeignKeys) {
                 setForeignKeys(conn, false);
             }
@@ -1220,8 +1222,11 @@ public final class DbManager {
                 if (version < 16) {
                     migrateToV16(conn);
                 }
+                if (version < 17) {
+                    migrateToV17(conn);
+                }
                 // L5 守衛：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套
-                // 升 v16 時不重跑 migrateToV15，於升級交易內冪等補齊區段 3，
+                // 升版時不重跑 migrateToV15，於升級交易內冪等補齊區段 3，
                 // 使守衛保證不因升版而失效（已是區段 3 結構時僅唯讀檢查）。
                 ensureSignatureDestructionSchema(conn);
                 if (toggleForeignKeys) {
@@ -1245,10 +1250,13 @@ public final class DbManager {
 
         if (version == CURRENT_SCHEMA_VERSION) {
             // L5：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套不會重跑
-            // v15 遷移（升 v16 時 migrateToV15 亦不重跑），開庫時以冪等
-            // 守衛補齊區段 3 結構（簽名銷毀標記欄位、trigger 調整、批次
-            // 類型、SIGNATURE 項目 CHECK 與索引）。
+            // v15 遷移，開庫時以冪等守衛補齊區段 3 結構（簽名銷毀標記
+            // 欄位、trigger 調整、批次類型、SIGNATURE 項目 CHECK 與索引）。
             ensureSignatureDestructionSchema(conn);
+            // AQ 守衛：版本號已是 v17 但 destruction 表 CHECK 未擴充
+            // LEDGER／VOUCHER 的部分升級帳套，開庫時冪等補齊表重建
+            // （已是 v17 結構時僅唯讀檢查、不改寫資料）。
+            migrateToV17(conn);
         }
     }
 
@@ -1434,16 +1442,29 @@ public final class DbManager {
      * 改變既有帳套行為。以 {@code INSERT OR IGNORE} 寫入為冪等，且不
      * 覆寫 schema.sql 或其他初始化步驟可能已種入的同鍵值。不升 schema
      * 版本（僅 system_meta 資料列）。
+     *
+     * <p>AJ 批：公司名稱過帳強制（{@code company_name} 空白拒絕過帳）
+     * 後，<b>僅測試模式</b>（{@link SessionContext#isTestMode()}，即
+     * {@code ledger.test} 或 {@code LEDGER_ENV=TEST}）的新帳套種入
+     * {@code company_name='測試公司（TEST）'}，使既有測試不因未設定
+     * 公司名稱而全數無法過帳；<b>正式新帳套不種入</b>，維持空白待填
+     * （帳套選擇畫面輸入公司名稱初始化，或 CHECKER 於系統設定補填），
+     * 未填前過帳一律拒絕。此測試種子為揭露的測試相容措施，非正式
+     * 預設值。</p>
      */
     private static void seedNewDatabaseDefaults(Connection conn) throws SQLException {
-        String[][] defaults = {
-                {"attachment_rule_mode", "WARN"},
-                {"attachment_rule_types", "收款傳票,付款傳票"},
-                {"attachment_rule_threshold_minor", "0"},
-                {"backup_schedule_enabled", "true"},
-                {"backup_schedule_interval_hours", "24"},
-                {"backup_retention_count", "14"},
-        };
+        java.util.List<String[]> defaultList = new java.util.ArrayList<>(java.util.List.of(
+                new String[]{"attachment_rule_mode", "WARN"},
+                new String[]{"attachment_rule_types", "收款傳票,付款傳票"},
+                new String[]{"attachment_rule_threshold_minor", "0"},
+                new String[]{"backup_schedule_enabled", "true"},
+                new String[]{"backup_schedule_interval_hours", "24"},
+                new String[]{"backup_retention_count", "14"}));
+        if (SessionContext.isTestMode()) {
+            // AJ 批測試相容種子（揭露見上方 javadoc）：正式環境不種入。
+            defaultList.add(new String[]{"company_name", "測試公司（TEST）"});
+        }
+        String[][] defaults = defaultList.toArray(new String[0][]);
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT OR IGNORE INTO system_meta (meta_key, meta_value) VALUES (?, ?)")) {
             for (String[] kv : defaults) {
@@ -2667,6 +2688,104 @@ public final class DbManager {
     }
 
     /**
+     * 遷移至 v17（AQ 批帳冊本體銷毀，
+     * MIGRATION-v17-ledger-destruction.sql 的 Java 對等執行器，冪等）。
+     *
+     * <p>內容：destruction_batches.batch_type CHECK 擴充 LEDGER、
+     * destruction_batch_items.item_type CHECK 擴充 VOUCHER（兩表重建
+     * 逐欄複製既有列，批次／項目／證明資料與證明不可變 trigger 保留），
+     * 並補建未結 VOUCHER 項目唯一索引（item_key）。只擴充 CHECK 列舉，
+     * 不刪資料、不弱化任何觸發器。</p>
+     *
+     * <p>冪等守衛：兩表定義已含 LEDGER／VOUCHER 時僅補建索引、唯讀
+     * 檢查，不重建表、不改寫資料（故可於開庫守衛與銷毀服務入口重複
+     * 呼叫）；表缺失時先以現行定義建表。外鍵處理比照
+     * {@link #migrateToV13}：單獨呼叫時於交易外關閉 foreign_keys、
+     * 提交前 foreign_key_check、提交後還原；由 {@link #migrateSchema}
+     * 升級交易內呼叫時已於交易外關閉（呼叫端自有交易時以
+     * legacy_alter_table＋defer_foreign_keys 延後檢查）。</p>
+     */
+    public static void migrateToV17(Connection conn) throws SQLException {
+        if (!tableExists(conn, "destruction_batches")
+                || !tableExists(conn, "destruction_batch_items")
+                || !tableExists(conn, "destruction_certificates")) {
+            createDestructionTablesV13(conn);
+        }
+        // 部分升級帳套（已升 v15 僅區段 1、2，尚無 batch_type／簽名
+        // 快照欄位）直接升 v17 時，先以 L5 守衛補齊欄位，表重建複製
+        // 語句才有欄位可複製（守衛新建欄位 CHECK 已含 LEDGER／VOUCHER）。
+        if (!columnExists(conn, "destruction_batches", "batch_type")
+                || !columnExists(conn, "destruction_batch_items", "signature_id")) {
+            ensureSignatureDestructionSchema(conn);
+        }
+        String batchesSql = tableSql(conn, "destruction_batches");
+        String itemsSql = tableSql(conn, "destruction_batch_items");
+        boolean batchesCurrent = batchesSql != null && batchesSql.contains("LEDGER");
+        boolean itemsCurrent = itemsSql != null && itemsSql.contains("VOUCHER");
+        if (batchesCurrent && itemsCurrent) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_voucher_open "
+                        + "ON destruction_batch_items(item_key) "
+                        + "WHERE item_type = 'VOUCHER' "
+                        + "AND status IN ('PENDING', 'FAILED')");
+            }
+            return;
+        }
+        boolean originAutoCommit = conn.getAutoCommit();
+        boolean manageTransaction = originAutoCommit;
+        boolean originForeignKeys = foreignKeysEnabled(conn);
+        boolean originLegacyAlterTable = legacyAlterTableEnabled(conn);
+        if (manageTransaction) {
+            setForeignKeys(conn, false);
+            conn.setAutoCommit(false);
+        }
+        try {
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA legacy_alter_table = ON");
+                st.execute("PRAGMA defer_foreign_keys = ON");
+            }
+            List<String> statements =
+                    loadMigrationStatements("/sql/MIGRATION-v17-ledger-destruction.sql");
+            try (Statement st = conn.createStatement()) {
+                for (String sql : statements) {
+                    st.execute(sql);
+                }
+            }
+            if (manageTransaction) {
+                assertForeignKeyCheck(conn);
+                conn.commit();
+            }
+        } catch (Exception e) {
+            if (manageTransaction) {
+                conn.rollback();
+            }
+            throw new SQLException("遷移至 v17 失敗，已安全回滾: " + e.getMessage(), e);
+        } finally {
+            try (Statement st = conn.createStatement()) {
+                st.execute("PRAGMA legacy_alter_table = "
+                        + (originLegacyAlterTable ? "ON" : "OFF"));
+            } catch (SQLException ignored) {
+                // 連線已損壞時還原失敗不掩蓋原例外；legacy_alter_table 為連線狀態。
+            }
+            if (manageTransaction) {
+                conn.setAutoCommit(originAutoCommit);
+                setForeignKeys(conn, originForeignKeys);
+            }
+        }
+    }
+
+    /** 讀取表定義 SQL（sqlite_master）；表不存在時回傳 null。 */
+    private static String tableSql(Connection conn, String table) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    /**
      * L5 簽名銷毀 schema 守衛（MIGRATION-v15 區段 3 的 Java 等價冪等
      * 補齊）：已先升 v15（僅區段 1、2）而未跑區段 3 的帳套不會重跑
      * 遷移，故於開庫（{@link #migrateSchema} 版本已為目前版本時）、
@@ -2725,7 +2844,7 @@ public final class DbManager {
             if (!columnExists(conn, "destruction_batches", "batch_type")) {
                 st.execute("ALTER TABLE destruction_batches ADD COLUMN batch_type "
                         + "TEXT NOT NULL DEFAULT 'RETENTION' "
-                        + "CHECK (batch_type IN ('RETENTION', 'SIGNATURE'))");
+                        + "CHECK (batch_type IN ('RETENTION', 'SIGNATURE', 'LEDGER'))");
             }
             if (!columnExists(conn, "destruction_batch_items", "signature_id")) {
                 st.execute("ALTER TABLE destruction_batch_items ADD COLUMN signature_id "
@@ -2757,7 +2876,7 @@ public final class DbManager {
                         + "batch_id TEXT NOT NULL REFERENCES destruction_batches(id), "
                         + "item_key TEXT NOT NULL, "
                         + "item_type TEXT NOT NULL CHECK (item_type IN "
-                        + "('ATTACHMENT', 'CUSTODY', 'SIGNATURE')), "
+                        + "('ATTACHMENT', 'CUSTODY', 'SIGNATURE', 'VOUCHER')), "
                         + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
                         + "custody_id INTEGER REFERENCES custody_records(id), "
                         + "voucher_id INTEGER REFERENCES vouchers(id), "
@@ -2794,6 +2913,10 @@ public final class DbManager {
             st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_signature_open "
                     + "ON destruction_batch_items(signature_id) "
                     + "WHERE item_type = 'SIGNATURE' AND signature_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_voucher_open "
+                    + "ON destruction_batch_items(item_key) "
+                    + "WHERE item_type = 'VOUCHER' "
                     + "AND status IN ('PENDING', 'FAILED')");
         }
     }
@@ -3061,7 +3184,7 @@ public final class DbManager {
             st.execute("CREATE TABLE IF NOT EXISTS destruction_batches ("
                     + "id TEXT PRIMARY KEY, "
                     + "batch_type TEXT NOT NULL DEFAULT 'RETENTION' "
-                    + "CHECK (batch_type IN ('RETENTION', 'SIGNATURE')), "
+                    + "CHECK (batch_type IN ('RETENTION', 'SIGNATURE', 'LEDGER')), "
                     + "fiscal_year INTEGER NOT NULL, "
                     + "reason TEXT NOT NULL, "
                     + "requested_by TEXT NOT NULL, "
@@ -3079,7 +3202,7 @@ public final class DbManager {
                     + "batch_id TEXT NOT NULL REFERENCES destruction_batches(id), "
                     + "item_key TEXT NOT NULL, "
                     + "item_type TEXT NOT NULL CHECK (item_type IN "
-                    + "('ATTACHMENT', 'CUSTODY', 'SIGNATURE')), "
+                    + "('ATTACHMENT', 'CUSTODY', 'SIGNATURE', 'VOUCHER')), "
                     + "attachment_id INTEGER REFERENCES voucher_attachments(id), "
                     + "custody_id INTEGER REFERENCES custody_records(id), "
                     + "voucher_id INTEGER REFERENCES vouchers(id), "
@@ -3112,6 +3235,10 @@ public final class DbManager {
             st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_signature_open "
                     + "ON destruction_batch_items(signature_id) "
                     + "WHERE item_type = 'SIGNATURE' AND signature_id IS NOT NULL "
+                    + "AND status IN ('PENDING', 'FAILED')");
+            st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_voucher_open "
+                    + "ON destruction_batch_items(item_key) "
+                    + "WHERE item_type = 'VOUCHER' "
                     + "AND status IN ('PENDING', 'FAILED')");
             st.execute("CREATE TABLE IF NOT EXISTS destruction_certificates ("
                     + "id INTEGER PRIMARY KEY AUTOINCREMENT, "

@@ -462,14 +462,23 @@ CREATE TABLE IF NOT EXISTS restore_drill_records (
     notes TEXT
 );
 
--- ========== 7d. v13 保存屆滿實際銷毀（J 批；v15 區段 3 L5 簽名批次） ==========
--- 銷毀範圍僅附件檔案與保管索引對應；傳票／分錄列保留。附件與保管紀錄列
--- 不物理刪除，標記 DESTROYED 留痕；批次雙人核准（申請≠核准、執行人
--- ≠申請人 L6），執行前自動加密備份，證明紀錄不可變並以雜湊鏈串接。
+-- ========== 7d. v13 保存屆滿實際銷毀（J 批；v15 區段 3 L5 簽名批次；
+--   v17 AQ 批帳冊本體銷毀） ==========
+-- RETENTION 範圍僅附件檔案與保管索引對應（憑證 5 年），傳票／分錄列
+-- 保留；附件與保管紀錄列不物理刪除，標記 DESTROYED 留痕。批次雙人
+-- 核准（申請≠核准、執行人≠申請人 L6），執行前自動加密備份（AP 批
+-- 起 ZIP bundle 含附件／簽名圖檔），證明不可變並以雜湊鏈串接。
 -- L5：batch_type 區分 RETENTION（年度保存屆滿，fiscal_year 為會計
 -- 年度）與 SIGNATURE（未被傳票引用之簽名版本，獨立批次不與年度項目
 -- 混合，fiscal_year 固定 0 表示無會計年度、不受憑證保存年限閘門
 -- 約束，雙人流程／備份／證明不減）；項目類型新增 SIGNATURE。
+-- AQ（v17）：batch_type 新增 LEDGER（帳冊本體，BOOK 10 年閘門），
+-- item_type 新增 VOUCHER（逐張傳票快照：item_key='V:<傳票id>'、
+-- file_name=傳票編號、sha256_hex=傳票＋分錄＋簽核列快照雜湊；
+-- voucher_id 刻意留 NULL，避免項目列外鍵阻擋傳票刪除，傳票識別由
+-- item_key 與不可變證明明細承載）。執行於單一交易受控停用保護
+-- trigger、逐表處置外鍵參照、刪除該年度傳票／分錄後重建 trigger；
+-- 銷毀後該年度報表不可再產，僅保留證明、審計鏈與銷毀前備份窗口。
 CREATE TABLE IF NOT EXISTS destruction_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     data_type TEXT NOT NULL,
@@ -490,7 +499,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_unique_target
 CREATE TABLE IF NOT EXISTS destruction_batches (
     id TEXT PRIMARY KEY,
     batch_type TEXT NOT NULL DEFAULT 'RETENTION'
-        CHECK (batch_type IN ('RETENTION', 'SIGNATURE')),
+        CHECK (batch_type IN ('RETENTION', 'SIGNATURE', 'LEDGER')),
     fiscal_year INTEGER NOT NULL,
     reason TEXT NOT NULL,
     requested_by TEXT NOT NULL,
@@ -509,7 +518,7 @@ CREATE TABLE IF NOT EXISTS destruction_batch_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id TEXT NOT NULL REFERENCES destruction_batches(id),
     item_key TEXT NOT NULL,
-    item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY', 'SIGNATURE')),
+    item_type TEXT NOT NULL CHECK (item_type IN ('ATTACHMENT', 'CUSTODY', 'SIGNATURE', 'VOUCHER')),
     attachment_id INTEGER REFERENCES voucher_attachments(id),
     custody_id INTEGER REFERENCES custody_records(id),
     voucher_id INTEGER REFERENCES vouchers(id),
@@ -540,6 +549,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_custody_open
 CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_signature_open
     ON destruction_batch_items(signature_id)
     WHERE item_type = 'SIGNATURE' AND signature_id IS NOT NULL
+    AND status IN ('PENDING', 'FAILED');
+-- AQ（v17）：VOUCHER 項目 voucher_id 留 NULL（見上），未結唯一性以
+-- item_key（'V:<傳票id>'）保證，同一傳票同時僅能存在於一個未結批次。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_destruction_item_voucher_open
+    ON destruction_batch_items(item_key)
+    WHERE item_type = 'VOUCHER'
     AND status IN ('PENDING', 'FAILED');
 
 CREATE TABLE IF NOT EXISTS destruction_certificates (

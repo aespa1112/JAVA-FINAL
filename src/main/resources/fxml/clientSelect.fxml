@@ -6,7 +6,7 @@
 
 <VBox xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.ledger.controller.ClientSelectController"
-      alignment="CENTER" spacing="14" prefWidth="480" prefHeight="420"
+      alignment="CENTER" spacing="14" prefWidth="480" prefHeight="470"
       stylesheets="@../css/style.css" style="-fx-background-color: #0f172a;">
 
     <padding>
@@ -26,6 +26,7 @@
             <TextField fx:id="newClientField" promptText="新增帳套檔名（如 client_D.db）" HBox.hgrow="ALWAYS"/>
             <Button text="+ 新增" onAction="#onAddClient" styleClass="button-secondary"/>
         </HBox>
+        <TextField fx:id="companyNameField" promptText="公司名稱（新增帳套必填；進入未設定公司名稱的帳套時將寫入）"/>
 
         <Label fx:id="errorLabel" text="" style="-fx-text-fill: #f87171; -fx-font-size: 12px;"/>
 

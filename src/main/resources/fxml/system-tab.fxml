@@ -148,7 +148,7 @@
     <Separator/>
     <Label text="固定資產取得／處分／報廢（Q 批）" style="-fx-font-weight: bold; -fx-text-fill: #334155;"/>
     <Label wrapText="true"
-           text="取得、處分、報廢皆建立傳票草稿（DRAFT）並同步登記／更新資產主檔，制單人為目前操作者，僅 MAKER 可制單、由服務層強制（CHECKER／ADMIN／AUDITOR 會被服務層拒絕），過帳須由另一位 CHECKER 執行。金額以元輸入、轉為分（minor units）儲存。取得：借資產科目、貸支付科目（預設 1101 庫存現金）；累計折舊科目預設 1511、折舊費用科目預設 5208，用量型方法須填預估總量。處分價金入價金科目（預設 1101），處分利益入 7201、處分／報廢損失入 7202（營業外損益），漏提／多提折舊於同一張草稿補提／迴轉。注意：處分／報廢於建立草稿時即將資產標記為 DISPOSED／RETIRED，草稿日後作廢不會回復資產狀態，送出前請確認編號與日期。"/>
+           text="取得、處分、報廢皆建立傳票草稿（DRAFT）並同步登記／更新資產主檔，制單人為目前操作者，僅 MAKER 可制單、由服務層強制（CHECKER／ADMIN／AUDITOR 會被服務層拒絕），過帳須由另一位 CHECKER 執行。金額以元輸入、轉為分（minor units）儲存。取得：借資產科目、貸支付科目（預設 1101 庫存現金）；累計折舊科目預設 1511、折舊費用科目預設 5208，用量型方法須填預估總量。處分價金入價金科目（預設 1101），處分利益入 7201、處分／報廢損失入 7202（營業外損益），漏提／多提折舊於同一張草稿補提／迴轉。注意：處分／報廢於建立草稿時即將資產標記為 DISPOSED／RETIRED；草稿日後作廢將回復資產狀態為 ACTIVE（AJ 批），送出前請確認編號與日期。"/>
     <HBox spacing="10" alignment="CENTER_LEFT">
         <Label text="資產編號:"/>
         <TextField fx:id="assetAcquireCodeField" promptText="如 FA-001" prefWidth="130"/>

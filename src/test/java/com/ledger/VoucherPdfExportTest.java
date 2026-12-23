@@ -226,6 +226,27 @@ class VoucherPdfExportTest {
         assertEquals("短", VoucherPdfExportService.clip("短", 10, 100), "未超寬不截斷");
     }
 
+    @Test
+    void ai01_tableFrameBottomBelowLastRow() throws Exception {
+        // AI 批：解析 content stream 框線座標。首頁表頭 top=640、ROW_H=18，
+        // 表頭列＋2 列分錄 => 表格底框 y 應為 640-3*18=586，
+        // 落在最後一列文字 baseline（604-13=591）之下；
+        // 舊寫法 drawTableFrame(page, top, y + ROW_H) 底框為 604，切過最後一列。
+        byte[] pdf = VoucherPdfExportService.renderPdf(postedVoucher(2), signatures(), noImages());
+        String content = inflatedStreams(pdf);
+        Matcher rect = Pattern.compile("42 (\\d+) 511 (\\d+) re S").matcher(content);
+        assertTrue(rect.find(), "應有表格外框 rect");
+        int bottom = Integer.parseInt(rect.group(1));
+        int height = Integer.parseInt(rect.group(2));
+        assertEquals(586, bottom, "底框應在最後一列之下（640-3*18）");
+        assertEquals(54, height, "框高＝表頭列＋2 列分錄");
+        assertEquals(640, bottom + height, "框頂＝表頭 top");
+        assertTrue(bottom < 591, "底框低於最後一列 baseline 591，不切字");
+        assertFalse(content.contains("42 604 511"), "不得再出現舊底框 604");
+        assertTrue(content.contains("72 586 m 72 640 l S"),
+                "欄位直線下端應與底框齊平（586）");
+    }
+
     private static int countOccurrences(String s, String sub) {
         int count = 0;
         int idx = 0;

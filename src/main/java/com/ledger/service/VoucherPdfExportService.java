@@ -197,7 +197,9 @@ public class VoucherPdfExportService {
                 drawEntryRow(page, y, entries.get(i));
                 y -= ROW_H;
             }
-            drawTableFrame(page, top, y + ROW_H);
+            // AI 批：底框落在最後一列之下（y 為最後一列底邊）；舊寫法 y + ROW_H
+            // 使底框切過最後一列文字。
+            drawTableFrame(page, top, y);
             if (p == pageRanges.size() - 1 && !extraPage) {
                 drawTotalsAndSignatures(doc, page, y - 6, voucher,
                         preparer, preparerAt, preparerView,

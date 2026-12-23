@@ -111,15 +111,69 @@ public class VoucherService implements VoucherCommandService {
     }
 
     /**
-     * 公司名稱未設定警告文字（E2：只警告、不阻擋）。已設定回傳空；
-     * 未設定回傳供 UI 顯示的警告（建立傳票與系統分頁共用）。
+     * 公司名稱未設定警告文字（AJ 批改為強制敘述）。已設定回傳空；
+     * 未設定回傳供 UI 顯示的警告（建立傳票與系統分頁共用）：
+     * 建立草稿仍只警告並寫審計，但過帳一律拒絕（見
+     * {@link #post(Connection, long, String, String)}），須由 CHECKER
+     * 補設定後才能過帳。
      */
     public Optional<String> companyNameWarning() {
         if (getCompanyName().isBlank()) {
             return Optional.of("公司名稱尚未設定：新傳票的公司名稱快照將為空，"
-                    + "請由會計師（CHECKER）於系統設定填寫商業名稱。");
+                    + "且未設定前不得過帳；請由會計師（CHECKER）於系統設定"
+                    + "填寫商業名稱後再過帳。");
         }
         return Optional.empty();
+    }
+
+    /**
+     * 開新帳套時初始化公司名稱（AJ 批）：僅在 {@code company_name}
+     * 目前空白時寫入，已設定不覆寫（回傳 false、不寫審計）。
+     * 供帳套選擇畫面於進入新帳套後呼叫；寫入與審計
+     * （{@code COMPANY_NAME_SET}）同一交易。
+     *
+     * <p>權限：僅 MAKER／CHECKER（非 ADMIN 的會計角色）可初始化；
+     * ADMIN 僅做人員管理、AUDITOR 唯讀，皆拒絕。日後改名仍僅
+     * CHECKER（{@link #setCompanyName}），本方法不放寬改名權限。</p>
+     *
+     * @return true 表示本次寫入；false 表示已有設定、未覆寫
+     */
+    public boolean initializeCompanyNameIfBlank(String companyName, String operator) {
+        String norm = companyName == null ? "" : companyName.trim();
+        if (norm.isEmpty()) {
+            throw new BusinessException("公司名稱不可為空");
+        }
+        String normOp = SessionContext.resolveOperator(operator);
+        SessionContext.requireOperatorRole(normOp,
+                "僅記帳員（MAKER）或會計師（CHECKER）可初始化公司名稱"
+                        + "（ADMIN 僅做人員管理、AUDITOR 唯讀）",
+                OperatorRole.MAKER, OperatorRole.CHECKER);
+        try (Connection conn = DbManager.get()) {
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                String current = getMetaValue(conn, "company_name", "");
+                if (current != null && !current.isBlank()) {
+                    conn.rollback();
+                    return false;
+                }
+                setMetaValue(conn, "company_name", norm);
+                auditDao.log(conn, "COMPANY_NAME_SET", "system_meta", null, normOp,
+                        null, "company_name=" + norm + "; initialized=true");
+                conn.commit();
+                return true;
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof BusinessException be) {
+                    throw be;
+                }
+                throw new BusinessException("初始化公司名稱失敗: " + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
     }
 
     // ---- 統一編號（N1：system_meta 鍵 company_tax_id，比照公司名稱） ----
@@ -701,8 +755,10 @@ public class VoucherService implements VoucherCommandService {
         Voucher created = voucherDao.create(conn, draft, entries);
         auditDao.log(conn, "CREATE_DRAFT", "vouchers", created.id(), preparer, null, "VoucherNo: " + voucherNo);
 
-        // E2：公司名稱未設定只警告、不阻擋建立（商業名稱為記帳憑證應載明
-        // 欄位；警告寫入審計供追蹤，UI 另有提示）。
+        // E2／AJ 批：公司名稱未設定只警告、不阻擋建立（商業名稱為記帳
+        // 憑證應載明欄位；警告寫入審計供追蹤，UI 另有提示），但 AJ 批
+        // 起過帳強制拒絕（見 post），須 CHECKER 補設定後才能過帳；
+        // 本張草稿快照仍為建立當下值，不因事後補設定回填。
         if (companyNameSnapshot.isBlank()) {
             auditDao.log(conn, "COMPANY_NAME_MISSING_WARNING", "vouchers", created.id(), preparer,
                     null, "公司名稱未設定，本張傳票公司名稱快照為空；請由 CHECKER 於系統設定填寫商業名稱");
@@ -792,6 +848,19 @@ public class VoucherService implements VoucherCommandService {
                                 voucher.preparer(), normReviewer));
             }
 
+            // AJ 批公司名稱強制：system_meta.company_name 空白時拒絕過帳
+            // （商業名稱為記帳憑證應載明欄位）。落位服務層 post()，
+            // 本機 UI 與 socket 路徑（Operations 委派本方法）行為一致；
+            // 建立草稿維持只警告＋審計（createDraftInternal），不阻擋制單。
+            // 檢查對象為目前設定值，非本張草稿建立時快照：補設定後即可
+            // 過帳，快照不回填（匯出如實顯示未設定，見文件揭露）。
+            String currentCompanyName = getMetaValue(conn, "company_name", "");
+            if (currentCompanyName == null || currentCompanyName.isBlank()) {
+                throw new BusinessException(
+                        "拒絕過帳：公司名稱（商業名稱）尚未設定，記帳憑證應載明商業名稱；"
+                                + "請由會計師（CHECKER）於系統設定補填公司名稱後再過帳。");
+            }
+
             // 針對紅字沖銷傳票執行雙人審核控制（Fail-Closed）
             if (voucher.reversedId() != null) {
                 String checkInitiatorSql =
@@ -873,6 +942,14 @@ public class VoucherService implements VoucherCommandService {
                         null, "voucherDate=" + voucher.voucherDate() + "; reason=" + normExceptionReason);
             }
 
+            // AJ 批手工折舊警告（不阻擋）：借記折舊費用科目（5208 或科目
+            // 名稱含「折舊費用」，查科目表判定）且摘要非折舊調整專屬標籤
+            // （【調整】折舊費用…，每月／用量提列路徑）者，寫審計
+            // MANUAL_DEPRECIATION_WARNING 供追蹤重複提列風險，過帳照常。
+            // 處分／報廢補提、耐用年限追補等系統路徑摘要非該標籤，借記
+            // 折舊費用時亦會觸發本警告（僅審計、不阻擋，文件揭露）。
+            warnIfManualDepreciation(conn, voucher, normReviewer);
+
             voucherDao.lockAndCheckDraft(conn, voucherId);
             // K 批：審核者簽名圖檔快照——過帳當下（同一交易內）快照
             // 審核者目前簽名版本識別＋SHA-256，與狀態轉 POSTED 同一
@@ -891,6 +968,50 @@ public class VoucherService implements VoucherCommandService {
             recordSignature(conn, voucherId, normReviewer, "REVIEWER");
         } catch (SQLException e) {
             throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
+    }
+
+    /** 折舊調整專屬摘要標籤（每月／用量提列路徑，見 AdjustmentService）。 */
+    private static final String DEPRECIATION_ADJUSTMENT_LABEL = "【調整】折舊費用";
+
+    /**
+     * AJ 批：手工折舊警告審計（不阻擋過帳）。傳票任一分錄借記折舊
+     * 費用科目（科目代號 5208 或科目名稱含「折舊費用」，以科目表
+     * 現行代號／名稱判定）且摘要不以折舊調整專屬標籤
+     * {@link #DEPRECIATION_ADJUSTMENT_LABEL} 開頭時，於同一交易寫入
+     * {@code MANUAL_DEPRECIATION_WARNING} 審計（列科目代號與借記
+     * 金額分），提醒可能與登記簿每月提列重複；未登記資產的手工
+     * 分錄不在重複提列防護範圍（文件揭露維持），本警告為其追蹤手段。
+     */
+    private void warnIfManualDepreciation(Connection conn, Voucher voucher, String reviewer)
+            throws SQLException {
+        String summary = voucher.summary() == null ? "" : voucher.summary().trim();
+        if (summary.startsWith(DEPRECIATION_ADJUSTMENT_LABEL)) {
+            return;
+        }
+        StringBuilder hits = new StringBuilder();
+        for (VoucherEntry e : voucher.entries()) {
+            if (e.debitMinor() <= 0) {
+                continue;
+            }
+            Account acc = accountDao.findById(conn, e.accountId()).orElse(null);
+            if (acc == null) {
+                continue;
+            }
+            if ("5208".equals(acc.code())
+                    || (acc.name() != null && acc.name().contains("折舊費用"))) {
+                if (hits.length() > 0) {
+                    hits.append(", ");
+                }
+                hits.append(acc.code()).append(' ').append(acc.name())
+                        .append(" 借記 ").append(e.debitMinor()).append(" 分");
+            }
+        }
+        if (hits.length() > 0) {
+            auditDao.log(conn, "MANUAL_DEPRECIATION_WARNING", "vouchers", voucher.id(),
+                    reviewer, null,
+                    "手工折舊分錄（非【調整】折舊費用標籤）: " + hits
+                            + "；請確認未與固定資產每月提列重複（警告不阻擋過帳）");
         }
     }
 
@@ -1124,6 +1245,10 @@ public class VoucherService implements VoucherCommandService {
      *   <li>作廢須由 CHECKER 執行（審核權），理由必填，並寫入 VOID 審計日誌；
      *       與物理刪除草稿（deleteDraft，MAKER 執行、整列刪除）不同，作廢保留
      *       傳票列與分錄供日後查核。</li>
+     *   <li>AJ 批：作廢處分／報廢草稿時，同一交易回復資產狀態為 ACTIVE
+     *       （清除處分欄位、寫 ASSET_STATUS_RESTORED 審計）；資產狀態已被
+     *       覆蓋者不改動、寫 ASSET_STATUS_RESTORE_SKIPPED 警告人工處理。
+     *       物理刪除處分草稿（deleteDraft）不回復資產狀態（已知限制）。</li>
      * </ul>
      */
     public void voidDraft(long voucherId, String reason, String operator) {
@@ -1174,8 +1299,77 @@ public class VoucherService implements VoucherCommandService {
 
             voucherDao.markVoid(conn, voucherId, normOp);
             auditDao.log(conn, "VOID", "vouchers", voucherId, normOp, "DRAFT", "VOID; reason=" + reason.trim());
+
+            // AJ 批處分／報廢草稿作廢回復：資產於建立處分／報廢草稿時即
+            // 標記 DISPOSED／RETIRED（disposal_voucher_id 指向該草稿）；
+            // 草稿作廢時同一交易回復 ACTIVE 並清除處分欄位，資產可重新
+            // 處分／提列，寫 ASSET_STATUS_RESTORED 審計。若該傳票仍被
+            // 資產參照但狀態已非 DISPOSED／RETIRED（已被其他流程覆蓋），
+            // 不擅自改動，寫 ASSET_STATUS_RESTORE_SKIPPED 警告人工處理。
+            restoreDisposedAssetsOnVoid(conn, voucherId, normOp);
         } catch (SQLException e) {
             throw new BusinessException("資料庫操作異常: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * AJ 批：作廢處分／報廢草稿時回復資產狀態（與作廢同一交易）。
+     * 回復條件：{@code fixed_assets.disposal_voucher_id} 指向本傳票且
+     * 狀態為 DISPOSED／RETIRED；回復為 ACTIVE 並清除 disposal_date／
+     * retired_date／disposal_proceeds_minor／disposal_voucher_id。
+     * 參照存在但狀態不符者不改動、寫警告審計。fixed_assets 表不存在
+     * 的舊帳套直接略過（作廢本身不受影響）。
+     */
+    private void restoreDisposedAssetsOnVoid(Connection conn, long voucherId, String operator)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'fixed_assets'");
+             ResultSet rs = ps.executeQuery()) {
+            if (!rs.next() || rs.getLong(1) == 0) {
+                return;
+            }
+        }
+        List<String[]> referencing = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT asset_code, status FROM fixed_assets WHERE disposal_voucher_id = ?")) {
+            ps.setLong(1, voucherId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    referencing.add(new String[]{rs.getString(1), rs.getString(2)});
+                }
+            }
+        }
+        if (referencing.isEmpty()) {
+            return;
+        }
+        int restored;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE fixed_assets SET status = 'ACTIVE', disposal_date = NULL, "
+                        + "retired_date = NULL, disposal_proceeds_minor = 0, "
+                        + "disposal_voucher_id = NULL "
+                        + "WHERE disposal_voucher_id = ? AND status IN ('DISPOSED', 'RETIRED')")) {
+            ps.setLong(1, voucherId);
+            restored = ps.executeUpdate();
+        }
+        for (String[] asset : referencing) {
+            String assetCode = asset[0];
+            String status = asset[1];
+            if ("DISPOSED".equals(status) || "RETIRED".equals(status)) {
+                auditDao.log(conn, "ASSET_STATUS_RESTORED", "fixed_assets", voucherId,
+                        operator, status,
+                        "ACTIVE; asset_code=" + assetCode
+                                + "; 處分／報廢草稿作廢，資產狀態回復 ACTIVE");
+            } else {
+                auditDao.log(conn, "ASSET_STATUS_RESTORE_SKIPPED", "fixed_assets", voucherId,
+                        operator, status,
+                        "asset_code=" + assetCode + "; 狀態 " + status
+                                + " 非 DISPOSED／RETIRED（已被覆蓋），未回復，請人工確認資產狀態");
+            }
+        }
+        if (restored == 0 && referencing.stream()
+                .anyMatch(a -> "DISPOSED".equals(a[1]) || "RETIRED".equals(a[1]))) {
+            // 理論上不可達（同一交易內先查後改）；保留防禦，避免靜默不一致。
+            throw new BusinessException("資產狀態回復失敗，請人工確認固定資產登記簿");
         }
     }
 

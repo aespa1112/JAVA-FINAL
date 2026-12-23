@@ -1,8 +1,8 @@
-# 會計資料處理作業手冊（JAVA-FINAL，schema v16）
+# 會計資料處理作業手冊（JAVA-FINAL，schema v17）
 
-> 現況（2026-12-19，Q 批文件同步）：schema v16、科目表 70 筆、
-> Batches A–P 與 R、S、T 已合併，Q 批（文件同步＋固定資產 UI＋
-> tenant 測試種子清理，不升 schema）。本系統為教學／內部記帳，
+> 現況（2026-12-23，AQ 批文件同步）：schema v17、科目表 70 筆、
+> AQ 批帳冊本體銷毀（LEDGER 批次、BOOK 10 年閘門）已實作；
+> 先前批次史見 README。本系統為教學／內部記帳，
 > 整體驗收結論維持 FAIL，非對外申報合規產品；稅務匯出維持
 > `INTERNAL_ESTIMATE_ONLY`。
 
@@ -70,7 +70,7 @@
   記帳：其為唯讀、短命且位於授權判定路徑，納入會使上限已滿時的探測
   失敗改變授權判定面。
 
-## 2. 會計科目代碼對照（摘要，v16 共 70 筆）
+## 2. 會計科目代碼對照（摘要，現行共 70 筆，v16 起）
 | 代碼前綴 | 類型 | 備註 |
 |---------|------|------|
 | 1xxx | 資產 ASSET | 含 1103 零用金、1104 約當現金、1125 合約資產（v16，R 批）、1142 進項稅額、1123 備抵呆帳、1511／1512 累計折舊、1701 電腦軟體、1711 累計攤銷；流動／非流動分類見 `classification` 欄位 |
@@ -107,7 +107,11 @@
    本身、官方審核檢核與遞送不在範圍，維持 `INTERNAL_ESTIMATE_ONLY`，
    詳 §2.7。
 5. **作廢（VOID）**：僅 DRAFT 可由 CHECKER 附理由作廢，VOID 為終態、不可復原；
-   已過帳傳票一律以紅字沖銷更正，不得直接作廢。
+   已過帳傳票一律以紅字沖銷更正，不得直接作廢。作廢處分／報廢草稿時
+   同交易回復資產 ACTIVE 並清除處分欄位（AJ 批，審計
+   `ASSET_STATUS_RESTORED`；狀態已被覆蓋者不改動、審計
+   `ASSET_STATUS_RESTORE_SKIPPED` 警告人工處理；物理刪除處分草稿
+   不回復，為已知限制）。
 6. **期初餘額**：MAKER 建 `[OPENING BALANCE]` 草稿，另一位 CHECKER 過帳；
    同一日重複匯入、借貸不平衡皆拒絕。
 
@@ -122,7 +126,7 @@
   折舊費用科目）。系統設定分頁有固定資產取得／處分／報廢入口
   （Q 批，金額以元輸入轉分、建立草稿並同步登記／更新主檔，僅 MAKER
   制單由服務層強制；處分／報廢建立草稿即標記 DISPOSED／RETIRED，
-  草稿作廢不回復狀態），折舊區塊後另有固定資產清單唯讀檢視
+  草稿作廢回復 ACTIVE，AJ 批），折舊區塊後另有固定資產清單唯讀檢視
   （`FixedAssetService.listAssets`，可依 ACTIVE／DISPOSED／RETIRED 篩選；
   列編號、名稱、資產科目、成本、殘值、耐用年限、起始日、狀態、現行折舊方法，
   用量型另列主檔預估總量），清單本身不新增、不修改資產。取得時可登記估計殘值（預設 0，須 0 ≤ 殘值 < 成本）；
@@ -133,7 +137,11 @@
   `AdjustmentService.assertNoDuplicateMonthlyDepreciation` 再檢查一次，補上先建兩張
   草稿再逐張過帳的缺口；未登記資產的通用調整路徑不受此限，其上限仍由提足檢查控管）。
   作廢或已被已過帳紅字沖銷沖銷的原分錄不計入，故不阻擋同月重提；耐用年限追補／迴轉
-  分錄不受重複提列檢查影響。已提列累計數（`accumulatedDepreciationPosted`）以摘要完整
+  分錄不受重複提列檢查影響。手工借記折舊費用（5208 或名稱含「折舊費用」）
+  且摘要非「【調整】折舊費用」標籤者，過帳寫 `MANUAL_DEPRECIATION_WARNING`
+  審計不阻擋（AJ 批；處分補提／追補亦觸發，僅審計）；未登記資產手工
+  分錄仍不在重複提列防護範圍（揭露維持）。公司名稱未設定（`company_name`
+  空白）一律拒絕過帳（AJ 批，服務層強制，CHECKER 補設定後可過）。已提列累計數（`accumulatedDepreciationPosted`）以摘要完整
   分隔標籤「（資產編號：FA-001）」／「資產編號：FA-001，」比對並跳脫 LIKE 萬用字元，
   前綴相同的編號（如 FA-001／FA-0010）不互相誤計；已被已過帳紅字沖銷沖銷的原分錄不計入。
   處分／報廢按理論帳面價值衡量損益
@@ -233,14 +241,14 @@
   為不同 CHECKER、執行前自動備份、銷毀證明），單人核准刪除路徑已封堵；
   銷毀後附件紀錄列標記已銷毀保留備查，審計軌跡完整。
 
-## 9. 升級（schema v4 → … → v16）
+## 9. 升級（schema v4 → … → v17）
 
-- 新建帳套由 `schema.sql` 直接建立 v16 結構（70 筆科目、classification、
+- 新建帳套由 `schema.sql` 直接建立 v17 結構（70 筆科目、classification、
   fixed_assets、audit_log 雜湊欄位、retention_closing、期間一致性觸發器等）。
-- 舊帳套開啟時由 `DbManager` 依序在交易內逐版升級至 v16
-  （`migrateToV4` … `migrateToV16`，冪等；升級失敗整筆回滾、
+- 舊帳套開啟時由 `DbManager` 依序在交易內逐版升級至 v17
+  （`migrateToV4` … `migrateToV17`，冪等；升級失敗整筆回滾、
   版本號不前進；遷移後執行 `verifyAndRepairSchemaIntegrity`）。
-  高於 v16 的資料庫拒絕開啟。各版要點：
+  高於 v17 的資料庫拒絕開啟。各版要點：
   - v4：audit_log 雜湊欄位、attachment／destruction_log 欄位、
     classification＋fixed_assets、新增科目（INSERT OR IGNORE）。
   - v5：`fixed_assets` 處分／報廢欄位，status 含 RETIRED。
@@ -260,9 +268,12 @@
   - v15（L 批）：附註結構化欄位、扣繳率版本種子、簽名銷毀政策欄位。
   - v16（R 批）：1125 合約資產／2135 合約負債（科目表 68 → 70 筆）、
     商業會計處理準則 2026-07-03 修正登記為 v2（標籤不驅動程式邏輯）。
-- M、N、O、P、S、T、Q 批皆不升 schema（維持 v16）；Q 批 tenant 種子
+  - v17（AQ 批）：destruction_batches.batch_type 擴充 LEDGER、
+    destruction_batch_items.item_type 擴充 VOUCHER（表重建，既有列
+    保留）、未結 VOUCHER 項目唯一索引；帳冊本體銷毀（BOOK 10 年）。
+- M、N、O、P、S、T、Q 批皆不升 schema（當時維持 v16）；Q 批 tenant 種子
   清理屬獨立系統庫 `tenant_auth.db`，不在帳套 schema 版本管轄內。
 - 遷移檔備查：`src/main/resources/sql/MIGRATION-v4-*.sql`（三檔合併為
-  單一 v4）與 `MIGRATION-v5-*.sql` … `MIGRATION-v16-contract-accounts.sql`
+  單一 v4）與 `MIGRATION-v5-*.sql` … `MIGRATION-v17-ledger-destruction.sql`
   （各版 Java 遷移的 SQL 對等檔）；根目錄 `MIGRATION-v4-tax-chart.sql`
   為早期備查檔。

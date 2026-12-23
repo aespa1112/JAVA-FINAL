@@ -37,9 +37,10 @@ import java.util.logging.Logger;
  *
  * <p>法源（僅引用已驗證條文）：商業會計法第 38 條 — 會計憑證保存
  * 5 年、會計帳簿及財務報表保存 10 年，自年度決算程序辦理終了之日
- * 起算，未了結事項除外。本服務銷毀範圍僅原始憑證附件檔案與另行
- * 保管索引對應關係（憑證類，5 年）；傳票列與分錄列（帳冊本體）
- * 保留不動，試算表與報表歷史不受影響。</p>
+ * 起算，未了結事項除外。RETENTION 批次銷毀範圍僅原始憑證附件檔案
+ * 與另行保管索引對應關係（憑證類，5 年），傳票列與分錄列保留不動；
+ * AQ 批 LEDGER 批次（schema v17）另依帳簿 10 年閘門銷毀帳冊本體
+ * （某年度傳票／分錄列刪除，見下）。</p>
  *
  * <p>流程（雙人核准狀態機）：</p>
  * <ol>
@@ -75,16 +76,16 @@ import java.util.logging.Logger;
  * 審計，執行人不得為申請人（L6）一併適用。被任一傳票快照引用
  * （制單／審核 snapshot id，含 DRAFT／POSTED／VOID——草稿日後過帳
  * 即成已過帳引用，故一併阻擋）的簽名版本不得銷毀，申請／核准／
- * 執行三時點皆檢查並明示引用傳票數；傳票列本不銷毀，故被引用
- * 版本實務上長期保留，保留至引用傳票本身依保存規則處理（本系統
- * 不銷毀傳票列）。未被引用者不受憑證保存年限屆滿閘門約束（簽名
+ * 執行三時點皆檢查並明示引用傳票數；被引用版本保留至引用傳票
+ * 本身依保存規則處理（AQ 帳冊銷毀刪除引用傳票後，引用消失、
+ * 版本始可申請銷毀）。未被引用者不受憑證保存年限屆滿閘門約束（簽名
  * 無傳票年度、非原始憑證），但雙人流程與證明不減。現行版本可
  * 銷毀（離職使用者清理），銷毀後該使用者視為未設定簽名、不回退
  * 舊版，UI 明示警告。使用者離職／停用不自動刪除簽名，無自動
  * 刪除路徑。簽名為內部簽核圖檔，不是政府 CA 電子簽章。</p>
  *
  * <p><b>銷毀前備份保存政策（O 批＋P 批 P1／P2，不升 schema）</b>：
- * 執行前備份（只含資料庫 VACUUM INTO 快照，不含附件／簽名圖檔
+ * 執行前備份（AP 批起 ZIP bundle 含資料庫快照與附件／簽名圖檔
  * 本身）於記錄批次備份路徑的同一交易內在 {@code system_meta}
  * 標記與批次的關聯（備份時間、執行時間、清理依據），執行完成
  * 回填執行時間；標記者豁免排程份數修剪。已執行者自銷毀執行、
@@ -98,6 +99,29 @@ import java.util.logging.Logger;
  * （{@link #deletePreDestructionBackupsEarly}，於銷毀鎖內執行）。
  * 刪除事實記於標記紀錄與審計，銷毀證明不可變、不因備份刪除而
  * 改動。政策細節見 {@link BackupService}。</p>
+ *
+ * <p><b>帳冊本體銷毀（AQ 批，schema v17）</b>：獨立 LEDGER 批次
+ * （batch_type=LEDGER、item_type=VOUCHER 逐張快照傳票編號／日期／
+ * 傳票＋分錄＋簽核列 SHA-256，voucher_id 留 NULL 免外鍵阻擋刪除），
+ * 共用雙人狀態機（申請≠核准、執行人≠申請人 L6、執行前 AP bundle
+ * 加密備份含附件／簽名圖檔、不可變證明、審計）。閘門改帳簿 BOOK
+ * 10 年：未屆期、未登記實際決算完成日、未了結一律拒絕並寫
+ * DESTROY_DENIED（申請／核准／執行三時點重驗，清單快照變動亦
+ * 拒絕）。前置條件：該年度附件須先經 RETENTION 批次全數銷毀、
+ * 保管索引不得仍為 ACTIVE，否則拒絕並指引先行處理（不讓附件檔案
+ * 因傳票 CASCADE 刪列而成孤兒檔）。執行於<b>單一交易</b>內受控
+ * 停用（DROP）傳票／分錄保護 trigger（trg_voucher_no_delete、
+ * trg_voucher_no_update、trg_entry_no_delete_on_posted，及處置
+ * 折舊用量連結時之 trg_dep_usage_immutable_update），逐表處置
+ * 外鍵參照（見 executeLedgerItems 說明），刪除該年度分錄與傳票
+ * 後以原定義重建 trigger、foreign_key_check 通過才提交；任一
+ * 失敗整筆回滾（trigger 與資料回復、批次維持 APPROVED、不寫
+ * 證明），一般路徑保護不變。銷毀後該年度試算表／財務報表／總
+ * 分類帳不可再產，附註勾稽與稅務匯出該年度資料不可再組裝，比較
+ * 期上期欄位為空；僅保留不可變銷毀證明、審計鏈（audit_log 不刪）
+ * 與銷毀前備份保存期間（O／P 政策）內的回復窗口，不假裝可回復。
+ * 附註（report_notes）與期間／決算登記列保留為歷史紀錄，不構成
+ * 可再產之報表。電子簽章維持擱置，簽名為內部簽核圖檔。</p>
  *
  * <p>檔案覆寫刪除降低殘留可讀性，但 SSD 磨損均衡與檔案系統日誌使
  * 覆寫不保證物理抹除（文件已披露）。外部未了結事項（訴訟、稅務
@@ -116,6 +140,8 @@ public class DestructionExecutionService {
     public static final String BATCH_TYPE_RETENTION = "RETENTION";
     /** 批次類型：未被傳票引用之簽名版本銷毀（L5，fiscal_year 固定 0）。 */
     public static final String BATCH_TYPE_SIGNATURE = "SIGNATURE";
+    /** 批次類型：帳冊本體銷毀（AQ，BOOK 10 年，fiscal_year 為會計年度）。 */
+    public static final String BATCH_TYPE_LEDGER = "LEDGER";
 
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -124,7 +150,7 @@ public class DestructionExecutionService {
     private static final Object DESTRUCTION_LOCK = new Object();
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    /** 銷毀批次一列（batchType RETENTION／SIGNATURE；SIGNATURE 批次 fiscalYear=0）。 */
+    /** 銷毀批次一列（batchType RETENTION／SIGNATURE／LEDGER；SIGNATURE 批次 fiscalYear=0）。 */
     public record DestructionBatch(String id, String batchType, int fiscalYear, String reason,
                                    String requestedBy, String requestedAt, String status,
                                    String approvedBy, String approvedAt,
@@ -132,6 +158,10 @@ public class DestructionExecutionService {
                                    String backupPath, String backupSha256) {
         public boolean isSignatureBatch() {
             return BATCH_TYPE_SIGNATURE.equals(batchType);
+        }
+
+        public boolean isLedgerBatch() {
+            return BATCH_TYPE_LEDGER.equals(batchType);
         }
     }
 
@@ -182,11 +212,17 @@ public class DestructionExecutionService {
         retentionService.ensureTables(conn);
         // L5：已升 v15 未跑區段 3 的帳套於服務入口冪等補齊結構。
         DbManager.ensureSignatureDestructionSchema(conn);
+        // AQ：版本號已是 v17 但 CHECK 未擴充 LEDGER／VOUCHER 的部分
+        // 升級帳套於服務入口冪等補齊（已是 v17 結構時僅唯讀檢查）。
+        DbManager.migrateToV17(conn);
     }
 
-    /** DESTROY_DENIED 審計的 dataType（簽名批次為 SIGNATURE，其餘 VOUCHER）。 */
+    /** DESTROY_DENIED 審計的 dataType（SIGNATURE／BOOK／VOUCHER）。 */
     private static String deniedDataType(DestructionBatch batch) {
-        return batch.isSignatureBatch() ? "SIGNATURE" : "VOUCHER";
+        if (batch.isSignatureBatch()) {
+            return "SIGNATURE";
+        }
+        return batch.isLedgerBatch() ? "BOOK" : "VOUCHER";
     }
 
     private static String requireChecker(String operator, String action) {
@@ -375,6 +411,306 @@ public class DestructionExecutionService {
             } catch (SQLException e) {
                 throw new BusinessException("提出銷毀申請失敗: " + e.getMessage(), e);
             }
+        }
+    }
+
+    // ---------- 帳冊本體銷毀申請（AQ） ----------
+
+    /**
+     * 預覽某年度帳冊本體銷毀清單（申請前呈現）：先驗證 BOOK 10 年
+     * 閘門與前置條件（附件已全數銷毀、保管非 ACTIVE），再列出該
+     * 年度 POSTED／VOID 傳票快照（編號、日期、快照雜湊）。僅 CHECKER。
+     * 銷毀後該年度報表不可再產，UI 須明示警告。
+     */
+    public List<DestructionItem> previewLedgerDestructionScope(int fiscalYear, String operator) {
+        String norm = requireChecker(operator, "預覽帳冊銷毀清單");
+        synchronized (DESTRUCTION_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+                try {
+                    retentionService.requireLedgerDestructionGateForYear(
+                            conn, fiscalYear, LocalDate.now());
+                    assertLedgerPrerequisites(conn, fiscalYear);
+                } catch (BusinessException e) {
+                    retentionService.logDestructionDenied("BOOK",
+                            "fiscalYear:" + fiscalYear, norm, e.getMessage());
+                    throw e;
+                }
+                return loadLedgerScope(conn, fiscalYear);
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("預覽帳冊銷毀清單失敗: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * 提出帳冊本體銷毀申請（CHECKER，AQ）：驗證 BOOK 10 年閘門與
+     * 前置條件、快照該年度傳票清單、建立 LEDGER REQUESTED 批次。
+     * 清單為空或傳票已在其他未結批次中即拒絕並寫 DESTROY_DENIED。
+     */
+    public DestructionBatch requestLedgerDestruction(int fiscalYear, String reason,
+                                                     String operator) {
+        String norm = requireChecker(operator, "申請帳冊銷毀");
+        if (reason == null || reason.isBlank()) {
+            throw new BusinessException("帳冊銷毀申請必須填寫原因");
+        }
+        synchronized (DESTRUCTION_LOCK) {
+            try (Connection conn = DbManager.get()) {
+                ensureTables(conn);
+                boolean originAutoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                try {
+                    retentionService.requireLedgerDestructionGateForYear(
+                            conn, fiscalYear, LocalDate.now());
+                    assertLedgerPrerequisites(conn, fiscalYear);
+                    List<DestructionItem> scope = loadLedgerScope(conn, fiscalYear);
+                    if (scope.isEmpty()) {
+                        throw new BusinessException("會計年度 " + fiscalYear
+                                + " 無可銷毀之帳冊傳票（清單為空），不建立銷毀批次");
+                    }
+                    assertNoOpenOverlap(conn, scope);
+                    String batchId = newBatchId(conn, "DST-LEDGER-" + fiscalYear + "-");
+                    String requestedAt = now();
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "INSERT INTO destruction_batches (id, batch_type, fiscal_year, reason, "
+                            + "requested_by, requested_at, status) VALUES (?,?,?,?,?,?,?)")) {
+                        ps.setString(1, batchId);
+                        ps.setString(2, BATCH_TYPE_LEDGER);
+                        ps.setInt(3, fiscalYear);
+                        ps.setString(4, reason.trim());
+                        ps.setString(5, norm);
+                        ps.setString(6, requestedAt);
+                        ps.setString(7, STATUS_REQUESTED);
+                        ps.executeUpdate();
+                    }
+                    for (DestructionItem item : scope) {
+                        insertItem(conn, batchId, item);
+                    }
+                    auditDao.log(conn, "DESTROY_REQUEST", "destruction_batches", null, norm,
+                            null, "batchId=" + batchId + "; batchType=" + BATCH_TYPE_LEDGER
+                                    + "; fiscalYear=" + fiscalYear
+                                    + "; items=" + scope.size()
+                                    + "; basis=BOOK_10Y; closingBasis=REGISTERED"
+                                    + "; reason=" + reason.trim());
+                    conn.commit();
+                    return getBatch(conn, batchId);
+                } catch (Exception e) {
+                    conn.rollback();
+                    if (e instanceof BusinessException be) {
+                        retentionService.logDestructionDenied("BOOK",
+                                "fiscalYear:" + fiscalYear, norm, be.getMessage());
+                        throw be;
+                    }
+                    throw new BusinessException("提出帳冊銷毀申請失敗: " + e.getMessage(), e);
+                } finally {
+                    conn.setAutoCommit(originAutoCommit);
+                }
+            } catch (BusinessException e) {
+                throw e;
+            } catch (SQLException e) {
+                throw new BusinessException("提出帳冊銷毀申請失敗: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * 帳冊銷毀前置條件（申請／核准／執行三時點共用）：該年度傳票的
+     * 附件須先經 RETENTION 雙人批次全數銷毀（status=DESTROYED），
+     * 且連結該年度傳票／附件的保管索引不得仍為 ACTIVE。否則拒絕並
+     * 指引先行處理，避免傳票刪除時附件列 CASCADE 消失而檔案成孤兒、
+     * 或有效保管對應關係被默默切斷。
+     */
+    private void assertLedgerPrerequisites(Connection conn, int fiscalYear) throws SQLException {
+        int undestroyedAttachments = countQuery(conn,
+                "SELECT COUNT(*) FROM voucher_attachments a JOIN vouchers v ON v.id = a.voucher_id "
+                        + "WHERE substr(v.voucher_date, 1, 4) = ? AND a.status <> 'DESTROYED'",
+                String.valueOf(fiscalYear));
+        if (undestroyedAttachments > 0) {
+            throw new BusinessException("會計年度 " + fiscalYear + " 尚有 "
+                    + undestroyedAttachments + " 筆未銷毀附件，拒絕帳冊銷毀；"
+                    + "請先經附件／保管雙人銷毀批次（憑證 5 年）銷毀後再申請帳冊銷毀");
+        }
+        int activeCustody = countQuery(conn,
+                "SELECT COUNT(*) FROM custody_records c "
+                        + "LEFT JOIN vouchers v ON v.id = c.voucher_id "
+                        + "LEFT JOIN voucher_attachments a ON a.id = c.attachment_id "
+                        + "LEFT JOIN vouchers av ON av.id = a.voucher_id "
+                        + "WHERE c.status = 'ACTIVE' AND ("
+                        + "substr(v.voucher_date, 1, 4) = ? OR substr(av.voucher_date, 1, 4) = ?)",
+                String.valueOf(fiscalYear), String.valueOf(fiscalYear));
+        if (activeCustody > 0) {
+            throw new BusinessException("會計年度 " + fiscalYear + " 尚有 "
+                    + activeCustody + " 筆有效（ACTIVE）保管索引，拒絕帳冊銷毀；"
+                    + "請先經附件／保管雙人銷毀批次處理後再申請帳冊銷毀");
+        }
+    }
+
+    private static int countQuery(Connection conn, String sql, String... params)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) {
+                ps.setString(i + 1, params[i]);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+    }
+
+    /**
+     * 載入年度帳冊範圍：該年度 POSTED／VOID 傳票逐張快照（DRAFT
+     * 屬未了結，閘門已拒絕）。item_key='V:&lt;傳票id&gt;'、file_name=
+     * 傳票編號、sha256_hex=傳票全欄位＋分錄＋簽核列快照雜湊；
+     * voucher_id 留 NULL（外鍵會阻擋傳票刪除，識別由 item_key 與
+     * 證明明細承載）。
+     */
+    private List<DestructionItem> loadLedgerScope(Connection conn, int fiscalYear)
+            throws SQLException {
+        List<DestructionItem> items = new ArrayList<>();
+        List<Long> voucherIds = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id, voucher_no, voucher_date FROM vouchers "
+                        + "WHERE substr(voucher_date, 1, 4) = ? "
+                        + "AND status IN ('POSTED', 'VOID') ORDER BY id")) {
+            ps.setString(1, String.valueOf(fiscalYear));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    voucherIds.add(rs.getLong("id"));
+                    items.add(new DestructionItem(0, null, "V:" + rs.getLong("id"), "VOUCHER",
+                            null, null, null, rs.getString("voucher_date"), null,
+                            rs.getString("voucher_no"), null, null,
+                            "PENDING", null, null, null, null, null));
+                }
+            }
+        }
+        List<DestructionItem> withHash = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            DestructionItem item = items.get(i);
+            withHash.add(new DestructionItem(0, null, item.itemKey(), "VOUCHER",
+                    null, null, null, item.voucherDate(), null, item.fileName(), null,
+                    voucherSnapshotHash(conn, voucherIds.get(i)),
+                    "PENDING", null, null, null, null, null));
+        }
+        return withHash;
+    }
+
+    /**
+     * 傳票快照雜湊：傳票全欄位（依欄名排序，含 closing_year 等執行期
+     * 欄位）＋分錄（line_no 序，金額為 minor units）＋簽核列
+     * （voucher_signatures）之 canonical 字串 SHA-256。申請快照與
+     * 核准／執行重算比對，傳票內容任何變動即清單變動拒絕。
+     */
+    private String voucherSnapshotHash(Connection conn, long voucherId) throws SQLException {
+        StringBuilder canonical = new StringBuilder();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT * FROM vouchers WHERE id = ?")) {
+            ps.setLong(1, voucherId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new BusinessException("傳票不存在（ID: " + voucherId + "）");
+                }
+                var meta = rs.getMetaData();
+                Map<String, String> fields = new java.util.TreeMap<>();
+                for (int i = 1; i <= meta.getColumnCount(); i++) {
+                    Object value = rs.getObject(i);
+                    fields.put(meta.getColumnName(i), value == null ? "" : value.toString());
+                }
+                fields.forEach((k, v) -> canonical.append(k).append('=').append(v).append('|'));
+            }
+        }
+        canonical.append("#entries");
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT line_no, account_id, memo, debit_minor, credit_minor "
+                        + "FROM voucher_entries WHERE voucher_id = ? ORDER BY line_no, id")) {
+            ps.setLong(1, voucherId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    canonical.append('|').append(rs.getInt(1)).append(',')
+                            .append(rs.getLong(2)).append(',')
+                            .append(rs.getString(3) == null ? "" : rs.getString(3)).append(',')
+                            .append(rs.getLong(4)).append(',').append(rs.getLong(5));
+                }
+            }
+        }
+        if (tableExists(conn, "voucher_signatures")) {
+            canonical.append("#signatures");
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT signer_name, role, signed_at FROM voucher_signatures "
+                            + "WHERE voucher_id = ? ORDER BY role, id")) {
+                ps.setLong(1, voucherId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        canonical.append('|').append(rs.getString(1)).append(',')
+                                .append(rs.getString(2)).append(',').append(rs.getString(3));
+                    }
+                }
+            }
+        }
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new SQLException("傳票快照雜湊計算失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static boolean tableExists(Connection conn, String table) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private static boolean columnExists(Connection conn, String table, String column)
+            throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                if (column.equalsIgnoreCase(rs.getString("name"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 帳冊清單未變動檢查（核准／執行時點）：BOOK 閘門與前置條件由
+     * 呼叫端先驗；本方法比對目前年度傳票集合與快照雜湊須與批次未
+     * 銷毀項目一致，申請後新增傳票或內容變動即拒絕，須取消重申請。
+     */
+    private void assertLedgerScopeUnchanged(Connection conn, DestructionBatch batch)
+            throws SQLException {
+        Map<String, String> current = new LinkedHashMap<>();
+        for (DestructionItem item : loadLedgerScope(conn, batch.fiscalYear())) {
+            current.put(item.itemKey(), item.sha256Hex());
+        }
+        Map<String, String> open = new LinkedHashMap<>();
+        for (DestructionItem item : listItems(conn, batch.id())) {
+            if ("PENDING".equals(item.status()) || "FAILED".equals(item.status())) {
+                open.put(item.itemKey(), item.sha256Hex());
+            }
+        }
+        if (!current.equals(open)) {
+            Set<String> added = new TreeSet<>(current.keySet());
+            added.removeAll(open.keySet());
+            Set<String> removed = new TreeSet<>(open.keySet());
+            removed.removeAll(current.keySet());
+            Set<String> changed = new TreeSet<>();
+            for (String key : current.keySet()) {
+                if (open.containsKey(key) && !current.get(key).equals(open.get(key))) {
+                    changed.add(key);
+                }
+            }
+            throw new BusinessException("帳冊銷毀清單已變動，拒絕繼續：批次 [" + batch.id()
+                    + "] 申請後新增傳票 " + added + "、消失傳票 " + removed
+                    + "、內容變動傳票 " + changed
+                    + "；請取消本批次後重新申請，確保核准清單與實際銷毀一致");
         }
     }
 
@@ -595,7 +931,7 @@ public class DestructionExecutionService {
                     + "（ID: " + row.id() + "）被 " + refs.total() + " 張傳票快照引用"
                     + "（已過帳／作廢 " + refs.postedOrVoid() + " 張、草稿 " + refs.draft()
                     + " 張），不得銷毀；被引用版本保留至引用傳票本身依保存規則處理"
-                    + "（傳票列本不銷毀，實務上長期保留）");
+                    + "（AQ 帳冊銷毀刪除引用傳票後引用消失，始可申請）");
         }
     }
 
@@ -691,6 +1027,23 @@ public class DestructionExecutionService {
 
     private void assertNoOpenOverlap(Connection conn, List<DestructionItem> scope) throws SQLException {
         for (DestructionItem item : scope) {
+            // AQ VOUCHER 項目 voucher_id 留 NULL，未結重複以 item_key 判定。
+            if ("VOUCHER".equals(item.itemType())) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT batch_id FROM destruction_batch_items WHERE item_key = ? "
+                                + "AND item_type = 'VOUCHER' "
+                                + "AND status IN ('PENDING', 'FAILED')")) {
+                    ps.setString(1, item.itemKey());
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            throw new BusinessException("銷毀項目 " + item.itemKey()
+                                    + " 已在未結銷毀批次 [" + rs.getString(1)
+                                    + "] 中，禁止重複申請；請先完成或取消該批次");
+                        }
+                    }
+                }
+                continue;
+            }
             String column = switch (item.itemType()) {
                 case "ATTACHMENT" -> "attachment_id";
                 case "SIGNATURE" -> "signature_id";
@@ -746,6 +1099,12 @@ public class DestructionExecutionService {
                         // L5：簽名批次不受憑證保存年限閘門約束，改重驗
                         // 未引用／未銷毀／快照未變動。
                         assertSignatureItemsStillEligible(conn, batch);
+                    } else if (batch.isLedgerBatch()) {
+                        // AQ：BOOK 10 年閘門＋前置條件＋傳票快照重驗。
+                        retentionService.requireLedgerDestructionGateForYear(
+                                conn, batch.fiscalYear(), LocalDate.now());
+                        assertLedgerPrerequisites(conn, batch.fiscalYear());
+                        assertLedgerScopeUnchanged(conn, batch);
                     } else {
                         retentionService.requireDestructionGateForYear(
                                 conn, batch.fiscalYear(), LocalDate.now());
@@ -771,7 +1130,9 @@ public class DestructionExecutionService {
                                     + "; approvedBy=" + norm
                                     + (batch.isSignatureBatch()
                                             ? "; basis=SIGNATURE_UNREFERENCED_POLICY"
-                                            : "; closingBasis=REGISTERED"));
+                                            : batch.isLedgerBatch()
+                                                    ? "; basis=BOOK_10Y; closingBasis=REGISTERED"
+                                                    : "; closingBasis=REGISTERED"));
                     conn.commit();
                     return getBatch(conn, batchId);
                 } catch (Exception e) {
@@ -944,13 +1305,7 @@ public class DestructionExecutionService {
                             + batch.status() + "，僅 APPROVED／PARTIALLY_EXECUTED 批次可執行");
                 }
                 try {
-                    if (batch.isSignatureBatch()) {
-                        assertSignatureItemsStillEligible(conn, batch);
-                    } else {
-                        retentionService.requireDestructionGateForYear(
-                                conn, batch.fiscalYear(), LocalDate.now());
-                        assertScopeUnchanged(conn, batch);
-                    }
+                    assertBatchStillEligible(conn, batch);
                 } catch (BusinessException e) {
                     retentionService.logDestructionDenied(deniedDataType(batch),
                             "batchId=" + batchId, norm, e.getMessage());
@@ -1016,13 +1371,7 @@ public class DestructionExecutionService {
                 // 備份後再次驗證閘門與清單（備份期間條件變化仍須擋下）
                 DestructionBatch refreshed = getBatch(conn, batchId);
                 try {
-                    if (refreshed.isSignatureBatch()) {
-                        assertSignatureItemsStillEligible(conn, refreshed);
-                    } else {
-                        retentionService.requireDestructionGateForYear(
-                                conn, refreshed.fiscalYear(), LocalDate.now());
-                        assertScopeUnchanged(conn, refreshed);
-                    }
+                    assertBatchStillEligible(conn, refreshed);
                 } catch (BusinessException e) {
                     retentionService.logDestructionDenied(deniedDataType(refreshed),
                             "batchId=" + batchId, norm, e.getMessage());
@@ -1058,8 +1407,28 @@ public class DestructionExecutionService {
         }
     }
 
+    /** 執行時點批次重驗（依批次類型分派閘門與清單檢查）。 */
+    private void assertBatchStillEligible(Connection conn, DestructionBatch batch)
+            throws SQLException {
+        if (batch.isSignatureBatch()) {
+            assertSignatureItemsStillEligible(conn, batch);
+        } else if (batch.isLedgerBatch()) {
+            retentionService.requireLedgerDestructionGateForYear(
+                    conn, batch.fiscalYear(), LocalDate.now());
+            assertLedgerPrerequisites(conn, batch.fiscalYear());
+            assertLedgerScopeUnchanged(conn, batch);
+        } else {
+            retentionService.requireDestructionGateForYear(
+                    conn, batch.fiscalYear(), LocalDate.now());
+            assertScopeUnchanged(conn, batch);
+        }
+    }
+
     private ExecutionResult executeItems(DestructionBatch batch, String norm,
                                          Path backupPath, String backupSha) {
+        if (batch.isLedgerBatch()) {
+            return executeLedgerItems(batch, norm, backupPath, backupSha);
+        }
         List<DestructionItem> openItems;
         try (Connection conn = DbManager.get()) {
             ensureTables(conn);
@@ -1164,6 +1533,306 @@ public class DestructionExecutionService {
             throw e;
         } catch (SQLException e) {
             throw new BusinessException("寫入銷毀結果／證明失敗: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 執行帳冊本體銷毀（AQ）：<b>單一交易</b>內完成，任一失敗整筆
+     * 回滾（批次維持 APPROVED、不寫證明、備份標記 EXECUTION_ABORTED
+     * 納入 O／P 到期清理），不產生 PARTIALLY_EXECUTED 半套帳冊。
+     *
+     * <p>受控 trigger 處置：先確認核心保護 trigger 存在（缺失即
+     * fail-closed 拒絕，不在保護已遭移除的帳套上執行），擷取原定義
+     * 後 DROP trg_voucher_no_delete／trg_voucher_no_update／
+     * trg_entry_no_delete_on_posted（及處置折舊用量連結所需之
+     * trg_dep_usage_immutable_update，如存在），刪除後以原定義重建
+     * 並 foreign_key_check，全部在同一交易；回滾即回復 trigger 與
+     * 資料，一般路徑保護不變。FTS 同步 trigger 不停用（刪除同步
+     * 清除全文索引）。</p>
+     *
+     * <p>外鍵參照逐表處置（處置筆數寫入證明明細與審計）：</p>
+     * <ul>
+     *   <li>voucher_entries：隨傳票刪除（先刪分錄列，筆數入證明）。</li>
+     *   <li>voucher_attachments：前置條件已保證全數 DESTROYED；
+     *       紀錄列隨傳票 ON DELETE CASCADE 刪除（檔案已於 RETENTION
+     *       批次覆寫刪除，RETENTION 證明明細保留識別與雜湊）。</li>
+     *   <li>custody_records（DESTROYED／VOID 歷史列）：voucher_id／
+     *       attachment_id 置 NULL，保管編號等歷史欄位保留。</li>
+     *   <li>destruction_batch_items（舊 RETENTION 項目）：voucher_id／
+     *       attachment_id 置 NULL，item_key／保管編號／雜湊快照保留，
+     *       證明明細另有原識別。</li>
+     *   <li>voucher_signatures（傳票簽核列）：隨傳票刪除（屬帳冊
+     *       本體；快照雜湊已含簽核列）。</li>
+     *   <li>fixed_assets.disposal_voucher_id、depreciation_usage_history
+     *       .voucher_id、year_end_closings.voucher_id／reverse_voucher_id：
+     *       置 NULL，資產／用量／年結歷史列保留。</li>
+     *   <li>vouchers.reversed_id（存續傳票指向被銷毀傳票）：置 NULL，
+     *       存續傳票本身不動（其摘要／審計仍可查沖銷事實）。</li>
+     *   <li>audit_log、destruction_log、destruction_certificates、
+     *       retention_closing、fiscal_periods、report_notes：不刪，
+     *       保留證明與審計摘要（報表不可再產，附註列不構成報表）。</li>
+     * </ul>
+     */
+    private ExecutionResult executeLedgerItems(DestructionBatch batch, String norm,
+                                               Path backupPath, String backupSha) {
+        try (Connection conn = DbManager.get()) {
+            ensureTables(conn);
+            boolean originAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try {
+                // 交易內再驗（與備份後重驗同條件，原子性內完成）。
+                assertBatchStillEligible(conn, batch);
+                List<DestructionItem> openItems = listItems(conn, batch.id()).stream()
+                        .filter(i -> "PENDING".equals(i.status())
+                                || "FAILED".equals(i.status()))
+                        .toList();
+                if (openItems.isEmpty()) {
+                    throw new BusinessException("帳冊銷毀批次 [" + batch.id()
+                            + "] 無未銷毀項目，拒絕執行");
+                }
+                List<Long> voucherIds = new ArrayList<>();
+                for (DestructionItem item : openItems) {
+                    voucherIds.add(Long.parseLong(item.itemKey().substring(2)));
+                }
+                String inList = voucherIds.stream().map(String::valueOf)
+                        .collect(java.util.stream.Collectors.joining(","));
+
+                // 核心保護 trigger 必須存在，擷取原定義後受控停用。
+                Map<String, String> droppedTriggers = new LinkedHashMap<>();
+                for (String trigger : List.of("trg_voucher_no_delete",
+                        "trg_voucher_no_update", "trg_entry_no_delete_on_posted")) {
+                    String sql = triggerSql(conn, trigger);
+                    if (sql == null) {
+                        throw new BusinessException("傳票保護 trigger " + trigger
+                                + " 不存在，帳套完整性異常，拒絕帳冊銷毀");
+                    }
+                    droppedTriggers.put(trigger, sql);
+                }
+                String depUsageTrigger = triggerSql(conn, "trg_dep_usage_immutable_update");
+                if (depUsageTrigger != null) {
+                    droppedTriggers.put("trg_dep_usage_immutable_update", depUsageTrigger);
+                }
+                try (Statement st = conn.createStatement()) {
+                    for (String trigger : droppedTriggers.keySet()) {
+                        st.execute("DROP TRIGGER IF EXISTS " + trigger);
+                    }
+                }
+
+                Map<String, Integer> disposition = new LinkedHashMap<>();
+                disposition.put("custodyLinksNulled", executeUpdate(conn,
+                        "UPDATE custody_records SET voucher_id = NULL, attachment_id = NULL "
+                                + "WHERE voucher_id IN (" + inList + ") OR attachment_id IN "
+                                + "(SELECT id FROM voucher_attachments WHERE voucher_id IN ("
+                                + inList + "))"));
+                disposition.put("priorDestructionItemLinksNulled", executeUpdate(conn,
+                        "UPDATE destruction_batch_items SET voucher_id = NULL, "
+                                + "attachment_id = NULL WHERE batch_id <> ? AND "
+                                + "(voucher_id IN (" + inList + ") OR attachment_id IN "
+                                + "(SELECT id FROM voucher_attachments WHERE voucher_id IN ("
+                                + inList + ")))", batch.id()));
+                disposition.put("voucherSignaturesDeleted", tableExists(conn, "voucher_signatures")
+                        ? executeUpdate(conn, "DELETE FROM voucher_signatures "
+                                + "WHERE voucher_id IN (" + inList + ")") : 0);
+                disposition.put("fixedAssetDisposalLinksNulled",
+                        tableExists(conn, "fixed_assets")
+                                && columnExists(conn, "fixed_assets", "disposal_voucher_id")
+                                ? executeUpdate(conn, "UPDATE fixed_assets "
+                                        + "SET disposal_voucher_id = NULL "
+                                        + "WHERE disposal_voucher_id IN (" + inList + ")") : 0);
+                disposition.put("depreciationUsageLinksNulled",
+                        tableExists(conn, "depreciation_usage_history")
+                                ? executeUpdate(conn, "UPDATE depreciation_usage_history "
+                                        + "SET voucher_id = NULL WHERE voucher_id IN ("
+                                        + inList + ")") : 0);
+                int yearEndNulled = 0;
+                if (tableExists(conn, "year_end_closings")) {
+                    yearEndNulled += executeUpdate(conn, "UPDATE year_end_closings "
+                            + "SET voucher_id = NULL WHERE voucher_id IN (" + inList + ")");
+                    if (columnExists(conn, "year_end_closings", "reverse_voucher_id")) {
+                        yearEndNulled += executeUpdate(conn, "UPDATE year_end_closings "
+                                + "SET reverse_voucher_id = NULL "
+                                + "WHERE reverse_voucher_id IN (" + inList + ")");
+                    }
+                }
+                disposition.put("yearEndClosingLinksNulled", yearEndNulled);
+                disposition.put("survivingReversalLinksNulled", executeUpdate(conn,
+                        "UPDATE vouchers SET reversed_id = NULL WHERE reversed_id IN ("
+                                + inList + ") AND id NOT IN (" + inList + ")"));
+                disposition.put("destroyedAttachmentRowsCascadeDeleted", countQuery(conn,
+                        "SELECT COUNT(*) FROM voucher_attachments WHERE voucher_id IN ("
+                                + inList + ")"));
+                disposition.put("entriesDeleted", executeUpdate(conn,
+                        "DELETE FROM voucher_entries WHERE voucher_id IN (" + inList + ")"));
+                int vouchersDeleted = executeUpdate(conn,
+                        "DELETE FROM vouchers WHERE id IN (" + inList + ")");
+                if (vouchersDeleted != voucherIds.size()) {
+                    throw new BusinessException("帳冊銷毀傳票刪除筆數不符（預期 "
+                            + voucherIds.size() + "、實際 " + vouchersDeleted
+                            + "），整筆回滾");
+                }
+                disposition.put("vouchersDeleted", vouchersDeleted);
+
+                // 以原定義重建 trigger，保護回復後才提交。
+                try (Statement st = conn.createStatement()) {
+                    for (String sql : droppedTriggers.values()) {
+                        st.execute(sql);
+                    }
+                }
+                assertForeignKeyCheck(conn);
+
+                String executedAt = now();
+                for (DestructionItem item : openItems) {
+                    updateItemDestroyed(conn, item.id(), executedAt, null);
+                }
+                List<DestructionItem> allItems = listItems(conn, batch.id());
+                int totalDestroyed = (int) allItems.stream()
+                        .filter(i -> "DESTROYED".equals(i.status())).count();
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE destruction_batches SET status = ?, executed_by = ?, "
+                        + "executed_at = ?, backup_path = ?, backup_sha256 = ? WHERE id = ?")) {
+                    ps.setString(1, STATUS_EXECUTED);
+                    ps.setString(2, norm);
+                    ps.setString(3, executedAt);
+                    ps.setString(4, backupPath.toString());
+                    ps.setString(5, backupSha);
+                    ps.setString(6, batch.id());
+                    ps.executeUpdate();
+                }
+                StringBuilder dispositionText = new StringBuilder(
+                        "ledgerDisposition fiscalYear=").append(batch.fiscalYear())
+                        .append("; basis=BOOK_10Y; closingBasis=REGISTERED");
+                disposition.forEach((k, v) -> dispositionText.append("; ")
+                        .append(k).append('=').append(v));
+                dispositionText.append("; reportHistory=NOT_REPRODUCIBLE"
+                        + "（該年度試算表／財務報表／總分類帳不可再產，附註勾稽與"
+                        + "稅務匯出該年度資料不可再組裝，比較期上期欄位為空；"
+                        + "僅保留本證明、審計鏈與銷毀前備份保存期間內回復窗口）");
+                long certificateId = insertCertificate(conn, batch, norm, executedAt,
+                        backupPath, backupSha, STATUS_EXECUTED,
+                        openItems.size(), 0, allItems, dispositionText.toString());
+                upsertLedgerDestructionLog(conn, batch);
+                backupService.recordPreDestructionBackupExecuted(
+                        conn, batch.id(), backupPath, backupSha, executedAt);
+                auditDao.log(conn, "DESTROY_EXECUTE", "destruction_batches",
+                        certificateId, norm,
+                        "batchId=" + batch.id() + "; status=" + batch.status(),
+                        "batchId=" + batch.id() + "; batchType=" + batch.batchType()
+                                + "; fiscalYear=" + batch.fiscalYear()
+                                + "; requestedBy=" + batch.requestedBy()
+                                + "; approvedBy=" + batch.approvedBy()
+                                + "; executedBy=" + norm
+                                + "; destroyedThisRun=" + openItems.size()
+                                + "; failed=0; backup=" + backupPath
+                                + "; certificateId=" + certificateId
+                                + "; " + dispositionText);
+                conn.commit();
+                return new ExecutionResult(batch.id(), STATUS_EXECUTED, openItems.size(),
+                        0, totalDestroyed, backupPath, certificateId, allItems);
+            } catch (Exception e) {
+                conn.rollback();
+                // P1：執行中止、未銷毀任何傳票，本份銷毀前備份標記未
+                // 對應實際銷毀，納入 90 天到期清理（批次維持 APPROVED）。
+                backupService.markPreDestructionBackupExecutionAborted(
+                        batch.id(), backupPath, backupSha, now(), norm);
+                if (e instanceof BusinessException be) {
+                    retentionService.logDestructionDenied("BOOK",
+                            "batchId=" + batch.id(), norm, be.getMessage());
+                    throw be;
+                }
+                throw new BusinessException("帳冊銷毀執行失敗（整筆回滾，未銷毀任何傳票）: "
+                        + e.getMessage(), e);
+            } finally {
+                conn.setAutoCommit(originAutoCommit);
+            }
+        } catch (BusinessException e) {
+            throw e;
+        } catch (SQLException e) {
+            throw new BusinessException("帳冊銷毀執行失敗: " + e.getMessage(), e);
+        }
+    }
+
+    private static String triggerSql(Connection conn, String trigger) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")) {
+            ps.setString(1, trigger);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
+    private static int executeUpdate(Connection conn, String sql, String... params)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) {
+                ps.setString(i + 1, params[i]);
+            }
+            return ps.executeUpdate();
+        }
+    }
+
+    private static void assertForeignKeyCheck(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA foreign_key_check")) {
+            if (rs.next()) {
+                throw new BusinessException("帳冊銷毀後 foreign_key_check 違規：table="
+                        + rs.getString(1) + " rowid=" + rs.getString(2)
+                        + " parent=" + rs.getString(3) + "，整筆回滾");
+            }
+        }
+    }
+
+    /** 帳冊銷毀同步 destruction_log（data_type=BOOK，retention_years=10）。 */
+    private void upsertLedgerDestructionLog(Connection conn, DestructionBatch batch)
+            throws SQLException {
+        retentionService.ensureTables(conn);
+        String targetRef = "ledger:" + batch.fiscalYear();
+        String closing = null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT closing_completed_date FROM retention_closing WHERE fiscal_year = ?")) {
+            ps.setInt(1, batch.fiscalYear());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    closing = rs.getString(1);
+                }
+            }
+        }
+        Long existingId = null;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT id FROM destruction_log WHERE data_type = 'BOOK' AND target_ref = ?")) {
+            ps.setString(1, targetRef);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    existingId = rs.getLong(1);
+                }
+            }
+        }
+        if (existingId != null) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE destruction_log SET batch_id = ?, status = 'EXECUTED', "
+                    + "fiscal_year = ?, retention_years = 10, "
+                    + "closing_completion_date = ? WHERE id = ?")) {
+                ps.setString(1, batch.id());
+                ps.setInt(2, batch.fiscalYear());
+                ps.setString(3, closing);
+                ps.setLong(4, existingId);
+                ps.executeUpdate();
+            }
+        } else {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO destruction_log (batch_id, data_type, target_ref, "
+                    + "fiscal_year, record_date, closing_completion_date, reason, "
+                    + "approved_by, status, retention_years) "
+                    + "VALUES (?,?,?,?,NULL,?,?,?,'EXECUTED',10)")) {
+                ps.setString(1, batch.id());
+                ps.setString(2, "BOOK");
+                ps.setString(3, targetRef);
+                ps.setInt(4, batch.fiscalYear());
+                ps.setString(5, closing);
+                ps.setString(6, batch.reason());
+                ps.setString(7, batch.approvedBy());
+                ps.executeUpdate();
+            }
         }
     }
 
@@ -1516,6 +2185,15 @@ public class DestructionExecutionService {
                                    String executedAt, Path backupPath, String backupSha,
                                    String resultStatus, int destroyedThisRun, int failed,
                                    List<DestructionItem> allItems) throws SQLException {
+        return insertCertificate(conn, batch, norm, executedAt, backupPath, backupSha,
+                resultStatus, destroyedThisRun, failed, allItems, null);
+    }
+
+    private long insertCertificate(Connection conn, DestructionBatch batch, String norm,
+                                   String executedAt, Path backupPath, String backupSha,
+                                   String resultStatus, int destroyedThisRun, int failed,
+                                   List<DestructionItem> allItems, String extraDetails)
+            throws SQLException {
         StringBuilder details = new StringBuilder();
         for (DestructionItem item : allItems) {
             if (details.length() > 0) {
@@ -1536,6 +2214,12 @@ public class DestructionExecutionService {
             if (item.errorMessage() != null) {
                 details.append("; note=").append(item.errorMessage());
             }
+        }
+        if (extraDetails != null && !extraDetails.isBlank()) {
+            if (details.length() > 0) {
+                details.append('\n');
+            }
+            details.append(extraDetails);
         }
         String prevHash = "GENESIS";
         try (Statement st = conn.createStatement();

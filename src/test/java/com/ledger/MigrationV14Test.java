@@ -60,7 +60,7 @@ public class MigrationV14Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "升級後版本應為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "升級後版本應為 17");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'user_signatures'"));
@@ -102,9 +102,9 @@ public class MigrationV14Test {
                     "DELETE FROM user_signatures"),
                     "簽名版本列 DELETE 應被 trigger 拒絕");
 
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v13' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v13' AND new_data = 'v17'"));
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
             assertTrue(verification.valid(), "審計雜湊鏈應有效，問題：" + verification.problems());
         }
@@ -117,7 +117,7 @@ public class MigrationV14Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
             st.execute("INSERT INTO user_signatures (username, version, file_name, "
                     + "stored_path, content_type, file_size, width, height, sha256_hex, "
                     + "hmac_signature, key_version) VALUES ('Bob', 1, 'bob.png', "
@@ -135,10 +135,10 @@ public class MigrationV14Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 16"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 17"));
         }
     }
 
@@ -147,7 +147,7 @@ public class MigrationV14Test {
     void freshDatabaseIsCompleteV14() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 17");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'user_signatures'"));
             for (String column : new String[]{"preparer_signature_id",
@@ -159,9 +159,9 @@ public class MigrationV14Test {
                     + "WHERE type = 'trigger' AND name = 'trg_user_signatures_no_update'"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_user_signatures_no_delete'"));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v0' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v0' AND new_data = 'v17'"));
         }
     }
 

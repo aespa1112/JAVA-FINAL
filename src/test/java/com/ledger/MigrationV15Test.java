@@ -63,7 +63,7 @@ public class MigrationV15Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "升級後版本應為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "升級後版本應為 17");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'report_note_fields'"));
@@ -78,9 +78,9 @@ public class MigrationV15Test {
                     "舊自由文字不回填子表列（說明即 content）");
             assertEquals(0, count(conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"));
 
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v14' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v14' AND new_data = 'v17'"));
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
             assertTrue(verification.valid(), "審計雜湊鏈應有效，問題：" + verification.problems());
         }
@@ -123,7 +123,7 @@ public class MigrationV15Test {
         noteService.saveNoteFields(2020, "CONTINGENT_LIABILITY", "",
                 Map.of("estimated_amount", "50000", "description", "或有負債說明。"), "Amy");
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
             DbManager.migrateToV15(conn);
             DbManager.migrateToV15(conn);
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM report_note_fields "
@@ -136,10 +136,10 @@ public class MigrationV15Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 16"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 17"));
         }
     }
 
@@ -148,16 +148,16 @@ public class MigrationV15Test {
     void freshDatabaseIsCompleteV15() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 17");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'table' AND name = 'report_note_fields'"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_report_note_fields_no_update'"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_report_note_fields_no_delete'"));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v0' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v0' AND new_data = 'v17'"));
             // L5 區段 3：簽名銷毀標記欄位、批次類型、SIGNATURE 項目索引
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM pragma_table_info('user_signatures') "
                     + "WHERE name = 'destroyed_at'"));
@@ -194,7 +194,7 @@ public class MigrationV15Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM user_signatures "
                     + "WHERE username = 'Amy' AND version = 1 AND destroyed_at IS NULL"),
                     "既有簽名列保留且未標記銷毀");
@@ -236,7 +236,7 @@ public class MigrationV15Test {
     }
 
     @Test
-    @DisplayName("v15-05（L5 區段 3）: 已升 v15（僅區段 1、2）帳套升 v16 時守衛冪等補齊區段 3，資料保留、不重跑 v15 遷移稽核")
+    @DisplayName("v15-05（L5 區段 3）: 已升 v15（僅區段 1、2）帳套升 v17 時守衛冪等補齊區段 3，資料保留、不重跑 v15 遷移稽核")
     void alreadyV15BackfilledByGuard() throws Exception {
         buildV14Database(Paths.get(UPGRADE_DB_PATH).toAbsolutePath().normalize());
         Path dbPath = Paths.get(UPGRADE_DB_PATH).toAbsolutePath().normalize();
@@ -275,7 +275,7 @@ public class MigrationV15Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "R 批升至 v16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "AQ 批升至 v17");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM pragma_table_info('user_signatures') "
                     + "WHERE name = 'destroyed_at'"), "守衛補齊銷毀標記欄位");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM pragma_table_info('destruction_batches') "
@@ -290,7 +290,7 @@ public class MigrationV15Test {
             assertEquals(0, count(conn, "SELECT COUNT(*) FROM schema_migrations "
                     + "WHERE version = 15"), "守衛補齊不重跑 v15 遷移、不寫 v15 遷移稽核");
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations "
-                    + "WHERE version = 16"), "升 v16 寫一筆遷移稽核");
+                    + "WHERE version = 17"), "升 v17 寫一筆遷移稽核");
             // trigger 已調整：一次性標記允許、其餘拒絕；SIGNATURE 項目可寫入
             assertThrows(SQLException.class, () -> st.execute(
                     "UPDATE user_signatures SET file_name = 'x.png' WHERE username = 'Bob'"));
