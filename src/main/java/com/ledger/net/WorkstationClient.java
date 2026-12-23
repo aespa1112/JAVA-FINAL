@@ -212,19 +212,10 @@ public final class WorkstationClient implements AutoCloseable {
             }
             Payload meta = Payload.decode(frame.payload());
             lastDownloadMeta = meta;
-            int total = (int) meta.getLongOr(Operations.F_TOTAL_LEN, -1);
-            byte[] all = new byte[total];
-            int pos = 0;
             synchronized (chunks) {
-                for (byte[] c : chunks) {
-                    System.arraycopy(c, 0, all, pos, c.length);
-                    pos += c.length;
-                }
+                return assembleDownload(chunks, meta.getLongOr(Operations.F_TOTAL_LEN, -1),
+                        meta.getString(Operations.F_SHA256));
             }
-            if (pos != total || !Operations.sha256Hex(all).equals(meta.getString(Operations.F_SHA256))) {
-                throw new IOException("下載檔案核對失敗");
-            }
-            return all;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("下載中斷", e);
@@ -264,21 +255,20 @@ public final class WorkstationClient implements AutoCloseable {
             Map<String, byte[]> out = new java.util.LinkedHashMap<>();
             for (String line : meta.getStrings(Operations.F_FILE_LINE)) {
                 String[] parts = line.split("\\|", 3);
+                if (parts.length < 3) {
+                    throw new IOException("下載檔案清單格式錯誤");
+                }
                 String name = parts[0];
-                int total = Integer.parseInt(parts[1]);
-                byte[] all = new byte[total];
-                int pos = 0;
+                long total;
+                try {
+                    total = Long.parseLong(parts[1]);
+                } catch (NumberFormatException e) {
+                    throw new IOException("下載檔案總長格式錯誤: " + name, e);
+                }
                 java.util.List<byte[]> chunks = byFile.getOrDefault(name, java.util.List.of());
                 synchronized (chunks) {
-                    for (byte[] c : chunks) {
-                        System.arraycopy(c, 0, all, pos, c.length);
-                        pos += c.length;
-                    }
+                    out.put(name, assembleDownload(chunks, total, parts[2]));
                 }
-                if (pos != total || !Operations.sha256Hex(all).equals(parts[2])) {
-                    throw new IOException("下載檔案核對失敗: " + name);
-                }
-                out.put(name, all);
             }
             return out;
         } catch (InterruptedException e) {
@@ -290,6 +280,32 @@ public final class WorkstationClient implements AutoCloseable {
             streamFiles.remove(requestId);
             pending.remove(requestId);
         }
+    }
+
+    /**
+     * 下載組裝（Batch AS 健檢 P2）：先驗總長邊界（total &gt;= 0 且可配置）與
+     * 每塊不越界，異常回應轉 IOException，不拋 NegativeArraySize／
+     * ArrayIndexOutOfBounds 等未檢例外；最後核對總長與 SHA-256。
+     */
+    static byte[] assembleDownload(java.util.List<byte[]> chunks, long total,
+                                   String expectedSha256) throws IOException {
+        if (total < 0 || total > Integer.MAX_VALUE - 8) {
+            throw new IOException("下載檔案總長不合法: " + total);
+        }
+        byte[] all = new byte[(int) total];
+        int pos = 0;
+        for (byte[] c : chunks) {
+            if (c == null || pos + c.length > total) {
+                throw new IOException("下載分塊超出宣告總長");
+            }
+            System.arraycopy(c, 0, all, pos, c.length);
+            pos += c.length;
+        }
+        if (pos != total || expectedSha256 == null
+                || !Operations.sha256Hex(all).equalsIgnoreCase(expectedSha256)) {
+            throw new IOException("下載檔案核對失敗");
+        }
+        return all;
     }
 
     private Protocol.Frame sendAndWait(int msgType, Payload payload) throws IOException {

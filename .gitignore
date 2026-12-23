@@ -4,6 +4,7 @@ target/
 # Local databases and backups
 data/
 backup/
+attachments/
 *.db
 *.db-wal
 *.db-shm

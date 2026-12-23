@@ -26,12 +26,17 @@ import static org.junit.jupiter.api.Assertions.*;
  * <p>destruction_batches.batch_type CHECK 擴充 LEDGER、
  * destruction_batch_items.item_type CHECK 擴充 VOUCHER（兩表重建
  * 逐欄複製既有列），並新增未結 VOUCHER 項目唯一索引。v16 基準庫以
- * {@code git show 0139d67:src/main/resources/sql/schema.sql} 取得
- * （AQ 批起點 batch-ai-aj-2026-12-23 tip，最後一個 v16 版），寫入
+ * {@code git show ccd7f43ec3d04b940615d97fd50274e8cbe199ba:src/main/resources/sql/schema.sql}
+ * 取得（AG 批 PR #40 合併後 main，最後一個 v16 版；AQ 批才升 v17，
+ * 故其 schema.sql 含合約資產科目、無 LEDGER 批次類型），寫入
  * 樣本批次／項目／證明後以 {@code DbManager.switchDatabase} 觸發
  * 遷移，再斷言版本 17、既有列保留、LEDGER／VOUCHER 可寫入、證明
- * 不可變 trigger 保留、遷移稽核與冪等。基準釘選 0139d67，不可取
- * 移動中的分支——本批合併後 main 將是 v17。</p>
+ * 不可變 trigger 保留、遷移稽核與冪等。基準釘選 ccd7f43（遠端
+ * main 歷史上的合併提交，與其他 migration 測試釘選的歷次 PR 合併後
+ * main hash 同性質，如 V9 3124c1d、V16 fbdf00f，皆存在於遠端 main
+ * 歷史），不可取移動中的分支——本批合併後 main 將是 v17。原釘選
+ * AQ 批起點本地提交 0139d67，PR #41 squash 合併後該物件不存在於
+ * 遠端歷史（Batch AS 健檢 P0），故改釘 ccd7f43。</p>
  */
 @TestMethodOrder(MethodOrderer.DisplayName.class)
 public class MigrationV17Test {
@@ -193,7 +198,7 @@ public class MigrationV17Test {
 
     // ---------- v16 基準庫建立 ----------
 
-    /** 以 git show 取得釘選提交 0139d67（AQ 批起點、最後一個 v16 版）的 schema.sql 建出 v16 資料庫。 */
+    /** 以 git show 取得釘選提交 ccd7f43（AG 批合併後 main、最後一個 v16 版）的 schema.sql 建出 v16 資料庫。 */
     private static void buildV16Database(Path dbPath) throws Exception {
         deleteDbFiles(dbPath.toString());
         Files.createDirectories(dbPath.getParent());
@@ -243,24 +248,25 @@ public class MigrationV17Test {
     }
 
     /**
-     * 執行 {@code git show 0139d67:src/main/resources/sql/schema.sql} 取得
-     * v16 版 schema。基準提交釘選 AQ 批起點 0139d67（batch-ai-aj tip）；
-     * 不可用移動中的分支，本批合併後 main 將指向 v17。
+     * 執行 {@code git show ccd7f43ec3d04b940615d97fd50274e8cbe199ba:src/main/resources/sql/schema.sql}
+     * 取得 v16 版 schema。基準提交釘選 AG 批 PR #40 合併後 main
+     * ccd7f43（最後一個 v16 版，AQ 批才升 v17）；不可用移動中的
+     * 分支，本批合併後 main 將指向 v17。
      */
     private static String loadV16SchemaSql() throws Exception {
         Path repoRoot = findRepoRoot();
         ProcessBuilder pb = new ProcessBuilder("git", "-C", repoRoot.toString(),
-                "show", "0139d67:src/main/resources/sql/schema.sql");
+                "show", "ccd7f43ec3d04b940615d97fd50274e8cbe199ba:src/main/resources/sql/schema.sql");
         pb.redirectErrorStream(true);
         Process proc = pb.start();
         String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         int exit = proc.waitFor();
-        assertEquals(0, exit, "git show 0139d67 schema.sql 應成功（repo=" + repoRoot + "），輸出：" + output);
+        assertEquals(0, exit, "git show ccd7f43 schema.sql 應成功（repo=" + repoRoot + "），輸出：" + output);
         assertFalse(output.isBlank(), "v16 schema.sql 不可為空");
         assertTrue(output.contains("合約資產"),
-                "0139d67 的 schema.sql 應為 v16（含合約資產科目）");
+                "ccd7f43 的 schema.sql 應為 v16（含合約資產科目）");
         assertFalse(output.contains("LEDGER"),
-                "0139d67 的 schema.sql 應為 v16（無 LEDGER 批次類型）");
+                "ccd7f43 的 schema.sql 應為 v16（無 LEDGER 批次類型）");
         return output;
     }
 
