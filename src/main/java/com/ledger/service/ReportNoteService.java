@@ -348,4 +348,74 @@ public class ReportNoteService {
     public boolean hasSavedClassificationStandard(int fiscalYear) {
         return getLatest(fiscalYear, NoteType.CLASSIFICATION_STANDARD.code()).isPresent();
     }
+
+    // ---- 附註缺漏警告（AF 批：年結／報表匯出前警告、不阻擋） ----
+
+    /**
+     * 必填附註類型集合（系統設計，AF 批）：每年度應有最新版的四類——
+     * 財務報表附註、重大會計政策、流動與非流動分類標準、盈餘分配限制。
+     * 其餘四類（重大或有負債、重大期後事項、其他綜合損益、其他必要
+     * 揭露）屬事項發生才揭露，不列必填。此集合為系統設計，
+     * 不宣稱為法規逐項要求；缺漏僅警告、不阻擋年結或匯出。
+     */
+    public static final List<NoteType> REQUIRED_NOTE_TYPES = List.of(
+            NoteType.GENERAL,
+            NoteType.ACCOUNTING_POLICY,
+            NoteType.CLASSIFICATION_STANDARD,
+            NoteType.PROFIT_DISTRIBUTION);
+
+    /** 某年度缺少最新版的必填附註類型（依 {@link #REQUIRED_NOTE_TYPES} 順序）。 */
+    public List<NoteType> missingRequiredNoteTypes(int fiscalYear) {
+        List<NoteType> missing = new ArrayList<>();
+        for (NoteType type : REQUIRED_NOTE_TYPES) {
+            if (getLatest(fiscalYear, type.code()).isEmpty()) {
+                missing.add(type);
+            }
+        }
+        return missing;
+    }
+
+    /**
+     * 附註缺漏警告文字（AF 批）：必填類型有缺漏時回傳明示缺漏清單的
+     * 警告，齊全時回傳空。比照公司名稱警告模式：只警告、不阻擋。
+     */
+    public Optional<String> missingNoteWarning(int fiscalYear) {
+        List<NoteType> missing = missingRequiredNoteTypes(fiscalYear);
+        if (missing.isEmpty()) {
+            return Optional.empty();
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(fiscalYear).append(" 年度必填附註缺漏（系統設計必填集合）：");
+        for (int i = 0; i < missing.size(); i++) {
+            if (i > 0) {
+                sb.append("、");
+            }
+            sb.append(missing.get(i).label());
+        }
+        sb.append("。附註可全缺為已知取捨，本警告不阻擋年結或匯出，")
+                .append("請於報表分頁補齊附註後再對外提供。");
+        return Optional.of(sb.toString());
+    }
+
+    /**
+     * 附註缺漏警告寫入審計（AF 批，比照 COMPANY_NAME_MISSING_WARNING）：
+     * 有缺漏時以 NOTE_MISSING_WARNING 記錄年度、情境與缺漏清單並回傳
+     * 警告文字；齊全時不寫審計、回傳空。不阻擋呼叫端操作。
+     *
+     * @param context 情境標籤（如「年結」「報表匯出」），僅入審計與訊息
+     */
+    public Optional<String> recordMissingNoteWarning(int fiscalYear, String operator, String context) {
+        Optional<String> warning = missingNoteWarning(fiscalYear);
+        if (warning.isEmpty()) {
+            return warning;
+        }
+        try (java.sql.Connection conn = com.ledger.config.DbManager.get()) {
+            new com.ledger.dao.AuditDao().log(conn, "NOTE_MISSING_WARNING", "report_notes", null,
+                    operator, null,
+                    (context == null || context.isBlank() ? "" : context + "：") + warning.get());
+        } catch (SQLException e) {
+            throw new BusinessException("附註缺漏警告審計寫入失敗: " + e.getMessage(), e);
+        }
+        return warning;
+    }
 }

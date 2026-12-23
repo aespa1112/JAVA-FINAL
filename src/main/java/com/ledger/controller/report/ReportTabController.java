@@ -330,6 +330,25 @@ return null;
 }
 }
 
+/**
+* 附註缺漏警告（AF 批）：匯出前檢查必填附註類型，只警告、不阻擋，
+* 警告寫入審計（NOTE_MISSING_WARNING）。
+*/
+private void warnMissingNotesBeforeExport(int year) {
+try {
+noteService.recordMissingNoteWarning(year, SessionContext.getUser(), "報表匯出")
+.ifPresent(w -> host.showWarn("附註缺漏警告", w));
+} catch (Exception e) {
+host.showWarn("附註缺漏警告", "附註缺漏檢查失敗（不阻擋匯出）：" + e.getMessage());
+}
+}
+
+/** 報表匯出年度：查詢結束日之年度，未選時為今年。 */
+private int exportFiscalYear() {
+return reportEndDatePicker.getValue() == null
+? LocalDate.now().getYear() : reportEndDatePicker.getValue().getYear();
+}
+
 /** 匯出本年度附註 CSV（最新版，各類型一列）。 */
 @FXML
 public void onExportNotesCsv() {
@@ -338,6 +357,7 @@ if (year < 0) {
 host.showWarn("提示", "請輸入正確的年度（例如 2026）");
 return;
 }
+warnMissingNotesBeforeExport(year);
 FileChooser chooser = new FileChooser();
 chooser.setTitle("匯出財務報表附註 CSV");
 chooser.setInitialFileName("Report_Notes_" + year + ".csv");
@@ -437,6 +457,7 @@ glTable.setItems(FXCollections.observableArrayList(reportService.getGeneralLedge
 
 @FXML
 public void onExportReportCsv() {
+warnMissingNotesBeforeExport(exportFiscalYear());
 FileChooser chooser = new FileChooser();
 chooser.setTitle("匯出試算表 CSV");
 chooser.setInitialFileName("Trial_Balance_" + LocalDate.now() + ".csv");
@@ -456,6 +477,7 @@ host.showError("匯出失敗", e.getMessage());
 
 @FXML
 public void onExportReportXlsx() {
+warnMissingNotesBeforeExport(exportFiscalYear());
 FileChooser chooser = new FileChooser();
 chooser.setTitle("匯出試算表 Excel");
 chooser.setInitialFileName("Trial_Balance_" + LocalDate.now() + ".xlsx");
@@ -490,6 +512,7 @@ host.showError("匯出失敗", e.getMessage());
     }
 
     private void exportXlsx(String title, String initialFileName, String label, XlsxExporter exporter) {
+        warnMissingNotesBeforeExport(exportFiscalYear());
         FileChooser chooser = new FileChooser();
         chooser.setTitle(title);
         chooser.setInitialFileName(initialFileName);
@@ -638,6 +661,7 @@ host.showError("匯出失敗", e.getMessage());
 
     /** 供 CSV 匯出按鈕共用的匯出流程（與 exportXlsx 同模式）。 */
     private void exportCsv(String title, String initialFileName, String label, XlsxExporter exporter) {
+        warnMissingNotesBeforeExport(exportFiscalYear());
         FileChooser chooser = new FileChooser();
         chooser.setTitle(title);
         chooser.setInitialFileName(initialFileName);

@@ -343,6 +343,50 @@ public class VoucherService implements VoucherCommandService {
                 voucherDate.trim(), date.plusMonths(2)));
     }
 
+    // ---- 逾期草稿清單（AF 批：逐日登帳提醒，唯讀、不阻擋） ----
+
+    /**
+     * 逾期草稿門檻（天）：草稿建立超過此天數仍未過帳者列入提醒清單。
+     * 系統設計常數（AF 批定為 7 天），不做設定 UI；僅供提醒，
+     * 不自動作廢、不阻擋任何操作。未來日期傳票維持不限制（揭露：
+     * 登帳期限僅針對遲延登帳，見 {@link #isOverdueForPosting}）。
+     */
+    public static final int OVERDUE_DRAFT_DAYS = 7;
+
+    /** 一筆逾期草稿與其建立至今的天數。 */
+    public record OverdueDraft(Voucher voucher, long ageDays) {
+    }
+
+    /** 以今天為基準日的逾期草稿清單（建立超過 {@link #OVERDUE_DRAFT_DAYS} 天）。 */
+    public List<OverdueDraft> listOverdueDrafts() {
+        return listOverdueDrafts(today());
+    }
+
+    /**
+     * 逾期草稿清單（供測試指定基準日）：狀態為 DRAFT 且建立日期
+     * （created_at 日期部分）距基準日超過 {@link #OVERDUE_DRAFT_DAYS} 天者，
+     * 依建立日期由舊到新排序。唯讀查詢，不改變任何狀態。
+     */
+    public List<OverdueDraft> listOverdueDrafts(LocalDate asOf) {
+        List<OverdueDraft> result = new ArrayList<>();
+        try (Connection conn = DbManager.get()) {
+            for (Voucher v : voucherDao.findAll(conn, "DRAFT", null, null, null)) {
+                if (v.createdAt() == null || v.createdAt().length() < 10) {
+                    continue;
+                }
+                LocalDate created = LocalDate.parse(v.createdAt().substring(0, 10));
+                long ageDays = java.time.temporal.ChronoUnit.DAYS.between(created, asOf);
+                if (ageDays > OVERDUE_DRAFT_DAYS) {
+                    result.add(new OverdueDraft(v, ageDays));
+                }
+            }
+        } catch (SQLException e) {
+            throw new BusinessException("查詢逾期草稿失敗: " + e.getMessage(), e);
+        }
+        result.sort(java.util.Comparator.comparing(o -> o.voucher().createdAt()));
+        return result;
+    }
+
     // ---- 簽核紀錄（voucher_signatures 文字歷程；簽名圖檔見 SignatureImageService） ----
 
     private void ensureSignatureTable(Connection conn) throws SQLException {
