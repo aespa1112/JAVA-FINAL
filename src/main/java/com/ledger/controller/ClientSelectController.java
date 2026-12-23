@@ -3,6 +3,7 @@ package com.ledger.controller;
 import com.ledger.config.DbManager;
 import com.ledger.config.SessionContext;
 import com.ledger.service.AuthService;
+import com.ledger.service.VoucherService;
 import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.fxml.FXMLLoader;
@@ -24,6 +25,8 @@ public class ClientSelectController {
     @FXML private Label userLabel;
     @FXML private ListView<String> clientList;
     @FXML private TextField newClientField;
+    /** AJ 批：公司名稱（新增帳套必填；進入帳套時若該帳套未設定則初始化寫入）。 */
+    @FXML private TextField companyNameField;
     @FXML private Label errorLabel;
 
     private final List<String> clients = new ArrayList<>();
@@ -101,6 +104,13 @@ public class ClientSelectController {
             errorLabel.setText("請輸入新帳套檔名");
             return;
         }
+        // AJ 批：新增帳套公司名稱必填（進入新帳套時寫入 company_name；
+        // 未設定公司名稱的帳套不得過帳）。欄位保留不清除，供 onEnter 使用。
+        String companyName = companyNameField == null ? null : companyNameField.getText();
+        if (companyName == null || companyName.trim().isEmpty()) {
+            errorLabel.setText("請輸入公司名稱（新增帳套必填，未設定不得過帳）");
+            return;
+        }
         String sanitized = name.trim();
         if (!sanitized.endsWith(".db")) {
             sanitized += ".db";
@@ -134,6 +144,16 @@ public class ClientSelectController {
         try {
             DbManager.switchDatabase(selected);
             SessionContext.setClientPath(selected);
+
+            // AJ 批：進入帳套後若 company_name 空白且欄位有填公司名稱，
+            // 初始化寫入（僅空白時、審計 COMPANY_NAME_SET、非 ADMIN；
+            // 已設定不覆寫）。欄位空白時不寫入，維持待 CHECKER 補設定
+            // （未設定前過帳一律拒絕）。
+            String companyName = companyNameField == null ? null : companyNameField.getText();
+            if (companyName != null && !companyName.trim().isEmpty()) {
+                new VoucherService().initializeCompanyNameIfBlank(
+                        companyName.trim(), SessionContext.getUser());
+            }
 
             FXMLLoader loader = new FXMLLoader(getClass().getResource("/fxml/main.fxml"));
             Parent root = loader.load();

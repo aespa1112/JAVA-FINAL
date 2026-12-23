@@ -16,6 +16,7 @@ import com.ledger.model.VoucherEntry;
 import com.ledger.service.AdjustmentService;
 import com.ledger.service.AttachmentService;
 import com.ledger.service.CustodyService;
+import com.ledger.service.OciSourceService;
 import com.ledger.service.SignatureImageService;
 import com.ledger.service.VoucherExportService;
 import com.ledger.service.VoucherPdfExportService;
@@ -103,6 +104,7 @@ public class VoucherTabController {
     private VoucherPdfExportService pdfExportService;
     private CustodyService custodyService;
     private AdjustmentService adjustmentService;
+    private OciSourceService ociSourceService;
     private SignatureImageService signatureImageService;
     private FtsDao ftsDao;
 
@@ -122,6 +124,7 @@ public class VoucherTabController {
         pdfExportService = new VoucherPdfExportService();
         custodyService = new CustodyService();
         adjustmentService = new AdjustmentService();
+        ociSourceService = new OciSourceService();
         signatureImageService = new SignatureImageService();
         ftsDao = new FtsDao();
 
@@ -471,6 +474,144 @@ public class VoucherTabController {
         }
     }
 
+
+    /**
+     * OCI 來源草稿入口（AR 批）：FVOCI 評價（3401）／外幣換算
+     * （3402）／精算再衡量（3403）三來源輸入差額帶入草稿。評價、
+     * 匯率與精算結果由使用者輸入，系統不取價、不判斷適用性；
+     * MAKER 建草稿與職責分離由服務層強制，過帳走既有審核過帳。
+     */
+    @FXML
+    public void onOciSource() {
+        String operator = host.getOperator();
+        if (OperatorRole.resolve(operator) != OperatorRole.MAKER) {
+            host.showWarn("權限不足", "僅記帳員（制單人）可建立 OCI 分錄草稿。");
+            return;
+        }
+        try {
+            List<Account> counterpartyAccounts = accountDao.findAll().stream()
+                    .filter(a -> a.isLeaf() && a.enabled() && !a.code().startsWith("34"))
+                    .toList();
+            ComboBox<String> sourceCombo = new ComboBox<>(FXCollections.observableArrayList(
+                    "FVOCI評價（3401）", "外幣換算（3402）", "精算再衡量（3403）"));
+            sourceCombo.setValue("FVOCI評價（3401）");
+            TextField labelField = new TextField();
+            ComboBox<Account> counterpartyCombo = new ComboBox<>(
+                    FXCollections.observableArrayList(counterpartyAccounts));
+            counterpartyCombo.setConverter(new javafx.util.StringConverter<>() {
+                @Override public String toString(Account a) {
+                    return a == null ? "" : a.code() + " " + a.name();
+                }
+                @Override public Account fromString(String str) { return null; }
+            });
+            if (!counterpartyAccounts.isEmpty()) {
+                counterpartyCombo.setValue(counterpartyAccounts.get(0));
+            }
+            DatePicker datePicker = new DatePicker(LocalDate.now());
+            Label labelCaption = new Label("資產標識:");
+            Label fieldACaption = new Label("帳面金額（元）:");
+            Label fieldBCaption = new Label("公允價值（元）:");
+            Label fieldCCaption = new Label("新匯率:");
+            TextField fieldA = new TextField();
+            TextField fieldB = new TextField();
+            TextField fieldC = new TextField();
+            TextField descField = new TextField();
+            descField.setPromptText("說明（選填）");
+            Runnable refreshFields = () -> {
+                String source = sourceCombo.getValue();
+                if (source.startsWith("FVOCI")) {
+                    labelCaption.setText("資產標識:");
+                    fieldACaption.setText("帳面金額（元）:");
+                    fieldBCaption.setText("公允價值（元）:");
+                    fieldCCaption.setVisible(false);
+                    fieldC.setVisible(false);
+                } else if (source.startsWith("外幣")) {
+                    labelCaption.setText("幣別／營運機構:");
+                    fieldACaption.setText("外幣金額:");
+                    fieldBCaption.setText("原匯率（TWD/單位）:");
+                    fieldCCaption.setText("新匯率（TWD/單位）:");
+                    fieldCCaption.setVisible(true);
+                    fieldC.setVisible(true);
+                } else {
+                    labelCaption.setText("計畫標識:");
+                    fieldACaption.setText("精算損益（元，正=利益）:");
+                    fieldBCaption.setVisible(false);
+                    fieldB.setVisible(false);
+                    fieldCCaption.setVisible(false);
+                    fieldC.setVisible(false);
+                    return;
+                }
+                fieldBCaption.setVisible(true);
+                fieldB.setVisible(true);
+            };
+            refreshFields.run();
+            sourceCombo.valueProperty().addListener((o, ov, nv) -> refreshFields.run());
+
+            GridPane grid = new GridPane();
+            grid.setHgap(10);
+            grid.setVgap(8);
+            grid.setPadding(new Insets(12));
+            grid.addRow(0, new Label("OCI 來源:"), sourceCombo);
+            grid.addRow(1, labelCaption, labelField);
+            grid.addRow(2, new Label("對方科目:"), counterpartyCombo);
+            grid.addRow(3, new Label("傳票日期:"), datePicker);
+            grid.addRow(4, fieldACaption, fieldA);
+            grid.addRow(5, fieldBCaption, fieldB);
+            grid.addRow(6, fieldCCaption, fieldC);
+            grid.addRow(7, new Label("說明:"), descField);
+
+            Dialog<ButtonType> dialog = new Dialog<>();
+            dialog.setTitle("OCI 分錄草稿");
+            dialog.setHeaderText("建立 OCI 草稿（MAKER 制單，CHECKER 審核過帳；"
+                    + "評價／匯率／精算結果由使用者輸入，系統不取價、不判斷適用性）");
+            dialog.getDialogPane().setContent(grid);
+            dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+            dialog.showAndWait().ifPresent(button -> {
+                if (button != ButtonType.OK) {
+                    return;
+                }
+                try {
+                    if (counterpartyCombo.getValue() == null || datePicker.getValue() == null) {
+                        host.showWarn("提示", "請選取對方科目與傳票日期");
+                        return;
+                    }
+                    String date = datePicker.getValue().toString();
+                    String counterparty = counterpartyCombo.getValue().code();
+                    String source = sourceCombo.getValue();
+                    Voucher created;
+                    if (source.startsWith("FVOCI")) {
+                        created = ociSourceService.createFvociValuationDraft(
+                                date, operator, labelField.getText(),
+                                MoneyUtil.toMinor(fieldA.getText().trim()),
+                                MoneyUtil.toMinor(fieldB.getText().trim()),
+                                counterparty, descField.getText());
+                    } else if (source.startsWith("外幣")) {
+                        created = ociSourceService.createFxTranslationDraft(
+                                date, operator, labelField.getText(),
+                                new java.math.BigDecimal(fieldA.getText().trim()),
+                                new java.math.BigDecimal(fieldB.getText().trim()),
+                                new java.math.BigDecimal(fieldC.getText().trim()),
+                                counterparty, descField.getText());
+                    } else {
+                        created = ociSourceService.createActuarialDraft(
+                                date, operator, labelField.getText(),
+                                MoneyUtil.toMinor(fieldA.getText().trim()),
+                                counterparty, descField.getText());
+                    }
+                    host.showInfo("OCI 草稿已建立",
+                            "傳票 " + created.voucherNo() + "（" + source
+                                    + "）已建立為草稿，請由 CHECKER 審核過帳。");
+                    loadVouchers();
+                    host.refreshAudits();
+                } catch (Exception e) {
+                    host.showError("建立 OCI 草稿失敗", e.getMessage());
+                }
+            });
+        } catch (Exception e) {
+            host.showError("OCI 分錄失敗", e.getMessage());
+        }
+    }
+
     /**
      * 逾期草稿清單（AF 批）：建立超過
      * {@link VoucherService#OVERDUE_DRAFT_DAYS} 天仍未過帳的草稿唯讀清單；
@@ -487,6 +628,8 @@ public class VoucherTabController {
             }
             ListView<VoucherService.OverdueDraft> listView = new ListView<>(
                     FXCollections.observableArrayList(overdue));
+            // AI 批：加寬清單，避免傳票號碼／摘要在預設寬度被截斷。
+            listView.setPrefWidth(720);
             listView.setCellFactory(lv -> new ListCell<>() {
                 @Override
                 protected void updateItem(VoucherService.OverdueDraft item, boolean empty) {

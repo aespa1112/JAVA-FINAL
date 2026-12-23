@@ -103,7 +103,10 @@ import javax.crypto.spec.SecretKeySpec;
  *       sidecar 與異地副本）並寫審計；驗不過不算滿足條件（fail-safe，
  *       記錄警告）。到期前 CHECKER 可填理由提前刪除。備份只含資料庫
  *       （VACUUM INTO 快照），不含附件／簽名圖檔本身；刪除事實記於
- *       標記紀錄與審計，不改不可變銷毀證明。見
+ *       標記紀錄與審計，不改不可變銷毀證明。AP 批起備份內容改為
+ *       ZIP bundle（database.db＋manifest.json＋attachments/＋
+ *       signatures/）置於同一加密容器內，銷毀前備份亦含圖檔；
+ *       舊純 DB 加密／明文備份相容還原。見
  *       {@code docs/backup-security-note.md} 與
  *       {@code docs/retention-gate-note.md}。</li>
  * </ul>
@@ -366,15 +369,24 @@ public class BackupService {
             throw new IOException("資料庫備份失敗: " + e.getMessage(), e);
         }
 
+        // AP 批：快照 DB＋附件檔＋簽名圖檔打包為 ZIP bundle
+        // （manifest 逐檔相對路徑／SHA-256），再置入既有加密容器。
+        // 排程備份與銷毀前備份同走本路徑，自動涵蓋圖檔。引用圖檔
+        // 遺失／雜湊或 HMAC 不符時中止備份（fail-closed）。
+        Path bundleTemp = plainTempDir.resolve("bundle.zip");
         try {
+            List<BundleEntry> bundleEntries = buildBundle(plainTemp, bundleTemp);
+            LOG.info("備份 bundle 打包完成: " + bundleEntries.size() + " 個圖檔");
             // 加密寫出（金鑰庫不可用時 fail-closed：不產出明文備份）。
             Files.deleteIfExists(target);
-            encryptFile(plainTemp, target, getActiveBackupKey());
+            encryptFile(bundleTemp, target, getActiveBackupKey());
         } catch (IOException e) {
             Files.deleteIfExists(target);
-            throw new IOException("備份加密失敗，中止備份（未產出明文備份）: " + e.getMessage(), e);
+            throw new IOException("備份打包／加密失敗，中止備份（未產出明文備份）: "
+                    + e.getMessage(), e);
         } finally {
-            // F5：明文暫存覆寫後刪除（非僅 unlink）。
+            // F5：明文暫存（快照＋bundle）覆寫後刪除（非僅 unlink）。
+            secureDeleteQuietly(bundleTemp);
             secureDeleteQuietly(plainTemp);
             deleteDirQuietly(plainTempDir);
         }
@@ -443,13 +455,29 @@ public class BackupService {
         // 還原來源一律為明文：未加密即原檔；加密則先解密到暫存檔。
         Path plainSource = backupFile;
         Path decryptedTemp = null;
+        // AP 批：解密後展開 bundle（舊純 DB 格式 bundled=false 相容）。
+        UnpackedBackup unpacked = null;
+        List<StashedFile> stashedFiles = List.of();
+        Path bundleStashDir = null;
         try {
             if (encrypted) {
                 // 1a. 先比對已存檔案的 checksum（sidecar 或 backup_records），不符拒絕。
                 verifyStoredChecksumOrThrow(backupFile, normOp);
                 // 1b. 解密到暫存檔（GCM 驗證標籤不符即拒絕）。
                 decryptedTemp = decryptBackupToTemp(backupFile);
-                plainSource = decryptedTemp;
+                // 1b-2. AP 批：ZIP bundle 展開並驗證 manifest 雜湊與
+                // 附件／簽名 HMAC（與展開 DB 紀錄逐筆對照）；不一致
+                // 拒絕還原（目標庫與圖檔皆未動）並寫審計。舊純 DB
+                // 加密格式直接相容。
+                try {
+                    unpacked = unpackBackup(decryptedTemp);
+                } catch (IOException e) {
+                    auditBestEffort("RESTORE_BUNDLE_MISMATCH", "database", null, normOp,
+                            "Source: " + backupFile.getFileName(),
+                            "bundle 驗證不符拒絕還原: " + e.getMessage());
+                    throw e;
+                }
+                plainSource = unpacked.dbFile();
                 // 1c. 客戶身分比對（以解密後明文內容為準；檔名比對沿用原始備份檔名）。
                 assertClientIdCompatible(plainSource, backupFile, targetDbFile);
                 // 1d. 完整性驗證（解密後明文；三態結果，無法檢查亦拒絕）。
@@ -517,9 +545,23 @@ public class BackupService {
                     throw new IOException("還原後資料庫完整性驗證失敗！");
                 }
 
+                // 6b. AP 批：安裝 bundle 附件／簽名圖檔至 storedPath
+                // 落點（既有同名檔先暫存，失敗時連同 DB 一併回復；
+                // bundle 外既有檔案不刪除）。
+                if (unpacked != null && unpacked.bundled()) {
+                    bundleStashDir = Files.createTempDirectory("ledger_restore_stash_");
+                    stashedFiles = installBundleFiles(unpacked, bundleStashDir);
+                }
+
                 try (Connection conn = DbManager.get()) {
                     auditDao.log(conn, "RESTORE", "database", null, normOp,
-                            "Source: " + backupFile.getFileName(), "Success");
+                            "Source: " + backupFile.getFileName(),
+                            "Success" + (unpacked != null && unpacked.bundled()
+                                    ? "; bundle=" + BUNDLE_FORMAT + "; files="
+                                            + unpacked.entries().size()
+                                            + "; integrityIssues=" + unpacked.entries()
+                                                    .stream().filter(e -> !e.integrityOk()).count()
+                                    : "; bundle=legacy-db-only"));
                     if (!encrypted) {
                         auditDao.log(conn, "RESTORE_LEGACY_PLAINTEXT", "database", null, normOp,
                                 "Source: " + backupFile.getFileName(),
@@ -545,6 +587,9 @@ public class BackupService {
                 // 安全快照救回，僅記錄警告（LOG＋審計）。
                 pruneSafetySnapshotsAfterRestore(safetyDir, normOp);
             } catch (Exception e) {
+                // AP 批：圖檔先回復（被覆寫者還原暫存副本、原不存在
+                // 者刪除還原寫入檔），再由安全快照救回 DB。
+                rollbackBundleFiles(stashedFiles);
                 // 失敗時由安全快照救回
                 if (safetyBackup != null && Files.exists(safetyBackup)) {
                     try {
@@ -557,6 +602,12 @@ public class BackupService {
                 throw new IOException("還原過程發生錯誤: " + e.getMessage(), e);
             }
         } finally {
+            if (unpacked != null) {
+                unpacked.cleanup();
+            }
+            if (bundleStashDir != null) {
+                deleteTreeQuietly(bundleStashDir);
+            }
             if (decryptedTemp != null) {
                 secureDeleteQuietly(decryptedTemp);
             }
@@ -685,11 +736,15 @@ public class BackupService {
         String notes;
         Path tempPlain = null;
         Path drillDb = null;
+        UnpackedBackup unpacked = null;
         try {
             ChecksumStatus cs = verifyStoredChecksumOrThrow(backupFile, normOp);
             if (encrypted) {
                 tempPlain = decryptBackupToTemp(backupFile);
-                drillDb = tempPlain;
+                // AP 批：演練涵蓋圖檔——展開 bundle 並驗證 manifest
+                // 雜湊與附件／簽名 HMAC（不安裝圖檔、不動現行檔案）。
+                unpacked = unpackBackup(tempPlain);
+                drillDb = unpacked.dbFile();
             } else {
                 drillDb = Files.createTempFile("ledger_restore_drill_", ".db");
                 hardenBestEffort(drillDb, false);
@@ -719,6 +774,12 @@ public class BackupService {
                 String businessDetail = drillBusinessCheck(conn);
                 detail = "integrity_check=ok; schema_version=" + (schemaVer == null ? "?" : schemaVer)
                         + "; client_id=" + (clientId == null ? "?" : clientId)
+                        + "; bundle=" + (unpacked != null && unpacked.bundled()
+                                ? BUNDLE_FORMAT + "; bundle_files=" + unpacked.entries().size()
+                                        + "; bundle_manifest_hmac=ok"
+                                        + "; bundle_integrity_issues=" + unpacked.entries()
+                                                .stream().filter(e -> !e.integrityOk()).count()
+                                : "legacy-db-only")
                         + "; " + businessDetail;
             }
             passed = true;
@@ -729,6 +790,9 @@ public class BackupService {
             passed = false;
             notes = "FAIL: " + e.getMessage();
         } finally {
+            if (unpacked != null) {
+                unpacked.cleanup();
+            }
             if (tempPlain != null) {
                 secureDeleteQuietly(tempPlain);
             } else if (drillDb != null) {
@@ -1730,6 +1794,7 @@ public class BackupService {
      */
     private String verifyBackupDecryptable(Path candidate) {
         Path tempPlain = null;
+        UnpackedBackup unpacked = null;
         try {
             if (!isEncryptedBackup(candidate)) {
                 return "非加密備份格式（缺少 ENC1 檔頭），不作為後續狀態憑據";
@@ -1738,8 +1803,11 @@ public class BackupService {
                 return "checksum 與 sidecar／紀錄不符（可能已竄改或損毀）";
             }
             tempPlain = decryptBackupToTemp(candidate);
+            // AP 批：bundle 備份另驗 manifest 雜湊與圖檔 HMAC，
+            // 驗不過不作為後續狀態憑據（fail-safe）。
+            unpacked = unpackBackup(tempPlain);
             try (Connection conn = DbManager.openAuxiliaryLease(
-                         tempPlain.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP);
+                         unpacked.dbFile().toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP);
                  Statement st = conn.createStatement()) {
                 st.execute("PRAGMA busy_timeout = 5000;");
                 try (ResultSet rs = st.executeQuery("PRAGMA integrity_check;")) {
@@ -1759,6 +1827,9 @@ public class BackupService {
         } catch (Exception e) {
             return "解密抽驗失敗: " + e.getMessage();
         } finally {
+            if (unpacked != null) {
+                unpacked.cleanup();
+            }
             if (tempPlain != null) {
                 secureDeleteQuietly(tempPlain);
             }
@@ -2413,6 +2484,864 @@ public class BackupService {
             return file.resolveSibling(name.substring(0, name.length() - ".enc".length()));
         }
         return file;
+    }
+
+    // ---------- AP 批：附件／簽名圖檔納入備份（ZIP bundle） ----------
+
+    /** AP 批備份 bundle 格式識別（manifest.json 的 format 欄位）。 */
+    public static final String BUNDLE_FORMAT = "ZIP_BUNDLE_V1";
+    private static final String BUNDLE_DB_ENTRY = "database.db";
+    private static final String BUNDLE_MANIFEST_ENTRY = "manifest.json";
+    private static final long BUNDLE_MAX_TOTAL_BYTES = 2L * 1024 * 1024 * 1024;
+    private static final int BUNDLE_MAX_ENTRIES = 100_000;
+
+    /** DB 中一筆引用外部圖檔的紀錄（附件或簽名圖檔，未銷毀者）。 */
+    private record BundleFileRef(String kind, long recordId, String storedPath,
+                                 String dbSha256, String hmac, String keyVersion,
+                                 long voucherId, String docNo, String docDate,
+                                 String uploadedBy, String username, int version,
+                                 String contentType) {}
+
+    /**
+     * manifest.json 中一筆圖檔項目（相對路徑＋SHA-256＋大小）。
+     * integrity 為打包當下完整性宣告：OK／MISSING（檔案遺失，
+     * 無 ZIP 項目）／SHA_MISMATCH（檔案雜湊與 DB 紀錄不符）／
+     * HMAC_MISMATCH／KEY_MISSING。備份如實保存現況並明示異常
+     * （銷毀前備份不得因待銷毀項目已遺失／竄改而中止），還原時
+     * 驗證宣告與 DB／HMAC 現況一致，未宣告之不一致拒絕還原。
+     */
+    private record BundleEntry(String kind, long recordId, String zipPath,
+                               String storedPath, String sha256, long size,
+                               boolean hmacVerified, String integrity,
+                               String dbSha256) {
+        boolean present() {
+            return !"MISSING".equals(integrity);
+        }
+        boolean integrityOk() {
+            return "OK".equals(integrity);
+        }
+    }
+
+    /**
+     * 解密後備份的展開結果：bundled=true 為 AP 批 ZIP bundle
+     * （dbFile 為展開目錄內的 database.db，entries 為圖檔清單）；
+     * bundled=false 為舊格式純 DB（dbFile 即解密暫存檔本身）。
+     */
+    private record UnpackedBackup(Path dbFile, Path extractDir, boolean bundled,
+                                  List<BundleEntry> entries) {
+        static UnpackedBackup legacy(Path dbFile) {
+            return new UnpackedBackup(dbFile, null, false, List.of());
+        }
+        void cleanup() {
+            if (extractDir != null) {
+                deleteTreeQuietly(extractDir);
+            }
+        }
+    }
+
+    /** 還原安裝圖檔前被覆寫檔案的暫存副本（stashCopy 為 null 表示原不存在）。 */
+    private record StashedFile(Path target, Path stashCopy) {}
+
+    private static java.util.Set<String> tableColumns(Connection conn, String table)
+            throws SQLException {
+        java.util.Set<String> cols = new java.util.HashSet<>();
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
+            }
+        }
+        return cols;
+    }
+
+    /**
+     * 讀取 DB 引用之未銷毀附件／簽名圖檔清單（AP 批）。附件含
+     * ACTIVE／VOID（檔案保留者），DESTROYED 排除；簽名圖檔排除
+     * destroyed_at 已標記者。舊庫缺表／缺欄時以空值相容（HMAC
+     * 欄位缺失視為 legacy 無簽章）。
+     */
+    private List<BundleFileRef> loadBundleRefs(Connection conn) throws SQLException {
+        List<BundleFileRef> refs = new ArrayList<>();
+        if (tableExists(conn, "voucher_attachments")) {
+            java.util.Set<String> cols = tableColumns(conn, "voucher_attachments");
+            String sql = "SELECT id, voucher_id, stored_path"
+                    + (cols.contains("sha256_hex") ? ", sha256_hex" : ", NULL AS sha256_hex")
+                    + (cols.contains("digital_signature")
+                            ? ", digital_signature" : ", NULL AS digital_signature")
+                    + (cols.contains("key_version")
+                            ? ", COALESCE(key_version,'v1') AS key_version" : ", 'v1' AS key_version")
+                    + (cols.contains("doc_no") ? ", doc_no" : ", NULL AS doc_no")
+                    + (cols.contains("doc_date") ? ", doc_date" : ", NULL AS doc_date")
+                    + (cols.contains("uploaded_by") ? ", uploaded_by" : ", NULL AS uploaded_by")
+                    + " FROM voucher_attachments"
+                    + (cols.contains("status") ? " WHERE COALESCE(status,'ACTIVE') <> 'DESTROYED'" : "")
+                    + " ORDER BY id";
+            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                while (rs.next()) {
+                    refs.add(new BundleFileRef("ATTACHMENT", rs.getLong("id"),
+                            rs.getString("stored_path"), rs.getString("sha256_hex"),
+                            rs.getString("digital_signature"), rs.getString("key_version"),
+                            rs.getLong("voucher_id"), rs.getString("doc_no"),
+                            rs.getString("doc_date"), rs.getString("uploaded_by"),
+                            null, 0, null));
+                }
+            }
+        }
+        if (tableExists(conn, "user_signatures")) {
+            java.util.Set<String> cols = tableColumns(conn, "user_signatures");
+            String sql = "SELECT id, username, version, stored_path, sha256_hex,"
+                    + " hmac_signature, COALESCE(key_version,'v1') AS key_version, content_type"
+                    + " FROM user_signatures"
+                    + (cols.contains("destroyed_at") ? " WHERE destroyed_at IS NULL" : "")
+                    + " ORDER BY id";
+            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                while (rs.next()) {
+                    refs.add(new BundleFileRef("SIGNATURE", rs.getLong("id"),
+                            rs.getString("stored_path"), rs.getString("sha256_hex"),
+                            rs.getString("hmac_signature"), rs.getString("key_version"),
+                            0, null, null, null, rs.getString("username"),
+                            rs.getInt("version"), rs.getString("content_type")));
+                }
+            }
+        }
+        return refs;
+    }
+
+    /** 正規化並驗證 stored_path：須為 attachments/ 下的相對路徑，拒絕穿越。 */
+    private static String validateStoredPath(String storedPath) throws IOException {
+        if (storedPath == null || storedPath.isBlank()) {
+            throw new IOException("備份 bundle 圖檔 stored_path 為空，拒絕處理");
+        }
+        String norm = storedPath.trim().replace('\\', '/');
+        if (norm.startsWith("/") || norm.contains(":") || norm.indexOf('\0') >= 0) {
+            throw new IOException("備份 bundle 圖檔 stored_path 不合法: " + storedPath);
+        }
+        String[] segments = norm.split("/");
+        if (segments.length < 2 || !"attachments".equals(segments[0])) {
+            throw new IOException("備份 bundle 圖檔 stored_path 不在 attachments/ 下: " + storedPath);
+        }
+        for (String seg : segments) {
+            if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                throw new IOException("備份 bundle 圖檔 stored_path 含非法片段: " + storedPath);
+            }
+        }
+        return norm;
+    }
+
+    /**
+     * ZIP 內路徑：附件沿用 stored_path（attachments/...）；簽名圖檔
+     * 由 attachments/<帳套>/signatures/<使用者>/<檔> 對映為
+     * signatures/<帳套>/<使用者>/<檔>（AP 批格式：attachments/ 與
+     * signatures/ 分列）。還原落點一律以 manifest 的 storedPath 為準。
+     */
+    private static String bundleZipPath(String kind, String storedPath) {
+        if ("SIGNATURE".equals(kind)) {
+            String rest = storedPath.substring("attachments/".length());
+            int idx = rest.indexOf("/signatures/");
+            if (idx >= 0) {
+                return "signatures/" + rest.substring(0, idx) + "/"
+                        + rest.substring(idx + "/signatures/".length());
+            }
+            return "signatures/" + rest;
+        }
+        return storedPath;
+    }
+
+    /** stored_path 對應的本機落點（attachments 根目錄內，符號連結檢查）。 */
+    private static Path resolveStoredTarget(String storedPath) throws IOException {
+        Path root = AttachmentService.getAttachmentsRoot();
+        Path target = Paths.get(storedPath).toAbsolutePath().normalize();
+        if (!target.startsWith(root) || target.equals(root)) {
+            throw new IOException("備份 bundle 圖檔落點超出 attachments/ 範圍: " + storedPath);
+        }
+        try {
+            com.ledger.config.TenantPathResolver.assertNoSymlinkOrJunction(target, root);
+        } catch (RuntimeException e) {
+            throw new IOException("備份 bundle 圖檔路徑不安全: " + storedPath
+                    + "（" + e.getMessage() + "）", e);
+        }
+        return target;
+    }
+
+    /**
+     * 驗證一筆圖檔的 HMAC（既有驗證路徑：附件 signPayload、簽名
+     * hmacFor，共用外部 keystore 與金鑰版本）。無簽章（legacy）
+     * 回傳 false 表示未驗證但不拒絕；有簽章但金鑰遺失或不符即
+     * 拋 IOException 拒絕（fail-closed）。
+     */
+    private static boolean verifyRefHmac(BundleFileRef ref, String actualSha256)
+            throws IOException {
+        if (ref.hmac() == null || ref.hmac().isBlank()) {
+            return false;
+        }
+        String hexKey = AttachmentService.getHmacKeyForVersion(ref.keyVersion());
+        if (hexKey == null) {
+            throw new IOException("備份 bundle 圖檔 HMAC 金鑰版本 " + ref.keyVersion()
+                    + " 不存在於外部 keystore，無法驗證（" + ref.kind()
+                    + " id=" + ref.recordId() + "），拒絕處理");
+        }
+        String actual;
+        try {
+            if ("SIGNATURE".equals(ref.kind())) {
+                actual = SignatureImageService.hmacFor(hexKey, ref.keyVersion(),
+                        ref.username(), ref.version(), actualSha256, ref.contentType());
+            } else {
+                actual = AttachmentService.signPayload(hexKey, ref.keyVersion(),
+                        ref.voucherId(), ref.docNo(), ref.docDate(), actualSha256,
+                        ref.uploadedBy());
+            }
+        } catch (Exception e) {
+            throw new IOException("備份 bundle 圖檔 HMAC 計算失敗（" + ref.kind()
+                    + " id=" + ref.recordId() + "）: " + e.getMessage(), e);
+        }
+        if (!MessageDigest.isEqual(ref.hmac().getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8))) {
+            throw new IOException("備份 bundle 圖檔 HMAC 不符（" + ref.kind()
+                    + " id=" + ref.recordId() + "，檔案或紀錄可能遭竄改），拒絕處理");
+        }
+        return true;
+    }
+
+    /**
+     * 打包 ZIP bundle（AP 批）：database.db（VACUUM 快照）＋
+     * manifest.json（每檔相對路徑／SHA-256／大小／integrity 宣告）
+     * ＋attachments/＋signatures/。打包逐檔驗證存在、SHA-256 與
+     * DB 紀錄、HMAC，異常（遺失／雜湊不符／HMAC 不符／金鑰遺失）
+     * 如實寫入 manifest integrity 宣告而不中止備份——銷毀前備份
+     * 正是為遺失／竄改項目銷毀前留存，不得被其阻擋；還原／演練
+     * 驗證宣告一致性並明示異常筆數，異常狀態還原後仍由附件／
+     * 簽名驗證功能呈現 MISMATCH／FILE_MISSING，不假裝完好。
+     */
+    private List<BundleEntry> buildBundle(Path snapshotDb, Path bundleZip) throws IOException {
+        List<BundleFileRef> refs;
+        try (Connection conn = DbManager.openAuxiliaryLease(
+                snapshotDb.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP)) {
+            refs = loadBundleRefs(conn);
+        } catch (SQLException e) {
+            throw new IOException("讀取備份快照附件／簽名清單失敗，中止備份: "
+                    + e.getMessage(), e);
+        }
+        List<BundleEntry> entries = new ArrayList<>();
+        java.util.Set<String> seenStored = new java.util.HashSet<>();
+        java.util.Set<String> seenZip = new java.util.HashSet<>();
+        for (BundleFileRef ref : refs) {
+            String stored = validateStoredPath(ref.storedPath());
+            if (!seenStored.add(stored)) {
+                throw new IOException("備份 bundle 圖檔 stored_path 重複，中止備份: " + stored);
+            }
+            String zipPath = bundleZipPath(ref.kind(), stored);
+            if (!seenZip.add(zipPath)) {
+                throw new IOException("備份 bundle 圖檔 ZIP 路徑重複，中止備份: " + zipPath);
+            }
+            Path source = resolveStoredTarget(stored);
+            String dbSha = ref.dbSha256() == null ? "" : ref.dbSha256().toLowerCase(Locale.ROOT);
+            if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
+                entries.add(new BundleEntry(ref.kind(), ref.recordId(), zipPath, stored,
+                        dbSha, 0L, false, "MISSING", dbSha));
+                continue;
+            }
+            String sha = computeSha256Hex(source);
+            String integrity = "OK";
+            boolean hmacVerified = false;
+            if (!dbSha.isBlank() && !dbSha.equalsIgnoreCase(sha)) {
+                integrity = "SHA_MISMATCH";
+            } else {
+                try {
+                    hmacVerified = verifyRefHmac(ref, sha);
+                } catch (IOException e) {
+                    integrity = e.getMessage() != null
+                            && e.getMessage().contains("不存在於外部 keystore")
+                            ? "KEY_MISSING" : "HMAC_MISMATCH";
+                }
+            }
+            entries.add(new BundleEntry(ref.kind(), ref.recordId(), zipPath, stored,
+                    sha, Files.size(source), hmacVerified, integrity, dbSha));
+        }
+        String dbSha = computeSha256Hex(snapshotDb);
+        long dbSize = Files.size(snapshotDb);
+        String manifest = buildManifestJson(dbSha, dbSize, entries);
+        try (OutputStream raw = Files.newOutputStream(bundleZip);
+             java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(raw)) {
+            zip.putNextEntry(new java.util.zip.ZipEntry(BUNDLE_DB_ENTRY));
+            Files.copy(snapshotDb, zip);
+            zip.closeEntry();
+            for (BundleEntry entry : entries) {
+                if (!entry.present()) {
+                    continue;
+                }
+                zip.putNextEntry(new java.util.zip.ZipEntry(entry.zipPath()));
+                Files.copy(resolveStoredTarget(entry.storedPath()), zip);
+                zip.closeEntry();
+            }
+            zip.putNextEntry(new java.util.zip.ZipEntry(BUNDLE_MANIFEST_ENTRY));
+            zip.write(manifest.getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        hardenBestEffort(bundleZip, false);
+        return entries;
+    }
+
+    private static String jsonEscape(String value) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String buildManifestJson(String dbSha, long dbSize,
+                                            List<BundleEntry> entries) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n  \"format\": \"").append(BUNDLE_FORMAT).append("\",\n");
+        sb.append("  \"createdAt\": \"")
+                .append(LocalDateTime.now().format(
+                        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))
+                .append("\",\n");
+        sb.append("  \"database\": {\"zipPath\": \"").append(BUNDLE_DB_ENTRY)
+                .append("\", \"sha256\": \"").append(dbSha)
+                .append("\", \"size\": ").append(dbSize).append("},\n");
+        sb.append("  \"files\": [");
+        for (int i = 0; i < entries.size(); i++) {
+            BundleEntry e = entries.get(i);
+            if (i > 0) {
+                sb.append(",");
+            }
+            sb.append("\n    {\"kind\": \"").append(e.kind())
+                    .append("\", \"recordId\": ").append(e.recordId())
+                    .append(", \"zipPath\": \"").append(jsonEscape(e.zipPath()))
+                    .append("\", \"storedPath\": \"").append(jsonEscape(e.storedPath()))
+                    .append("\", \"sha256\": \"").append(e.sha256())
+                    .append("\", \"size\": ").append(e.size())
+                    .append(", \"hmacVerified\": ").append(e.hmacVerified())
+                    .append(", \"integrity\": \"").append(e.integrity())
+                    .append("\", \"dbSha256\": \"").append(e.dbSha256())
+                    .append("\"}");
+        }
+        sb.append(entries.isEmpty() ? "]\n}\n" : "\n  ]\n}\n");
+        return sb.toString();
+    }
+
+    /** 解密後內容是否為 ZIP bundle（PK\\x03\\x04）；否則為舊格式純 DB。 */
+    private static boolean isZipBundle(Path plainFile) {
+        try (InputStream in = Files.newInputStream(plainFile)) {
+            byte[] magic = in.readNBytes(4);
+            return magic.length == 4 && magic[0] == 'P' && magic[1] == 'K'
+                    && magic[2] == 3 && magic[3] == 4;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 展開並驗證備份內容（AP 批）：舊格式純 DB 直接回傳；ZIP
+     * bundle 展開至擁有者權限暫存目錄，驗證 manifest 雜湊／大小、
+     * ZIP 項目與 manifest 完全對應（無多餘／缺漏／重複）、
+     * storedPath 合法且 zipPath 對映一致，並與展開 DB 的附件／
+     * 簽名紀錄逐筆對照（集合一致、DB SHA-256 相符、HMAC 相符）。
+     * 任一不一致拋 IOException 拒絕還原／演練記 FAIL。
+     */
+    private UnpackedBackup unpackBackup(Path plainFile) throws IOException {
+        if (!isZipBundle(plainFile)) {
+            return UnpackedBackup.legacy(plainFile);
+        }
+        Path extractDir = Files.createTempDirectory("ledger_backup_bundle_");
+        hardenBestEffort(extractDir, true);
+        try {
+            Map<String, String> extractedSha = new java.util.LinkedHashMap<>();
+            Map<String, Long> extractedSize = new java.util.LinkedHashMap<>();
+            long totalBytes = 0;
+            int entryCount = 0;
+            try (InputStream raw = Files.newInputStream(plainFile);
+                 java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(raw)) {
+                java.util.zip.ZipEntry entry;
+                byte[] buffer = new byte[8192];
+                while ((entry = zip.getNextEntry()) != null) {
+                    entryCount++;
+                    if (entryCount > BUNDLE_MAX_ENTRIES) {
+                        throw new IOException("備份 bundle 項目數超過上限，拒絕處理");
+                    }
+                    String name = entry.getName().replace('\\', '/');
+                    if (entry.isDirectory()) {
+                        continue;
+                    }
+                    if (name.startsWith("/") || name.contains(":")
+                            || name.indexOf('\0') >= 0
+                            || !(name.equals(BUNDLE_DB_ENTRY)
+                                    || name.equals(BUNDLE_MANIFEST_ENTRY)
+                                    || name.startsWith("attachments/")
+                                    || name.startsWith("signatures/"))) {
+                        throw new IOException("備份 bundle 含非法項目路徑: " + name);
+                    }
+                    for (String seg : name.split("/")) {
+                        if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                            throw new IOException("備份 bundle 項目路徑含非法片段: " + name);
+                        }
+                    }
+                    if (extractedSha.containsKey(name)) {
+                        throw new IOException("備份 bundle 項目重複: " + name);
+                    }
+                    Path dest = extractDir.resolve(name).normalize();
+                    if (!dest.startsWith(extractDir)) {
+                        throw new IOException("備份 bundle 項目路徑穿越: " + name);
+                    }
+                    Files.createDirectories(dest.getParent());
+                    MessageDigest md;
+                    try {
+                        md = MessageDigest.getInstance("SHA-256");
+                    } catch (NoSuchAlgorithmException e) {
+                        throw new IOException("SHA-256 不可用: " + e.getMessage(), e);
+                    }
+                    long size = 0;
+                    try (OutputStream out = Files.newOutputStream(dest)) {
+                        int read;
+                        while ((read = zip.read(buffer)) >= 0) {
+                            size += read;
+                            totalBytes += read;
+                            if (totalBytes > BUNDLE_MAX_TOTAL_BYTES) {
+                                throw new IOException("備份 bundle 展開總量超過上限，拒絕處理");
+                            }
+                            md.update(buffer, 0, read);
+                            out.write(buffer, 0, read);
+                        }
+                    }
+                    hardenBestEffort(dest, false);
+                    extractedSha.put(name, HexFormat.of().formatHex(md.digest()));
+                    extractedSize.put(name, size);
+                }
+            }
+            Path manifestFile = extractDir.resolve(BUNDLE_MANIFEST_ENTRY);
+            if (!Files.isRegularFile(manifestFile, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("備份 bundle 缺少 manifest.json，拒絕處理");
+            }
+            Object parsed = new MiniJsonParser(
+                    Files.readString(manifestFile, StandardCharsets.UTF_8)).parse();
+            if (!(parsed instanceof Map<?, ?> manifest)) {
+                throw new IOException("備份 bundle manifest 格式無效，拒絕處理");
+            }
+            if (!BUNDLE_FORMAT.equals(manifest.get("format"))) {
+                throw new IOException("備份 bundle manifest format 不符: "
+                        + manifest.get("format") + "，拒絕處理");
+            }
+            if (!(manifest.get("database") instanceof Map<?, ?> dbMeta)
+                    || !BUNDLE_DB_ENTRY.equals(dbMeta.get("zipPath"))
+                    || !(dbMeta.get("sha256") instanceof String dbSha)
+                    || !(dbMeta.get("size") instanceof Number dbSize)) {
+                throw new IOException("備份 bundle manifest database 欄位無效，拒絕處理");
+            }
+            if (!dbSha.equalsIgnoreCase(extractedSha.getOrDefault(BUNDLE_DB_ENTRY, ""))
+                    || dbSize.longValue() != extractedSize.getOrDefault(BUNDLE_DB_ENTRY, -1L)) {
+                throw new IOException("備份 bundle database.db 雜湊／大小與 manifest 不符，拒絕處理");
+            }
+            if (!(manifest.get("files") instanceof List<?> fileList)) {
+                throw new IOException("備份 bundle manifest files 欄位無效，拒絕處理");
+            }
+            List<BundleEntry> entries = new ArrayList<>();
+            java.util.Set<String> manifestZipPaths = new java.util.HashSet<>();
+            java.util.Set<String> manifestStored = new java.util.HashSet<>();
+            for (Object item : fileList) {
+                if (!(item instanceof Map<?, ?> f)
+                        || !(f.get("kind") instanceof String kind)
+                        || !(f.get("recordId") instanceof Number recordId)
+                        || !(f.get("zipPath") instanceof String zipPath)
+                        || !(f.get("storedPath") instanceof String storedPath)
+                        || !(f.get("sha256") instanceof String sha)
+                        || !(f.get("size") instanceof Number size)) {
+                    throw new IOException("備份 bundle manifest 檔案項目欄位無效，拒絕處理");
+                }
+                if (!"ATTACHMENT".equals(kind) && !"SIGNATURE".equals(kind)) {
+                    throw new IOException("備份 bundle manifest 檔案 kind 無效: " + kind);
+                }
+                String stored = validateStoredPath(storedPath);
+                if (!bundleZipPath(kind, stored).equals(zipPath)) {
+                    throw new IOException("備份 bundle manifest zipPath 與 storedPath 對映不符: "
+                            + zipPath + " / " + stored);
+                }
+                if (!manifestZipPaths.add(zipPath) || !manifestStored.add(stored)) {
+                    throw new IOException("備份 bundle manifest 檔案項目重複: " + stored);
+                }
+                String integrity = f.get("integrity") instanceof String ig ? ig : "OK";
+                if (!java.util.Set.of("OK", "MISSING", "SHA_MISMATCH",
+                        "HMAC_MISMATCH", "KEY_MISSING").contains(integrity)) {
+                    throw new IOException("備份 bundle manifest integrity 值無效: " + integrity);
+                }
+                String entryDbSha = f.get("dbSha256") instanceof String ds
+                        ? ds.toLowerCase(Locale.ROOT) : "";
+                if ("MISSING".equals(integrity)) {
+                    if (extractedSha.containsKey(zipPath) || size.longValue() != 0L) {
+                        throw new IOException("備份 bundle manifest 宣告遺失但 ZIP 含該項目（"
+                                + kind + " id=" + recordId.longValue() + "），拒絕處理");
+                    }
+                } else if (!sha.equalsIgnoreCase(extractedSha.getOrDefault(zipPath, ""))
+                        || size.longValue() != extractedSize.getOrDefault(zipPath, -1L)) {
+                    throw new IOException("備份 bundle 圖檔雜湊／大小與 manifest 不符（"
+                            + kind + " id=" + recordId.longValue() + "）: " + stored
+                            + "，拒絕處理");
+                }
+                boolean hmacVerified = Boolean.TRUE.equals(f.get("hmacVerified"));
+                entries.add(new BundleEntry(kind, recordId.longValue(), zipPath, stored,
+                        sha.toLowerCase(Locale.ROOT), size.longValue(), hmacVerified,
+                        integrity, entryDbSha));
+            }
+            java.util.Set<String> expectedZip = new java.util.HashSet<>();
+            for (BundleEntry e : entries) {
+                if (e.present()) {
+                    expectedZip.add(e.zipPath());
+                }
+            }
+            expectedZip.add(BUNDLE_DB_ENTRY);
+            expectedZip.add(BUNDLE_MANIFEST_ENTRY);
+            if (!expectedZip.equals(extractedSha.keySet())) {
+                throw new IOException("備份 bundle ZIP 項目與 manifest 不完全對應"
+                        + "（多餘或缺漏項目），拒絕處理");
+            }
+            // 與展開 DB 的附件／簽名紀錄逐筆對照＋HMAC 驗證。
+            Path dbFile = extractDir.resolve(BUNDLE_DB_ENTRY);
+            List<BundleFileRef> refs;
+            try (Connection conn = DbManager.openAuxiliaryLease(
+                    dbFile.toAbsolutePath().toString(), DbManager.LeaseKind.BACKUP)) {
+                refs = loadBundleRefs(conn);
+            } catch (SQLException e) {
+                throw new IOException("讀取備份 bundle 資料庫附件／簽名清單失敗，拒絕處理: "
+                        + e.getMessage(), e);
+            }
+            Map<String, BundleEntry> byKey = new java.util.HashMap<>();
+            for (BundleEntry e : entries) {
+                byKey.put(e.kind() + ":" + e.recordId(), e);
+            }
+            if (refs.size() != entries.size()) {
+                throw new IOException("備份 bundle 圖檔清單與資料庫紀錄筆數不符（manifest "
+                        + entries.size() + " 筆、DB " + refs.size() + " 筆），拒絕處理");
+            }
+            for (BundleFileRef ref : refs) {
+                BundleEntry e = byKey.get(ref.kind() + ":" + ref.recordId());
+                String stored = validateStoredPath(ref.storedPath());
+                if (e == null || !e.storedPath().equals(stored)) {
+                    throw new IOException("備份 bundle 圖檔與資料庫紀錄不對應（"
+                            + ref.kind() + " id=" + ref.recordId() + "），拒絕處理");
+                }
+                String refDbSha = ref.dbSha256() == null
+                        ? "" : ref.dbSha256().toLowerCase(Locale.ROOT);
+                if (!e.dbSha256().isEmpty() && !e.dbSha256().equals(refDbSha)) {
+                    throw new IOException("備份 bundle manifest dbSha256 與資料庫紀錄不符（"
+                            + ref.kind() + " id=" + ref.recordId() + "），拒絕處理");
+                }
+                switch (e.integrity()) {
+                    case "OK" -> {
+                        if (!refDbSha.isEmpty() && !refDbSha.equalsIgnoreCase(e.sha256())) {
+                            throw new IOException("備份 bundle 圖檔 SHA-256 與資料庫紀錄不符（"
+                                    + ref.kind() + " id=" + ref.recordId() + "），拒絕處理");
+                        }
+                        verifyRefHmac(ref, e.sha256());
+                    }
+                    case "MISSING" -> {
+                        // 打包當下檔案遺失之宣告：無檔案可驗，DB 紀錄
+                        // 雜湊已於上方對照 manifest dbSha256。
+                    }
+                    case "SHA_MISMATCH" -> {
+                        if (refDbSha.isEmpty() || refDbSha.equalsIgnoreCase(e.sha256())) {
+                            throw new IOException("備份 bundle manifest SHA_MISMATCH 宣告與"
+                                    + "資料庫紀錄不一致（" + ref.kind() + " id="
+                                    + ref.recordId() + "），拒絕處理");
+                        }
+                    }
+                    case "HMAC_MISMATCH", "KEY_MISSING" -> {
+                        if (!refDbSha.isEmpty() && !refDbSha.equalsIgnoreCase(e.sha256())) {
+                            throw new IOException("備份 bundle 圖檔 SHA-256 與資料庫紀錄不符（"
+                                    + ref.kind() + " id=" + ref.recordId() + "），拒絕處理");
+                        }
+                        boolean verified;
+                        try {
+                            verified = verifyRefHmac(ref, e.sha256());
+                        } catch (IOException expected) {
+                            verified = false;
+                            // 宣告與現況一致（HMAC 確實不符／金鑰遺失），放行如實還原。
+                            break;
+                        }
+                        if (verified || ref.hmac() == null || ref.hmac().isBlank()) {
+                            throw new IOException("備份 bundle manifest " + e.integrity()
+                                    + " 宣告與 HMAC 現況不一致（" + ref.kind() + " id="
+                                    + ref.recordId() + "），拒絕處理");
+                        }
+                    }
+                    default -> throw new IOException(
+                            "備份 bundle manifest integrity 值無效: " + e.integrity());
+                }
+            }
+            return new UnpackedBackup(dbFile, extractDir, true, List.copyOf(entries));
+        } catch (IOException | RuntimeException e) {
+            deleteTreeQuietly(extractDir);
+            throw e;
+        }
+    }
+
+    /**
+     * 還原安裝 bundle 圖檔至 storedPath 落點（AP 批）：安裝前把
+     * 既有同名檔暫存至 stashDir，供還原失敗時回復；逐檔以暫存
+     * 檔寫入後原子搬移並驗證雜湊。bundle 外的既有檔案不刪除
+     * （還原不清除未知檔案，見文件）。
+     */
+    private List<StashedFile> installBundleFiles(UnpackedBackup unpacked, Path stashDir)
+            throws IOException {
+        List<StashedFile> stashed = new ArrayList<>();
+        if (!unpacked.bundled()) {
+            return stashed;
+        }
+        Files.createDirectories(stashDir);
+        hardenBestEffort(stashDir, true);
+        int index = 0;
+        for (BundleEntry entry : unpacked.entries()) {
+            if (!entry.present()) {
+                // 打包當下已遺失：不安裝、不刪除落點既有檔案（還原
+                // 不清除未知檔案），異常已於 manifest／審計明示。
+                continue;
+            }
+            Path target = resolveStoredTarget(entry.storedPath());
+            Path stashCopy = null;
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+                        || Files.isSymbolicLink(target)) {
+                    throw new IOException("還原圖檔落點已存在且非一般檔案，拒絕覆寫: "
+                            + entry.storedPath());
+                }
+                stashCopy = stashDir.resolve("stash_" + (index++));
+                Files.copy(target, stashCopy, StandardCopyOption.REPLACE_EXISTING);
+                hardenBestEffort(stashCopy, false);
+            }
+            stashed.add(new StashedFile(target, stashCopy));
+            Files.createDirectories(target.getParent());
+            // 目錄建立後再驗一次符號連結（防建立期間被換置）。
+            resolveStoredTarget(entry.storedPath());
+            Path extracted = unpacked.extractDir().resolve(entry.zipPath()).normalize();
+            Path tmpSibling = target.resolveSibling(
+                    target.getFileName() + ".restore-tmp-" + System.nanoTime());
+            Files.copy(extracted, tmpSibling, StandardCopyOption.REPLACE_EXISTING);
+            hardenBestEffort(tmpSibling, false);
+            if (!entry.sha256().equalsIgnoreCase(computeSha256Hex(tmpSibling))) {
+                secureDeleteQuietly(tmpSibling);
+                throw new IOException("還原圖檔寫入後雜湊不符: " + entry.storedPath());
+            }
+            Files.move(tmpSibling, target, StandardCopyOption.REPLACE_EXISTING);
+            if (!entry.sha256().equalsIgnoreCase(computeSha256Hex(target))) {
+                throw new IOException("還原圖檔落地後雜湊不符: " + entry.storedPath());
+            }
+        }
+        return stashed;
+    }
+
+    /** 還原失敗時回復被覆寫的圖檔（原不存在者刪除還原寫入檔）。 */
+    private void rollbackBundleFiles(List<StashedFile> stashed) {
+        for (int i = stashed.size() - 1; i >= 0; i--) {
+            StashedFile s = stashed.get(i);
+            try {
+                if (s.stashCopy() == null) {
+                    secureDeleteQuietly(s.target());
+                } else if (Files.exists(s.stashCopy(), LinkOption.NOFOLLOW_LINKS)) {
+                    Files.createDirectories(s.target().getParent());
+                    Files.copy(s.stashCopy(), s.target(),
+                            StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception e) {
+                LOG.warning("還原失敗回復圖檔失敗: " + s.target() + " - " + e.getMessage());
+            }
+        }
+    }
+
+    /** 遞迴覆寫刪除暫存目錄（bundle 展開／stash 明文不留殘留）。 */
+    private static void deleteTreeQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                    deleteDirQuietly(p);
+                } else {
+                    secureDeleteQuietly(p);
+                }
+            });
+        } catch (IOException e) {
+            LOG.warning("暫存目錄清理失敗: " + dir + " - " + e.getMessage());
+        }
+    }
+
+    /** 最小 JSON 解析器（僅供 manifest.json；物件／陣列／字串／數字／布林／null）。 */
+    private static final class MiniJsonParser {
+        private final String text;
+        private int pos;
+
+        MiniJsonParser(String text) {
+            this.text = text == null ? "" : text;
+        }
+
+        Object parse() throws IOException {
+            Object value = parseValue();
+            skipWs();
+            if (pos != text.length()) {
+                throw new IOException("manifest JSON 尾端有多餘內容");
+            }
+            return value;
+        }
+
+        private void skipWs() {
+            while (pos < text.length() && Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            }
+        }
+
+        private Object parseValue() throws IOException {
+            skipWs();
+            if (pos >= text.length()) {
+                throw new IOException("manifest JSON 不完整");
+            }
+            char c = text.charAt(pos);
+            return switch (c) {
+                case '{' -> parseObject();
+                case '[' -> parseArray();
+                case '"' -> parseString();
+                case 't' -> parseLiteral("true", Boolean.TRUE);
+                case 'f' -> parseLiteral("false", Boolean.FALSE);
+                case 'n' -> parseLiteral("null", null);
+                default -> parseNumber();
+            };
+        }
+
+        private Object parseLiteral(String literal, Object value) throws IOException {
+            if (!text.startsWith(literal, pos)) {
+                throw new IOException("manifest JSON 字面值無效");
+            }
+            pos += literal.length();
+            return value;
+        }
+
+        private Map<String, Object> parseObject() throws IOException {
+            Map<String, Object> map = new java.util.LinkedHashMap<>();
+            pos++;
+            skipWs();
+            if (pos < text.length() && text.charAt(pos) == '}') {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWs();
+                String key = parseString();
+                skipWs();
+                if (pos >= text.length() || text.charAt(pos) != ':') {
+                    throw new IOException("manifest JSON 物件缺少冒號");
+                }
+                pos++;
+                map.put(key, parseValue());
+                skipWs();
+                if (pos < text.length() && text.charAt(pos) == ',') {
+                    pos++;
+                    continue;
+                }
+                if (pos < text.length() && text.charAt(pos) == '}') {
+                    pos++;
+                    return map;
+                }
+                throw new IOException("manifest JSON 物件格式無效");
+            }
+        }
+
+        private List<Object> parseArray() throws IOException {
+            List<Object> list = new ArrayList<>();
+            pos++;
+            skipWs();
+            if (pos < text.length() && text.charAt(pos) == ']') {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(parseValue());
+                skipWs();
+                if (pos < text.length() && text.charAt(pos) == ',') {
+                    pos++;
+                    continue;
+                }
+                if (pos < text.length() && text.charAt(pos) == ']') {
+                    pos++;
+                    return list;
+                }
+                throw new IOException("manifest JSON 陣列格式無效");
+            }
+        }
+
+        private String parseString() throws IOException {
+            if (pos >= text.length() || text.charAt(pos) != '"') {
+                throw new IOException("manifest JSON 字串格式無效");
+            }
+            pos++;
+            StringBuilder sb = new StringBuilder();
+            while (pos < text.length()) {
+                char c = text.charAt(pos++);
+                if (c == '"') {
+                    return sb.toString();
+                }
+                if (c == '\\') {
+                    if (pos >= text.length()) {
+                        break;
+                    }
+                    char esc = text.charAt(pos++);
+                    switch (esc) {
+                        case '"' -> sb.append('"');
+                        case '\\' -> sb.append('\\');
+                        case '/' -> sb.append('/');
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'u' -> {
+                            if (pos + 4 > text.length()) {
+                                throw new IOException("manifest JSON unicode 跳脫不完整");
+                            }
+                            sb.append((char) Integer.parseInt(
+                                    text.substring(pos, pos + 4), 16));
+                            pos += 4;
+                        }
+                        default -> throw new IOException("manifest JSON 跳脫字元無效: " + esc);
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IOException("manifest JSON 字串未結束");
+        }
+
+        private Number parseNumber() throws IOException {
+            int start = pos;
+            while (pos < text.length()
+                    && "-+0123456789.eE".indexOf(text.charAt(pos)) >= 0) {
+                pos++;
+            }
+            if (start == pos) {
+                throw new IOException("manifest JSON 數字格式無效");
+            }
+            String raw = text.substring(start, pos);
+            try {
+                return Long.parseLong(raw);
+            } catch (NumberFormatException e) {
+                try {
+                    return Double.parseDouble(raw);
+                } catch (NumberFormatException e2) {
+                    throw new IOException("manifest JSON 數字格式無效: " + raw);
+                }
+            }
+        }
     }
 
     // ---------- 加密／解密 ----------

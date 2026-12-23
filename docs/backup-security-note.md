@@ -1,6 +1,6 @@
 # 備份安全操作說明（P0-04）
 
-> 適用系統：JAVA-FINAL（schema v16，2026-12-19 Q 批同步標頭；備份機制自 v11 起陸續補齊）｜程式：`BackupService`、`BackupController`
+> 適用系統：JAVA-FINAL（schema v17，2026-12-23 AQ 批同步；備份機制自 v11 起陸續補齊）｜程式：`BackupService`、`BackupController`
 > 相關制度文件：`docs/internal-control-04-backup.md`（IC-04 備份及復原程序）
 >
 > 本文件說明程式實作的備份加密、金鑰保管與輪替、自動排程、異地備份、
@@ -21,8 +21,52 @@
   | 密文 | 其餘 | AES-256-GCM 密文（驗證標籤附於尾端） |
 
 - 備份流程：備份前 `PRAGMA wal_checkpoint(TRUNCATE)`＋`integrity_check`，
-  以 `VACUUM INTO` 產出一致性快照到暫存檔（`*.plain.tmp`，加密完成後立即刪除），
-  再加密寫出。金鑰庫不可用時備份直接失敗，**不產出明文備份**（fail-closed）。
+  以 `VACUUM INTO` 產出一致性快照到擁有者專屬暫存目錄，AP 批起連同
+  附件檔與簽名圖檔打包為 ZIP bundle（見 §1.1）後加密寫出，明文暫存
+  加密完成後覆寫刪除。金鑰庫不可用時備份直接失敗，**不產出明文備份**
+  （fail-closed）。
+
+### 1.1 附件／簽名圖檔納入備份（AP 批，2026-12-23，不升 schema）
+
+- 新備份明文內容為 ZIP bundle（`ZIP_BUNDLE_V1`）置於同一 `ENC1`
+  加密容器內：`database.db`（VACUUM 快照）＋`manifest.json`（格式、
+  建立時間、database 與每檔的相對路徑 `zipPath`／`storedPath`、
+  SHA-256、大小、HMAC 已驗證標記）＋`attachments/`（附件檔，
+  沿用 `attachments/<帳套>/<傳票>/<檔>`）＋`signatures/`（簽名圖檔，
+  由 `attachments/<帳套>/signatures/<使用者>/<檔>` 對映為
+  `signatures/<帳套>/<使用者>/<檔>`；還原落點以 manifest 的
+  `storedPath` 為準）。
+- 打包範圍：DB 引用之未銷毀附件（ACTIVE／VOID）與未銷毀簽名圖檔
+  版本；已銷毀（DESTROYED／destroyed_at）不打包。打包逐檔驗證
+  檔案存在、SHA-256 與 DB 紀錄、HMAC（既有
+  `AttachmentService`／`SignatureImageService` 驗證路徑、共用外部
+  keystore 與金鑰版本），異常如實寫入 manifest `integrity` 宣告
+  （`MISSING`／`SHA_MISMATCH`／`HMAC_MISMATCH`／`KEY_MISSING`，
+  正常為 `OK`）而不中止備份——銷毀前備份正是為遺失／竄改項目
+  銷毀前留存，不得被其阻擋。無 HMAC 簽章的 legacy 附件以
+  manifest 雜湊保護、標記 `hmacVerified=false`。
+- 還原：解密後展開 bundle，驗證 manifest 雜湊／大小、ZIP 項目與
+  manifest 完全對應（無多餘／缺漏／重複、路徑穿越拒絕）、與展開
+  DB 的附件／簽名紀錄逐筆對照（集合一致、DB SHA-256 與 HMAC
+  相符，或 manifest `integrity` 異常宣告與 DB／HMAC 現況一致）；
+  未宣告之不一致拒絕還原（目標庫與圖檔皆未動）並寫審計
+  `RESTORE_BUNDLE_MISMATCH`。宣告異常者如實還原（遺失者不安裝、
+  竄改者還原竄改內容），`RESTORE` 審計記載 `integrityIssues`
+  筆數，還原後附件／簽名驗證仍呈現 `FILE_MISSING`／`MISMATCH`，
+  不假裝完好。通過後 DB 與圖檔一併還原：圖檔安裝至
+  `storedPath` 落點，既有同名檔先暫存，還原中途失敗時圖檔與 DB
+  一併回復；bundle 外的既有檔案**不刪除**（還原不清除未知檔案，
+  孤兒檔須人工複核）。`RESTORE` 審計記載 bundle 格式與檔案數。
+- 排程備份與銷毀前備份同走 `BackupService.backup` 路徑，自動涵蓋
+  圖檔（銷毀前備份還原可回復圖檔；其保存／清理政策見 §8.1 不變）。
+- 復原演練涵蓋圖檔：展開 bundle 並驗證 manifest 雜湊與 HMAC
+  （不安裝圖檔），notes 記載 `bundle=ZIP_BUNDLE_V1; bundle_files=N;
+  bundle_manifest_hmac=ok; bundle_integrity_issues=N`；銷毀前備份到期清理的後續備份解密抽驗
+  同樣驗證 bundle。
+- 舊格式相容：AP 批前純 DB 加密備份（解密後為 SQLite 明文）與舊
+  明文備份維持可還原（明文仍須 CHECKER 明確確認，見 §3），演練
+  notes 記載 `bundle=legacy-db-only`；舊備份不含圖檔，還原不動
+  現行圖檔。
 
 ## 2. 金鑰保管
 
@@ -64,6 +108,8 @@
   產出加密備份取代舊檔。
 - 舊備份無 `.sha256` sidecar 且無 `backup_records` 紀錄時，checksum 視為
   「無參照」放行（見 §5）；有參照者一律比對。
+- AP 批前純 DB 加密備份（`ENC1` 容器內為 SQLite 明文、無 bundle）
+  同樣相容還原，僅不含附件／簽名圖檔（見 §1.1）。
 
 ## 4. 異地備份
 
@@ -145,7 +191,7 @@
   原因）；另寫審計 `RESTORE_DRILL`。
 - 演練驗證「備份檔可解密、可開啟、結構完整」並做上述業務內容檢查
   （借貸平衡、審計雜湊鏈、筆數）；科目餘額與報表正確性仍須另以
-  報表核對，演練不重算餘額、不驗證附件／簽名等其他業務內容；
+  報表核對，演練不重算餘額；AP 批起另驗 bundle 圖檔 manifest／HMAC（不安裝）；
   演練排程與結果追蹤見 IC-04。
 
 ## 8. 自動排程與保留份數（F1／F2）
@@ -161,7 +207,7 @@
   啟用、間隔 24 小時、保留 14 份，開箱即排程（仍僅程式開啟且
   CHECKER 登入時執行，不開 session 後門；異地目錄仍須另行設定）；
   **既有帳套不自動啟用**，未設定者維持停用，須由 CHECKER 自行啟用。
-  附件／簽名圖檔納入備份不在本批，備份仍只含資料庫（見 §8.1）。
+  附件／簽名圖檔納入備份不在本批（AP 批已納入，見 §1.1）。
   本批不改變整體 FAIL 判定與教學／內部原型定位。
 - 失敗寫入 `BACKUP_SCHEDULED_FAILED` 稽核並保存訊息，下次 CHECKER
   登入時 UI 提示、確認後清除；不做 email 等外部通知。
@@ -172,12 +218,13 @@
   正本（帳簿與憑證）保存在帳套內，保存年限約束正本而非備份副本。
   例外：銷毀前備份豁免修剪，見 §8.1。
 
-## 8.1 銷毀前備份保存政策（O 批＋P 批 P1／P2，2026-12-16，不升 schema；現行 schema v16）
+## 8.1 銷毀前備份保存政策（O 批＋P 批 P1／P2，2026-12-16，不升 schema；現行 schema v17，AQ 帳冊銷毀前備份同政策）
 
 銷毀（附件／保管／簽名雙人批次）執行前自動備份走既有加密備份路徑。
-**備份只含資料庫**（`VACUUM INTO` 一致性快照），**不含附件／簽名
-圖檔本身**——還原該備份只能回到銷毀前的資料庫狀態，圖檔檔案不會
-因此復原。此備份的保存政策如下：
+AP 批起備份為 ZIP bundle，**含附件／簽名圖檔本身**（見 §1.1）——
+還原該備份可回到銷毀前的資料庫與圖檔狀態（回復窗口即本政策的
+90 天保存理由）；AP 批前建立的銷毀前備份僅含資料庫。此備份的
+保存政策如下：
 
 - **標記與修剪豁免**：執行前備份於記錄批次備份路徑的同一交易內，
   在 `system_meta`（鍵 `destruction_pre_backup:<備份 SHA-256>`）標記
@@ -271,7 +318,7 @@
   見上。
 - 排程僅在程式開啟且 CHECKER 登入時執行；程式關閉期間不會備份，
   長假後首次登入才補跑到期備份（不補跑多次）。
-- 復原演練業務檢查限於已過帳傳票借貸平衡、審計雜湊鏈與傳票／分錄筆數（N3）；科目餘額、報表正確性與附件／簽名內容仍須另行核對。
+- 復原演練業務檢查限於已過帳傳票借貸平衡、審計雜湊鏈與傳票／分錄筆數（N3），AP 批起另驗 bundle manifest 雜湊與圖檔 HMAC；科目餘額與報表正確性仍須另行核對，演練不安裝圖檔。
 - 完整性檢查無法執行時（租賃上限已滿、路徑拒絕等）還原一律拒絕，
   不提供「略過檢查強制還原」的後門；系統忙時須待連線釋放後重試，
   演練在此情形記 FAIL 並於 notes 帶拒絕原因訊息。

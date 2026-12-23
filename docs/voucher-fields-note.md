@@ -1,6 +1,6 @@
 # 傳票名稱、簽核、保管、期限規則說明（P0-01／P0-02／P1-04）
 
-> 適用：JAVA-FINAL 現行 schema v16（2026-12-19 Q 批同步標頭）。
+> 適用：JAVA-FINAL 現行 schema v17（2026-12-23 AQ 批同步標頭）。
 
 法源：商業會計處理準則第 6 條（記帳憑證欄位）、第 7 條（原始憑證管理）；
 商業會計法第 34 條（逐日登帳，最遲兩個月）、第 38 條（保存年限）。
@@ -27,9 +27,24 @@
 - **未設定警告（E2）**：只警告、不阻擋建立。建立傳票時警告寫入審計
   （`COMPANY_NAME_MISSING_WARNING`），UI 建立成功訊息與系統分頁提示
   顯示警告（`VoucherService.companyNameWarning()`）。
+- **過帳強制（AJ 批）**：`company_name` 空白時 `VoucherService.post`
+  一律拒絕過帳並提示 CHECKER 補設定（服務層落位，本機 UI 與 socket
+  路徑一致）；建立草稿仍只警告＋審計。檢查對象為目前設定值，
+  補設定後既有草稿即可過帳，但其建立時快照不回填（匯出如實顯示
+  未設定）。警告文字同步改為強制敘述（未設定前不得過帳）。
+- **開新帳套初始化（AJ 批）**：帳套選擇畫面新增公司名稱欄位，
+  新增帳套必填；進入帳套後若 `company_name` 空白且欄位有填，
+  以 `VoucherService.initializeCompanyNameIfBlank(name, operator)`
+  寫入（僅空白時、審計 `COMPANY_NAME_SET`、僅 MAKER／CHECKER，
+  ADMIN／AUDITOR 拒絕；已設定不覆寫）。日後改名仍僅 CHECKER。
+- **測試種子（AJ 批揭露）**：僅測試模式（`ledger.test`／
+  `LEDGER_ENV=TEST`）新帳套於 `DbManager.seedNewDatabaseDefaults`
+  種入 `company_name='測試公司（TEST）'`，為既有測試相容措施；
+  正式新帳套不種入，維持空白待填，未填前不得過帳。
 - 設定位置：系統分頁「商業名稱」欄位；僅 **CHECKER** 可改，其餘角色唯讀。
 - 用途：傳票匯出採逐張快照（快照為空如實顯示未設定，不以目前設定回填）。
-- 程式：`VoucherService.getCompanyName()`／`setCompanyName(name, operator)`。
+- 程式：`VoucherService.getCompanyName()`／`setCompanyName(name, operator)`／
+  `initializeCompanyNameIfBlank(name, operator)`（AJ 批）。
 - 注意：系統分頁控制器 `SystemTabController`／`system-tab.fxml` 已接進
   `main.fxml`（`<fx:include fx:id="systemTab" source="system-tab.fxml"/>`），
   可直接在系統分頁設定；亦可由程式呼叫上述方法設定。

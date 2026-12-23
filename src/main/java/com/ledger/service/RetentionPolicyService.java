@@ -809,9 +809,31 @@ public class RetentionPolicyService {
      */
     public void requireDestructionGateForYear(Connection conn, int fiscalYear, LocalDate asOf)
             throws SQLException {
+        requireDestructionGateForYear(conn, fiscalYear, asOf, "VOUCHER");
+    }
+
+    /**
+     * 帳冊本體銷毀閘門（AQ 批）：與 {@link #requireDestructionGateForYear}
+     * 相同三要件（未了結、已登記實際決算完成日、屆滿），年限改以帳簿
+     * BOOK 10 年計（商業會計法第 38 條）。未屆期／未登記結帳日一律
+     * 拒絕（P0-05 拒絕制，不以預設次年 6 月 30 日起算核准）。
+     */
+    public void requireLedgerDestructionGateForYear(Connection conn, int fiscalYear,
+                                                    LocalDate asOf) throws SQLException {
+        requireDestructionGateForYear(conn, fiscalYear, asOf, "BOOK");
+    }
+
+    /**
+     * 年度銷毀閘門（dataType 版）：VOUCHER 為憑證 5 年（J 批附件／保管），
+     * BOOK 為帳簿 10 年（AQ 批帳冊本體）。檢查順序與拒絕模式相同：
+     * 未了結 → 年限屆滿 → 實際完成日登記。
+     */
+    public void requireDestructionGateForYear(Connection conn, int fiscalYear, LocalDate asOf,
+                                              String dataType) throws SQLException {
         if (asOf == null) {
             throw new BusinessException("asOf 不可為空");
         }
+        retentionYears(dataType); // 未知類型先驗證並拋錯（fail-closed）
         ensureTables(conn);
         boolean unsettled = hasUnsettledMattersForYear(conn, fiscalYear)
                 || isYearUnsettled(conn, fiscalYear)
@@ -825,10 +847,10 @@ public class RetentionPolicyService {
         LocalDate closingForExpiry = registered != null
                 ? registered
                 : RetentionPolicy.closingCompletionDateDefault(fiscalYear);
-        if (!RetentionPolicy.DEFAULT.isEligible("VOUCHER", fiscalYear, closingForExpiry, asOf)) {
-            LocalDate expiry = RetentionPolicy.DEFAULT.expiryDate("VOUCHER", fiscalYear, closingForExpiry);
+        if (!RetentionPolicy.DEFAULT.isEligible(dataType, fiscalYear, closingForExpiry, asOf)) {
+            LocalDate expiry = RetentionPolicy.DEFAULT.expiryDate(dataType, fiscalYear, closingForExpiry);
             throw new BusinessException("未達法定保存年限，不得銷毀（商業會計法第 38 條）："
-                    + "VOUCHER／會計年度 " + fiscalYear + " 之保存期限至 "
+                    + dataType + "／會計年度 " + fiscalYear + " 之保存期限至 "
                     + expiry + "，須於 " + expiry.plusDays(1) + "（含）之後方可銷毀");
         }
         if (registered == null) {

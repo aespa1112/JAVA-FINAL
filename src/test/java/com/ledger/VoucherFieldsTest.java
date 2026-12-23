@@ -163,8 +163,14 @@ public class VoucherFieldsTest {
     // ---- P0-01：公司名稱 ----
 
     @Test
-    @DisplayName("VF-04: 公司名稱預設空字串，僅 CHECKER 可改")
+    @DisplayName("VF-04: 公司名稱測試模式種子為測試公司（AJ 批），僅 CHECKER 可改")
     void testVf04_CompanyNameDefaultAndCheckerOnly() {
+        // AJ 批斷言變更（揭露）：公司名稱過帳強制後，測試模式新帳套種入
+        // company_name='測試公司（TEST）'（DbManager.seedNewDatabaseDefaults
+        // 僅測試模式；正式新帳套不種、空白待填），原「預設空字串」改為
+        // 種子值；CHECKER 可清除為空（清除後過帳將被拒，見 BatchAiAjTest）。
+        assertEquals("測試公司（TEST）", voucherService.getCompanyName());
+        voucherService.setCompanyName("", "Bob");
         assertEquals("", voucherService.getCompanyName());
         voucherService.setCompanyName("測試商號股份有限公司", "Bob");
         assertEquals("測試商號股份有限公司", voucherService.getCompanyName());
@@ -382,12 +388,18 @@ public class VoucherFieldsTest {
     // ------------------------------------------------------------------
 
     @Test
-    @DisplayName("VF-12: 建立傳票快照公司名稱，公司改名不影響舊傳票；未設定只警告不擋")
+    @DisplayName("VF-12: 建立傳票快照公司名稱，公司改名不影響舊傳票；未設定建立只警告、過帳拒絕（AJ 批）")
     void testVF12_CompanyNameSnapshot() throws Exception {
         String today = LocalDate.now().toString();
 
+        // AJ 批斷言變更（揭露）：測試模式新帳套種入測試公司名稱，
+        // 先由 CHECKER 清除以模擬未設定；警告文字改為強制敘述
+        // （未設定前不得過帳），建立仍只警告不阻擋。
+        voucherService.setCompanyName("", "Bob");
         // 未設定：警告存在、建立不被阻擋、快照為空、警告寫入審計
         assertTrue(voucherService.companyNameWarning().isPresent(), "未設定應有警告");
+        assertTrue(voucherService.companyNameWarning().orElseThrow().contains("不得過帳"),
+                "AJ 批警告應明示未設定前不得過帳");
         Voucher noName = voucherService.createDraft(today, "VF12 未設定公司名稱", VoucherKind.TRANSFER, "Amy",
                 List.of(entry("1101", "1000.00", "0"), entry("4101", "0", "1000.00")));
         assertEquals("", noName.companyName(), "未設定時快照為空字串");

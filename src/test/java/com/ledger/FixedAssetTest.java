@@ -141,7 +141,7 @@ public class FixedAssetTest {
     @DisplayName("F00: 遷移後 schema_version 為 15（v15），fixed_assets 具備處分／報廢欄位、殘值欄位且狀態含 RETIRED")
     void testF00_SchemaV5() throws SQLException {
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
             boolean hasDisposalDate = false, hasProceeds = false, hasRetiredDate = false, hasVoucherId = false;
             boolean hasSalvage = false;
             try (Statement st = conn.createStatement();

@@ -68,8 +68,8 @@ import javax.imageio.stream.ImageInputStream;
  *
  * <p><b>保存／銷毀政策（L5，schema v15 區段 3）</b>：被任一傳票
  * 快照引用（制單／審核 snapshot id，含 DRAFT／POSTED／VOID）的
- * 簽名版本不得銷毀——傳票列本不銷毀，故被引用版本實務上長期
- * 保留。未被引用的版本可經 J 批雙人銷毀批次（獨立 SIGNATURE
+ * 簽名版本不得銷毀——保留至引用傳票依保存規則處理（AQ 帳冊
+ * 銷毀刪除引用傳票後引用消失，始可申請）。未被引用的版本可經 J 批雙人銷毀批次（獨立 SIGNATURE
  * 批次，{@link DestructionExecutionService}）銷毀：圖檔覆寫刪除、
  * 版本列標記已銷毀保留追溯（不物理刪列）。現行版本可銷毀
  * （離職使用者清理），銷毀後該使用者視為未設定簽名、不回退舊版；
@@ -670,7 +670,7 @@ public class SignatureImageService {
     }
 
     /** HMAC payload：與附件簽章同機制、不同前綴，避免跨用途重放。 */
-    private static String hmacFor(String hexKey, String keyVersion, String username,
+    static String hmacFor(String hexKey, String keyVersion, String username,
                                   int version, String sha256, String contentType) {
         String payload = "USER_SIGNATURE|"
                 + (keyVersion != null ? keyVersion : "v1") + "|"

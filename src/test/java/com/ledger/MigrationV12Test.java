@@ -63,7 +63,7 @@ public class MigrationV12Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "升級後版本應為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "升級後版本應為 17");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
             for (String column : new String[]{"status", "void_reason", "voided_by", "voided_at", "supersedes_id"}) {
                 assertTrue(columnExists(conn, "custody_records", column),
@@ -142,9 +142,9 @@ public class MigrationV12Test {
                     "刪除用量歷史應被觸發器拒絕");
 
             // 遷移稽核紀錄：schema_migrations 一筆＋audit_log 一筆（v11 → v12）
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v11' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v11' AND new_data = 'v17'"));
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
             assertTrue(verification.valid(), "審計雜湊鏈應有效，問題：" + verification.problems());
         }
@@ -158,7 +158,7 @@ public class MigrationV12Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
             st.execute("UPDATE custody_records SET status = 'VOID', void_reason = '誤植', "
                     + "voided_by = 'Bob', voided_at = '2026-03-01 10:00:00'");
             st.execute("UPDATE depreciation_usage_history SET status = 'VOID', "
@@ -178,10 +178,10 @@ public class MigrationV12Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 16"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 17"));
         }
     }
 
@@ -190,7 +190,7 @@ public class MigrationV12Test {
     void freshDatabaseIsCompleteV12() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 17");
             for (String column : new String[]{"status", "void_reason", "voided_by", "voided_at", "supersedes_id"}) {
                 assertTrue(columnExists(conn, "custody_records", column));
                 assertTrue(columnExists(conn, "depreciation_usage_history", column));
@@ -203,9 +203,9 @@ public class MigrationV12Test {
                     + "WHERE type = 'trigger' AND name = 'trg_dep_usage_immutable_update'"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM sqlite_master "
                     + "WHERE type = 'trigger' AND name = 'trg_dep_usage_immutable_delete'"));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v0' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v0' AND new_data = 'v17'"));
         }
     }
 

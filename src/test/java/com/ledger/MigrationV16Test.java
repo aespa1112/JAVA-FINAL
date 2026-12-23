@@ -33,10 +33,10 @@ import static org.junit.jupiter.api.Assertions.*;
  *
  * <p>v15 基準庫以 {@code git show fbdf00fc6b068374f2b08f7fb5fe8d51db0ba075:src/main/resources/sql/schema.sql}
  * 取得 v15 版 schema.sql 建出（非工作目錄的 v16 版），寫入樣本後以
- * {@code DbManager.switchDatabase} 觸發遷移，再斷言版本 16、兩科目
+ * {@code DbManager.switchDatabase} 觸發遷移，再斷言版本 17（經 v16，AQ 批）、兩科目
  * 存在且屬性正確、法規 v2 列內容、v1 列舊敘述不改寫、遷移稽核與
  * 冪等。基準釘選最後一個 v15 版 main 提交 fbdf00f，不可取
- * origin/main——本批合併後 origin/main 將是 v16。</p>
+ * origin/main——現行已是 v17（AQ 批）。</p>
  */
 @TestMethodOrder(MethodOrderer.DisplayName.class)
 public class MigrationV16Test {
@@ -61,13 +61,13 @@ public class MigrationV16Test {
     }
 
     @Test
-    @DisplayName("v16-01: v15 資料庫升級至 v16，合約資產／負債科目與法規 v2 登記生效，v1 列不改寫")
+    @DisplayName("v16-01: v15 資料庫升級至 v17（經 v16），合約資產／負債科目與法規 v2 登記生效，v1 列不改寫")
     void v15DatabaseUpgradesToV16() throws Exception {
         buildV15Database(Paths.get(UPGRADE_DB_PATH).toAbsolutePath().normalize());
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "升級後版本應為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "升級後版本應為 17（AQ 批）");
             assertEquals(DbManager.CURRENT_SCHEMA_VERSION, DbManager.getSchemaVersion(conn));
 
             // 科目表 68 → 70，兩新科目屬性正確、皆末級啟用、流動分類、不掛 parent
@@ -93,9 +93,9 @@ public class MigrationV16Test {
                     "既有帳套 v1 列舊敘述保留為歷史、不改寫");
 
             // 遷移稽核與雜湊鏈
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v15' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v15' AND new_data = 'v17'"));
             AuditDao.ChainVerification verification = new AuditDao().verifyAuditChain(conn);
             assertTrue(verification.valid(), "審計雜湊鏈應有效，問題：" + verification.problems());
             assertEquals(0, count(conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"));
@@ -125,7 +125,7 @@ public class MigrationV16Test {
 
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
             DbManager.migrateToV16(conn);
             DbManager.migrateToV16(conn);
             assertEquals(70, count(conn, "SELECT COUNT(*) FROM accounts"));
@@ -139,20 +139,20 @@ public class MigrationV16Test {
         DbManager.closeCurrent();
         DbManager.switchDatabase(UPGRADE_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn));
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(17, DbManager.getSchemaVersion(conn));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log "
-                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 16"));
+                    + "WHERE action = 'SCHEMA_MIGRATE' AND record_id = 17"));
             assertEquals(70, count(conn, "SELECT COUNT(*) FROM accounts"));
         }
     }
 
     @Test
-    @DisplayName("v16-03: 全新資料庫直接就是完整 v16（70 科目、法規 v2、v1 種子敘述為已登記事實）")
+    @DisplayName("v16-03: 全新資料庫直接就是完整 v17（v16 科目／法規齊全，70 科目、法規 v2、v1 種子敘述為已登記事實）")
     void freshDatabaseIsCompleteV16() throws Exception {
         DbManager.switchDatabase(FRESH_DB_PATH);
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "新鮮庫版本應直接為 17（AQ 批）");
             assertEquals(70, count(conn, "SELECT COUNT(*) FROM accounts"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM accounts WHERE code = '1125' "
                     + "AND name = '合約資產' AND classification = 'CURRENT'"));
@@ -166,9 +166,9 @@ public class MigrationV16Test {
                     + "WHERE regulation_name = '商業會計處理準則' AND version = 'v1'");
             assertTrue(v1Note != null && v1Note.contains("已依官方本文登記為該準則 v2"),
                     "新鮮庫 v1 種子敘述更新為已登記 v2 之事實");
-            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 16"));
+            assertEquals(1, count(conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17"));
             assertEquals(1, count(conn, "SELECT COUNT(*) FROM audit_log WHERE action = 'SCHEMA_MIGRATE' "
-                    + "AND target = 'schema' AND record_id = 16 AND old_data = 'v0' AND new_data = 'v16'"));
+                    + "AND target = 'schema' AND record_id = 17 AND old_data = 'v0' AND new_data = 'v17'"));
         }
     }
 

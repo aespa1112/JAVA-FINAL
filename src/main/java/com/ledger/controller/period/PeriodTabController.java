@@ -444,8 +444,10 @@ host.showError("期初失敗", ex.getMessage());
     //
     // 權限：UI 不另設角色檢查，僅傳目前登入操作人，由服務層強制
     // CHECKER、申請≠核准且執行人≠申請人（L6）；不符時服務層拋
-    // BusinessException，UI 以錯誤對話框呈現。銷毀範圍僅附件檔案與
-    // 保管索引對應關係，傳票列與分錄列保留；執行前自動加密備份，
+    // BusinessException，UI 以錯誤對話框呈現。RETENTION 範圍僅附件
+    // 檔案與保管索引對應關係，傳票列與分錄列保留；AQ LEDGER 批次
+    // 依 BOOK 10 年閘門刪除該年度傳票／分錄（銷毀後報表不可再產，
+    // 確認畫面明示警告）；執行前自動加密備份（含圖檔 bundle），
     // 執行後寫入不可變銷毀證明。系統僅一位 CHECKER 時無法完成核准，
     // 須另建第二位 CHECKER 帳號，不開後門。
     // ------------------------------------------------------------------
@@ -467,7 +469,11 @@ host.showError("期初失敗", ex.getMessage());
 
     /** 批次年度標籤：SIGNATURE 批次無會計年度（fiscal_year=0）。 */
     private String batchYearLabel(DestructionExecutionService.DestructionBatch batch) {
-        return batch.isSignatureBatch() ? "簽名批次（無會計年度）" : batch.fiscalYear() + " 年度";
+        if (batch.isSignatureBatch()) {
+            return "簽名批次（無會計年度）";
+        }
+        return batch.fiscalYear() + " 年度"
+                + (batch.isLedgerBatch() ? "（帳冊本體）" : "");
     }
 
     private String formatDestructionItems(
@@ -478,6 +484,10 @@ host.showError("期初失敗", ex.getMessage());
                 sb.append(String.format("[附件] #%d 傳票 %s（%s）檔案 %s%n    SHA-256: %s 狀態: %s%n",
                         item.attachmentId(), item.voucherId(), item.voucherDate(),
                         item.fileName(), item.sha256Hex(), item.status()));
+            } else if ("VOUCHER".equals(item.itemType())) {
+                sb.append(String.format("[傳票] %s 編號 %s 日期 %s%n    快照 SHA-256: %s 狀態: %s%n",
+                        item.itemKey(), item.fileName(), item.voucherDate(),
+                        item.sha256Hex(), item.status()));
             } else if ("SIGNATURE".equals(item.itemType())) {
                 sb.append(String.format("[簽名] #%d %s v%d 檔案 %s%n    SHA-256: %s 狀態: %s%n",
                         item.signatureId(), item.signatureUsername(),
@@ -566,6 +576,63 @@ host.showError("期初失敗", ex.getMessage());
     }
 
     /**
+     * 申請帳冊銷毀（AQ）：預覽該年度傳票清單＋報表不可再產警告
+     * 確認後，填理由建立 LEDGER 批次。BOOK 10 年閘門、前置條件
+     * （附件先銷毀、保管非 ACTIVE）與雙人規則由服務層強制；核准／
+     * 執行／取消與其他批次共用按鈕。
+     */
+    @FXML
+    public void onRequestLedgerDestruction() {
+        askFiscalYear("申請帳冊銷毀",
+                "帳冊本體銷毀申請（帳簿保存 10 年；僅 CHECKER，核准須為另一位 CHECKER）")
+                .ifPresent(year -> {
+                    try {
+                        var preview = destructionService.previewLedgerDestructionScope(
+                                year, currentOperator());
+                        String body = "將銷毀 " + year + " 年度帳冊本體共 " + preview.size()
+                                + " 張傳票及其分錄（刪除傳票／分錄列）：\n\n"
+                                + formatDestructionItems(preview)
+                                + "\n警告：銷毀不可逆。銷毀後該年度試算表／財務報表／"
+                                + "總分類帳不可再產，附註勾稽與稅務匯出（401／扣繳／"
+                                + "營所稅）該年度資料不可再組裝，比較期報表上期欄位為空；"
+                                + "僅保留銷毀證明、審計鏈與銷毀前備份保存期間（90 天政策）"
+                                + "內的回復窗口，不假裝可回復。\n"
+                                + "申請後須由另一位 CHECKER 核准，執行人不得為申請人；"
+                                + "執行前系統將自動加密備份（含附件／簽名圖檔）並寫入"
+                                + "不可變銷毀證明。\n"
+                                + "外部未了結事項（訴訟、稅務查核等）請先人工確認不存在。";
+                        if (!confirmWithText("申請帳冊銷毀", year + " 年度帳冊銷毀清單確認", body)) {
+                            host.showWarn("已取消", "未提出帳冊銷毀申請");
+                            return;
+                        }
+                        TextInputDialog reasonDlg = new TextInputDialog();
+                        reasonDlg.setTitle("申請帳冊銷毀");
+                        reasonDlg.setHeaderText("銷毀原因（必填，將寫入審計與銷毀證明）");
+                        reasonDlg.setContentText("原因：");
+                        reasonDlg.showAndWait().ifPresent(reason -> {
+                            if (reason.trim().isEmpty()) {
+                                host.showWarn("已取消", "帳冊銷毀申請必須填寫原因");
+                                return;
+                            }
+                            try {
+                                var batch = destructionService.requestLedgerDestruction(
+                                        year, reason.trim(), currentOperator());
+                                host.showInfo("申請已建立",
+                                        String.format("帳冊銷毀批次 %s 已建立（狀態 %s，申請人 %s）。%n"
+                                                        + "請由另一位 CHECKER 核准後再執行。",
+                                                batch.id(), batch.status(), batch.requestedBy()));
+                                host.refreshAudits();
+                            } catch (Exception e) {
+                                host.showError("申請失敗", e.getMessage());
+                            }
+                        });
+                    } catch (Exception e) {
+                        host.showError("申請失敗", e.getMessage());
+                    }
+                });
+    }
+
+    /**
      * 申請簽名銷毀（L5）：預覽全部未銷毀簽名版本與引用狀況，輸入欲
      * 銷毀版本編號（逗號分隔）後確認建立 SIGNATURE 批次。被傳票引用
      * 者不可銷毀；現行版本銷毀後該使用者視為未設定簽名，確認畫面
@@ -583,7 +650,7 @@ host.showError("期初失敗", ex.getMessage());
             }
             StringBuilder sb = new StringBuilder();
             sb.append("簽名保存／銷毀政策：被任一傳票快照引用（制單／審核，含草稿）")
-                    .append("的版本不得銷毀，傳票列本不銷毀、被引用版本實務上長期保留；")
+                    .append("的版本不得銷毀，保留至引用傳票依保存規則處理（帳冊銷毀刪除引用傳票後始可申請）；")
                     .append("未被引用者可經雙人批次銷毀（不受憑證保存年限閘門約束，")
                     .append("雙人核准／執行前備份／銷毀證明不減）。使用者離職／停用")
                     .append("不自動刪除簽名。\n\n");
@@ -671,7 +738,11 @@ host.showError("期初失敗", ex.getMessage());
                                     + (batch.isSignatureBatch()
                                             ? "\n簽名批次：被傳票引用之版本不得銷毀（核准時重驗）；"
                                                     + "含現行版本時，銷毀後該使用者視為未設定簽名。"
-                                            : "");
+                                            : batch.isLedgerBatch()
+                                                    ? "\n帳冊批次（BOOK 10 年）：執行後該年度傳票／"
+                                                            + "分錄將刪除、報表不可再產，僅保留證明、"
+                                                            + "審計鏈與銷毀前備份窗口。"
+                                                    : "");
                             if (!confirmWithText("核准銷毀", "確認核准此銷毀批次", body)) {
                                 host.showWarn("已取消", "未核准銷毀批次");
                                 return;
@@ -711,11 +782,17 @@ host.showError("期初失敗", ex.getMessage());
                                                     + "不可逆。含現行版本時，銷毀後該使用者視為未設定"
                                                     + "簽名（不回退舊版）。被傳票引用之版本執行時重驗、"
                                                     + "引用出現即拒絕。"
-                                            : "\n警告：執行後附件檔案將覆寫刪除、保管索引標記已銷毀，"
-                                                    + "不可逆。")
+                                            : batch.isLedgerBatch()
+                                                    ? "\n警告：執行後該年度傳票／分錄將刪除（單一交易，"
+                                                            + "不可逆），試算表／財務報表／總分類帳不可再產，"
+                                                            + "附註勾稽與稅務匯出該年度資料不可再組裝，比較期"
+                                                            + "上期欄位為空；僅保留銷毀證明、審計鏈與銷毀前"
+                                                            + "備份保存期間內回復窗口。"
+                                                    : "\n警告：執行後附件檔案將覆寫刪除、保管索引標記已銷毀，"
+                                                            + "不可逆。")
                                     + "執行人不得為申請人（須由核准人或其他 CHECKER 執行，"
                                     + "服務層強制）。執行前系統將自動加密備份，備份失敗即中止銷毀。"
-                                    + "部分失敗時將如實呈現，可修復後重跑未銷毀項。";
+                                    + "附件／保管／簽名部分失敗時將如實呈現，可修復後重跑未銷毀項；帳冊銷毀為單一交易，失敗整筆回滾。";
                             if (!confirmWithText("執行銷毀", "確認執行銷毀（不可逆）", body)) {
                                 host.showWarn("已取消", "未執行銷毀");
                                 return;

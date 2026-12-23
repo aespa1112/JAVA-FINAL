@@ -1,6 +1,6 @@
 # 固定資產折舊方法說明（v10，P1-02＋C2 用量型補完；v12 H3 用量作廢更正、H4 按量法批次折舊、I1 批次折舊 UI 入口、I2 跳過分類結構化原因碼、I3 用量更正連動未過帳草稿、N2 連動範圍補齊、Q 批取得／處分／報廢 UI 入口）
 
-> 適用：`aespa1112/JAVA-FINAL`，現行 schema v16（折舊方法欄位自 v9／v10／v12 起：
+> 適用：`aespa1112/JAVA-FINAL`，現行 schema v17（折舊方法欄位自 v9／v10／v12 起：
 > `fixed_assets.depreciation_method`，
 > 預設 `STRAIGHT_LINE`；變更歷程表 `depreciation_method_history`；
 > 用量型預估總量 `estimated_total_units`／`estimated_total_hours` 持久化於主檔，
@@ -174,10 +174,19 @@
   作廢或已紅字沖銷的原分錄不計入，耐用年限追補／迴轉與處分／報廢
   分錄不計入）。未登記資產的通用調整分錄、或摘要未含完整標籤的
   手工分錄不在防護範圍內，其累計上限仍由提足檢查控管。
+  **手工折舊警告（AJ 批）**：過帳時若分錄借記折舊費用科目
+  （5208 或科目名稱含「折舊費用」，查科目表）且摘要非
+  「【調整】折舊費用」專屬標籤，寫 `MANUAL_DEPRECIATION_WARNING`
+  審計供追蹤、**不阻擋過帳**；處分／報廢補提、耐用年限追補等
+  系統路徑摘要非該標籤，借記折舊費用時亦觸發警告（僅審計）。
+  未登記資產文件揭露維持：手工分錄仍不在重複提列防護範圍。
 - **取得／處分／報廢 UI（Q 批）**：系統設定分頁入口（此前僅服務層）：
   金額以元輸入轉分（minor units），建立草稿並同步登記／更新主檔，
   僅 MAKER 制單由服務層強制、過帳須另一位 CHECKER；處分／報廢
-  建立草稿即標記 DISPOSED／RETIRED，草稿作廢不回復狀態，UI 明示。
+  建立草稿即標記 DISPOSED／RETIRED；草稿作廢同交易回復 ACTIVE
+  並清除處分欄位（AJ 批，審計 `ASSET_STATUS_RESTORED`；狀態已被
+  覆蓋者不改動、審計 `ASSET_STATUS_RESTORE_SKIPPED` 警告人工
+  處理；物理刪除處分草稿不回復，為已知限制），UI 明示。
   JavaFX 視覺已於 2026-12-22 本機 Xvfb 驗證（10 畫面渲染、125%／150% 縮放模擬、表頭字型偵測落 Noto Sans CJK TC）；Windows 桌面仍待確認（表頭實際落微軟正黑體、範例傳票 PDF 中文呈現）（靜態接線見 `FxmlWiringTest` 與
   `FixedAssetLifecycleUiTest`）。
 

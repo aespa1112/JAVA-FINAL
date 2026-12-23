@@ -106,7 +106,7 @@ import java.util.Map;
  * 操作者、不做自己的角色判斷，權限不足時顯示服務層訊息。金額
  * 以元輸入、經 {@link MoneyUtil#toMinor(String)} 轉為分
  * （minor units）傳入服務層。處分／報廢於建立草稿時即標記
- * DISPOSED／RETIRED，草稿作廢不回復狀態，UI 明示警告。</p>
+ * DISPOSED／RETIRED，草稿作廢回復 ACTIVE（AJ 批，見 VoucherService.voidDraft），UI 明示。</p>
  */
 public class SystemTabController {
 

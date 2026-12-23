@@ -80,9 +80,12 @@ public class FixedAssetLifecycleUiTest {
             assertNotNull(SystemTabController.class.getMethod(handler),
                     "SystemTabController 應有 public 方法 " + handler);
         }
-        // 處分／報廢建立草稿即標記狀態、草稿作廢不回復，UI 須明示
-        assertTrue(fxml.contains("草稿日後作廢不會回復資產狀態"),
-                "UI 應明示處分／報廢狀態標記不可逆警告");
+        // AJ 批斷言變更（揭露）：處分／報廢建立草稿即標記狀態，
+        // 草稿作廢改為回復 ACTIVE，UI 須明示新行為（原「不會回復」敘述移除）
+        assertTrue(fxml.contains("草稿日後作廢將回復資產狀態為 ACTIVE"),
+                "UI 應明示處分／報廢草稿作廢回復 ACTIVE（AJ 批）");
+        assertFalse(fxml.contains("作廢不會回復"),
+                "UI 不得再宣稱作廢不回復（AJ 批已改為回復）");
     }
 
     @Test

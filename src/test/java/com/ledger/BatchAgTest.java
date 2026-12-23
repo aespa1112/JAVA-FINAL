@@ -149,7 +149,7 @@ public class BatchAgTest {
         assertEquals(14, settings.retentionCount());
 
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "AG 批不升 schema");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "AG 批不升 schema（現行 v17，AQ 批）");
         }
     }
 
@@ -201,7 +201,7 @@ public class BatchAgTest {
     }
 
     @Test
-    @DisplayName("AG04: 既有帳套升級路徑（v15→v16）不寫入 AG 預設，維持舊預設回傳")
+    @DisplayName("AG04: 既有帳套升級路徑（v15→v17）不寫入 AG 預設，維持舊預設回傳")
     void testAG04_UpgradePathDoesNotSeedDefaults() throws SQLException {
         deleteAgMetaKeys();
         try (Connection conn = DbManager.get(); Statement st = conn.createStatement()) {
@@ -212,7 +212,7 @@ public class BatchAgTest {
         reopenDatabase();
 
         try (Connection conn = DbManager.get()) {
-            assertEquals(16, DbManager.getSchemaVersion(conn), "升級應完成至 v16");
+            assertEquals(17, DbManager.getSchemaVersion(conn), "升級應完成至 v17");
         }
         for (String key : AG_META_KEYS) {
             assertNull(metaValue(key), "升級路徑不得寫入 " + key);
