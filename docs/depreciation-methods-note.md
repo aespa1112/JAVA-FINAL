@@ -178,7 +178,7 @@
   金額以元輸入轉分（minor units），建立草稿並同步登記／更新主檔，
   僅 MAKER 制單由服務層強制、過帳須另一位 CHECKER；處分／報廢
   建立草稿即標記 DISPOSED／RETIRED，草稿作廢不回復狀態，UI 明示。
-  JavaFX 視覺啟動未驗證（靜態接線見 `FxmlWiringTest` 與
+  JavaFX 視覺已於 2026-12-22 本機 Xvfb 驗證（10 畫面渲染、125%／150% 縮放模擬、表頭字型偵測落 Noto Sans CJK TC）；Windows 桌面仍待確認（表頭實際落微軟正黑體、範例傳票 PDF 中文呈現）（靜態接線見 `FxmlWiringTest` 與
   `FixedAssetLifecycleUiTest`）。
 
 ## 7. 已知限制
