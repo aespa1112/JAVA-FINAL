@@ -228,6 +228,17 @@ AY 批（不升 schema）：超大類拆分——DbManager 遷移實作拆至
 DbMigrationRunner（3560→2388 行）、BackupService manifest 編解碼
 拆至 BackupBundleCodec、DestructionExecutionService 靜態輔助拆至
 LedgerDestructionExecutor，公開 API 與行為不變；
+AZ 批（不升 schema）：程式拆成五個可獨立啟動的部署單元——
+系統server（SystemServerMain headless 入口、更新公鑰 env 與
+--gen-release-key）、系統後台（SystemAdminApp）、客戶伺服器
+（CustomerServerMain，系統連結 env 接線＋60 秒心跳）、客戶
+伺服器後台（新 CustomerAdminApp：伺服器資訊／工作站連線與
+強制登出／使用者／帳套授權／備份狀態／系統連結狀態，經
+socket 操作不直連 DB，新增後台操作 436-438 ADMIN／CHECKER
+唯讀）、工作站（RemoteWorkstationApp）；Launcher 單元分派、
+pom release profile 產五單元 classifier fat jar、run-* 啟動
+腳本各一（桌面單機版 run.bat 保留），部署拓撲與邊界揭露
+（邏輯邊界）見 docs/deployment-units.md；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。
