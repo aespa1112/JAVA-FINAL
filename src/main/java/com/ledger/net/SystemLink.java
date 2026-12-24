@@ -17,9 +17,30 @@ import java.util.function.Predicate;
 public final class SystemLink implements AutoCloseable {
 
     private final WorkstationClient client;
+    private volatile String nodeTenantId;
+    private volatile String nodeToken;
 
     private SystemLink(WorkstationClient client) {
         this.client = client;
+    }
+
+    /**
+     * 設定節點憑證（Batch AV 第 4 項）：租戶 id＋管理員核發的節點 token。
+     * 心跳／更新檢查／下載自動附帶；未設定時伺服器 fail-closed 拒絕。
+     * token 不入 log。
+     */
+    public SystemLink withNodeCredentials(String tenantId, String nodeToken) {
+        this.nodeTenantId = tenantId;
+        this.nodeToken = nodeToken;
+        return this;
+    }
+
+    private Payload nodePayload(String tenantId) {
+        Payload p = Payload.create()
+                .putString(SystemServer.F_TENANT_ID,
+                        tenantId != null ? tenantId : nodeTenantId);
+        if (nodeToken != null) p.putString(SystemServer.F_NODE_TOKEN, nodeToken);
+        return p;
     }
 
     public static SystemLink connect(String host, int port,
@@ -29,14 +50,12 @@ public final class SystemLink implements AutoCloseable {
 
     /** 心跳：回報租戶與目前版本，回授權狀態與最新版本資訊。 */
     public Payload heartbeat(String tenantId, String currentVersion) throws IOException {
-        return client.request(Protocol.MSG_NODE_HEARTBEAT, Payload.create()
-                .putString(SystemServer.F_TENANT_ID, tenantId)
+        return client.request(Protocol.MSG_NODE_HEARTBEAT, nodePayload(tenantId)
                 .putString(SystemServer.F_VERSION, currentVersion));
     }
 
     public Payload checkUpdate(String tenantId, String currentVersion) throws IOException {
-        return client.request(Protocol.MSG_UPDATE_CHECK, Payload.create()
-                .putString(SystemServer.F_TENANT_ID, tenantId)
+        return client.request(Protocol.MSG_UPDATE_CHECK, nodePayload(tenantId)
                 .putString(SystemServer.F_VERSION, currentVersion));
     }
 
@@ -44,7 +63,7 @@ public final class SystemLink implements AutoCloseable {
     public DownloadedUpdate downloadUpdate(String version) throws IOException {
         // 重用附件下載的串流收集機制：以 UPDATE_DOWNLOAD 訊息送出
         byte[] pkg = client.downloadStream(Protocol.MSG_UPDATE_DOWNLOAD,
-                Payload.create().putString(SystemServer.F_VERSION, version));
+                nodePayload(null).putString(SystemServer.F_VERSION, version));
         Payload meta = client.lastDownloadMeta();
         return new DownloadedUpdate(version, pkg,
                 meta.getString(Operations.F_SHA256),

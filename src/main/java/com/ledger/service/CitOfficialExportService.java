@@ -2925,6 +2925,7 @@ public class CitOfficialExportService {
         return fields;
     }
 
+    @SafeVarargs
     private static List<FieldDef> concatFields(List<FieldDef>... parts) {
         List<FieldDef> fields = new ArrayList<>();
         for (List<FieldDef> part : parts) {

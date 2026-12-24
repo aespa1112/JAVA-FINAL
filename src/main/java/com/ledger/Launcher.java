@@ -1,12 +1,29 @@
 package com.ledger;
 
+import com.ledger.net.UpdateManager;
+
+import java.nio.file.Path;
+
 /**
- * 獨立啟動引導類別。
- * 不繼承 javafx.application.Application，解決 Java 11+ 在 IDE (VS Code) 直接以 Classpath
- * 執行時出現 "JavaFX runtime components are missing" 的限制，支援一鍵直接執行與偵錯。
+ * 發行打包入口（Batch AX，優化建議第 6 項）。
+ *
+ * <p>fat jar（shade）主類別不得繼承 JavaFX Application（模組路徑外
+ * 啟動限制），故以本類別為 Manifest Main-Class 轉呼叫 {@link App}。
+ * 啟動前先套用待更新 staging（Windows 執行中 jar 被鎖定時，更新先
+ * 落 staging 檔，待程式重啟時於此換檔，見 {@link UpdateManager}）。</p>
  */
-public class Launcher {
+public final class Launcher {
+
+    private Launcher() {
+    }
+
     public static void main(String[] args) {
+        try {
+            Path dir = Path.of(System.getProperty("ledger.installDir", "."));
+            UpdateManager.applyPendingUpdate(dir.resolve("app.jar"), dir.resolve("version.txt"));
+        } catch (Exception e) {
+            System.err.println("待更新套用失敗，沿用目前版本: " + e.getMessage());
+        }
         App.main(args);
     }
 }

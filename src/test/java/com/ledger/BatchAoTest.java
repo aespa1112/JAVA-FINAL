@@ -189,6 +189,12 @@ public class BatchAoTest {
 
             // 正確分塊發布（mandatory＋二次確認）→ 下載核對內容與簽章
             publishChunked(sysAdmin, "2.0.0", pkg, signature, true, true);
+            // Batch AV 第 4 項：節點 token 核發後才可下載
+            sysAdmin.request(Protocol.MSG_TENANT_SET_STATUS, Payload.create()
+                    .putString(SystemServer.F_TENANT_ID, "tenant-a")
+                    .putString(SystemServer.F_TENANT_STATUS, "ACTIVE")
+                    .putString(SystemServer.F_NODE_TOKEN, "node-token-a"));
+            link.withNodeCredentials("tenant-a", "node-token-a");
             var downloaded = link.downloadUpdate("2.0.0");
             assertArrayEquals(pkg, downloaded.packageBytes());
             assertEquals(signature, downloaded.signatureBase64());

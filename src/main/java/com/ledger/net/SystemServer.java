@@ -59,6 +59,12 @@ public final class SystemServer implements AutoCloseable {
     public static final int F_RELEASE_LINE = 306;
     public static final int F_NODE_LINE = 307;
     public static final int F_LATEST_VERSION = 308;
+    /** 節點 token（Batch AV 第 4 項）：管理員核發，伺服器僅存 SHA-256 雜湊。 */
+    public static final int F_NODE_TOKEN = 309;
+    /** 連線池上限（Batch AV 第 4 項）：超過即拒絕新連線，防殭屍連線耗盡執行緒。 */
+    public static final int MAX_CONNECTIONS = 64;
+    /** 讀取逾時毫秒：搭配 client 60 秒心跳保活，殭屍連線自動釋放。 */
+    public static final int READ_TIMEOUT_MILLIS = 180_000;
     /** 更新包總長上限 64 MiB（AO 批分塊發布揭露上限，BEGIN 宣告超過即拒絕）。 */
     public static final long MAX_RELEASE_PACKAGE_BYTES = 64L * 1024 * 1024;
     private static final int RELEASE_CHUNK_BYTES = 256 * 1024;
@@ -146,6 +152,12 @@ public final class SystemServer implements AutoCloseable {
             try (Connection c = open(); Statement st = c.createStatement()) {
                 st.execute("CREATE TABLE IF NOT EXISTS sys_admins (username TEXT PRIMARY KEY, password TEXT)");
                 st.execute("CREATE TABLE IF NOT EXISTS sys_tenants (tenant_id TEXT PRIMARY KEY, status TEXT, updated_at TEXT)");
+                // Batch AV 第 4 項：節點 token 雜湊欄（舊 DB 補欄，冪等）
+                try {
+                    st.execute("ALTER TABLE sys_tenants ADD COLUMN node_token_hash TEXT");
+                } catch (Exception ignored) {
+                    // 欄已存在
+                }
                 st.execute("CREATE TABLE IF NOT EXISTS sys_releases (version TEXT PRIMARY KEY, sha256 TEXT, signature TEXT, mandatory INTEGER, package BLOB, published_at TEXT)");
                 st.execute("CREATE TABLE IF NOT EXISTS sys_nodes (tenant_id TEXT PRIMARY KEY, version TEXT, last_heartbeat TEXT)");
                 try (PreparedStatement ps = c.prepareStatement(
@@ -165,17 +177,17 @@ public final class SystemServer implements AutoCloseable {
     public synchronized int start(int port, InetAddress bind) throws IOException {
         serverSocket = (SSLServerSocket) sslContext.getServerSocketFactory()
                 .createServerSocket(port, 50, bind);
-        executor = Executors.newCachedThreadPool(r -> {
-            Thread t = new Thread(r, "system-server-conn");
-            t.setDaemon(true);
-            return t;
-        });
+        executor = boundedPool("system-server-conn");
         running.set(true);
         Thread accept = new Thread(() -> {
             while (running.get()) {
                 try {
                     SSLSocket s = (SSLSocket) serverSocket.accept();
-                    executor.submit(() -> handleConnection(s));
+                    try {
+                        executor.submit(() -> handleConnection(s));
+                    } catch (java.util.concurrent.RejectedExecutionException e) {
+                        try { s.close(); } catch (IOException ignored) { }
+                    }
                 } catch (IOException e) {
                     if (running.get()) LOG.log(Level.WARNING, "accept 失敗", e);
                 }
@@ -202,6 +214,39 @@ public final class SystemServer implements AutoCloseable {
         if (executor != null) executor.shutdownNow();
     }
 
+    /** 有上限連線池（Batch AV 第 4 項）：64 執行緒＋64 佇列，超過拒絕。 */
+    static ExecutorService boundedPool(String name) {
+        return new java.util.concurrent.ThreadPoolExecutor(
+                MAX_CONNECTIONS, MAX_CONNECTIONS, 60, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.ArrayBlockingQueue<>(MAX_CONNECTIONS),
+                r -> {
+                    Thread t = new Thread(r, name);
+                    t.setDaemon(true);
+                    return t;
+                });
+    }
+
+    /**
+     * 節點 token 認證（Batch AV 第 4 項）：租戶須先由管理員核發 token
+     * （MSG_TENANT_SET_STATUS 附 F_NODE_TOKEN，僅存雜湊）；心跳／更新
+     * 檢查／下載未帶或不符一律拒絕，未核發租戶亦拒絕（fail-closed）。
+     */
+    private boolean nodeAuthenticated(Connection c, String tenantId, String nodeToken)
+            throws Exception {
+        if (tenantId == null || nodeToken == null || nodeToken.isBlank()) return false;
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT node_token_hash FROM sys_tenants WHERE tenant_id=?")) {
+            ps.setString(1, tenantId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return false;
+                String stored = rs.getString(1);
+                return stored != null && MessageDigest.isEqual(
+                        stored.getBytes(StandardCharsets.UTF_8),
+                        hashToken(nodeToken).getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
     private void handleConnection(SSLSocket socket) {
         boolean[] helloDone = {false};
         // 本連線核發的 admin token 雜湊：登出／重複登入／斷線時清理（Batch AS 健檢 P1）
@@ -209,6 +254,7 @@ public final class SystemServer implements AutoCloseable {
         connections.add(socket);
         try (socket) {
             socket.setUseClientMode(false);
+            socket.setSoTimeout(READ_TIMEOUT_MILLIS);
             while (running.get()) {
                 Protocol.Frame frame = Protocol.readFrame(socket.getInputStream());
                 if (frame == null) break;
@@ -245,6 +291,8 @@ public final class SystemServer implements AutoCloseable {
                         }
                         reply(socket, Protocol.MSG_RESPONSE, frame.requestId(), Payload.create());
                     }
+                    case Protocol.MSG_HEARTBEAT ->
+                            reply(socket, Protocol.MSG_RESPONSE, frame.requestId(), Payload.create());
                     case Protocol.MSG_NODE_HEARTBEAT, Protocol.MSG_UPDATE_CHECK ->
                             handleNode(socket, frame, req);
                     case Protocol.MSG_UPDATE_DOWNLOAD -> handleDownload(socket, frame, req);
@@ -302,6 +350,11 @@ public final class SystemServer implements AutoCloseable {
         boolean mandatory = false;
         synchronized (dbLock) {
             try (Connection c = open()) {
+                if (!nodeAuthenticated(c, tenantId, req.getString(F_NODE_TOKEN))) {
+                    replyError(socket, frame.requestId(), Protocol.ERR_UNAUTHENTICATED,
+                            "節點 token 未核發或不符");
+                    return;
+                }
                 try (PreparedStatement ps = c.prepareStatement(
                         "SELECT status FROM sys_tenants WHERE tenant_id=?")) {
                     ps.setString(1, tenantId);
@@ -342,6 +395,15 @@ public final class SystemServer implements AutoCloseable {
 
     private void handleDownload(SSLSocket socket, Protocol.Frame frame, Payload req) throws Exception {
         String version = req.getString(F_VERSION);
+        synchronized (dbLock) {
+            try (Connection c = open()) {
+                if (!nodeAuthenticated(c, req.getString(F_TENANT_ID), req.getString(F_NODE_TOKEN))) {
+                    replyError(socket, frame.requestId(), Protocol.ERR_UNAUTHENTICATED,
+                            "節點 token 未核發或不符");
+                    return;
+                }
+            }
+        }
         byte[] pkg = null;
         String sha = null;
         String signature = null;
@@ -424,13 +486,20 @@ public final class SystemServer implements AutoCloseable {
                                     "停用租戶為敏感操作，須二次確認（confirm=true）後再送出");
                             return;
                         }
+                        String nodeToken = req.getString(F_NODE_TOKEN);
                         try (PreparedStatement ps = c.prepareStatement(
-                                "INSERT INTO sys_tenants (tenant_id, status, updated_at) VALUES (?,?,?) "
+                                "INSERT INTO sys_tenants (tenant_id, status, updated_at, node_token_hash) "
+                                        + "VALUES (?,?,?,?) "
                                         + "ON CONFLICT(tenant_id) DO UPDATE SET status=excluded.status, "
-                                        + "updated_at=excluded.updated_at")) {
+                                        + "updated_at=excluded.updated_at, "
+                                        + "node_token_hash=COALESCE(excluded.node_token_hash, "
+                                        + "sys_tenants.node_token_hash)")) {
                             ps.setString(1, tenantId);
                             ps.setString(2, status);
                             ps.setString(3, Instant.now().toString());
+                            // Batch AV：核發／輪替節點 token 僅存雜湊，未附則保留舊值
+                            ps.setString(4, nodeToken == null || nodeToken.isBlank()
+                                    ? null : hashToken(nodeToken));
                             ps.executeUpdate();
                         }
                         reply(socket, Protocol.MSG_RESPONSE, frame.requestId(), Payload.create());

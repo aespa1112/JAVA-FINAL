@@ -75,14 +75,27 @@ public class RemoteWorkstationApp extends Application {
             statusLabel.setText("埠格式錯誤");
             return;
         }
-        String pinned = System.getProperty("ledger.pinnedFingerprint", "");
+        String pinnedProp = System.getProperty("ledger.pinnedFingerprint", "");
+        PinnedFingerprints pins = new PinnedFingerprints();
         AtomicReference<String> seen = new AtomicReference<>();
         new Thread(() -> {
             WorkstationClient c = null;
             try {
                 c = WorkstationClient.connect(host, port, fp -> {
                     seen.set(fp);
-                    if (!pinned.isEmpty()) return fp.equalsIgnoreCase(pinned);
+                    // Batch AV 第 3 項：指紋持久化比對；變更＝疑似 MITM，警告並拒絕
+                    try {
+                        if (!pinnedProp.isEmpty()) return fp.equalsIgnoreCase(pinnedProp);
+                        PinnedFingerprints.Verdict verdict = pins.verify(host, port, fp);
+                        if (verdict == PinnedFingerprints.Verdict.MATCH) return true;
+                        if (verdict == PinnedFingerprints.Verdict.MISMATCH) {
+                            Platform.runLater(() -> statusLabel.setText(
+                                    "警告：伺服器憑證指紋與釘選不符，疑似中間人攻擊，已拒絕連線"));
+                            return false;
+                        }
+                    } catch (Exception e) {
+                        return false;
+                    }
                     // TOFU：首次連線顯示指紋供人工核對
                     // Batch AS（健檢 P2）：CountDownLatch 取代 wait/notify
                     AtomicBoolean accepted = new AtomicBoolean(false);
@@ -103,7 +116,9 @@ public class RemoteWorkstationApp extends Application {
                         Thread.currentThread().interrupt();
                         return false;
                     }
-                    if (accepted.get()) System.setProperty("ledger.pinnedFingerprint", fp);
+                    if (accepted.get()) {
+                        try { pins.pin(host, port, fp); } catch (Exception ignored) { }
+                    }
                     return accepted.get();
                 });
                 Payload login = c.login(user, pass);
@@ -129,12 +144,15 @@ public class RemoteWorkstationApp extends Application {
                 new Tab("科目", accountTab()),
                 new Tab("工作站管理", workstationTab()),
                 new Tab("系統", systemTab()));
+        // Batch AW 第 5 項：長尾功能分頁（制單/附件/期間/報表/稅務/
+        // 附註/資產/使用者/銷毀/租戶授權），角色由伺服器強制
+        tabs.getTabs().addAll(new RemoteLongTailTabs(client, statusLabel, stage).tabs());
         tabs.getTabs().forEach(t -> t.setClosable(false));
         BorderPane root = new BorderPane(tabs);
         statusLabel.setText("已登入: " + username + "（" + role + "）");
         root.setBottom(statusLabel);
         stage.setTitle("遠端工作站 — " + username);
-        stage.setScene(new Scene(root, 900, 600));
+        stage.setScene(new Scene(root, 1100, 700));
     }
 
     private VBox voucherTab() {
