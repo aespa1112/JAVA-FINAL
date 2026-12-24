@@ -1,0 +1,22 @@
+# Batch AU 第 1 項：GitHub Actions 自動化測試。
+# MigrationV9–V17Test 以 git show <commit>:.../schema.sql 讀歷史 schema，
+# checkout 必須 fetch-depth: 0，否則歷史物件缺失測試會失敗。
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Run tests
+        run: mvn -B test
