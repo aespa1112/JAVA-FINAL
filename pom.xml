@@ -80,12 +80,13 @@
             <artifactId>log4j-api</artifactId>
             <version>2.23.1</version>
         </dependency>
-        <!-- Batch AS（健檢 P3）：log4j-api 實作橋接至專案統一的
-             java.util.logging，消除 POI 匯出／測試的
-             "Log4j2 could not find a logging implementation" 警告 -->
+        <!-- Batch AT（更正 AS 健檢 P3）：log4j-to-jul 將 log4j-api
+             導向專案統一的 java.util.logging，消除 POI 匯出／測試的
+             "Log4j2 could not find a logging implementation" 警告。
+             AS 誤用 log4j-jul（JUL→Log4j2，方向相反） -->
         <dependency>
             <groupId>org.apache.logging.log4j</groupId>
-            <artifactId>log4j-jul</artifactId>
+            <artifactId>log4j-to-jul</artifactId>
             <version>2.23.1</version>
         </dependency>
         <dependency>

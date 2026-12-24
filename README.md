@@ -206,8 +206,10 @@ F_SHA256 強制、數字格式錯誤回業務錯誤；keytool 密碼改環境變
 雙伺服器 close 關閉活躍連線、重複登入舊 session 失效、排程備份
 檢核 CHECKER 閒置、上傳／發布／警告暫存 TTL 清理；遠端 JavaFX
 發布 null 檢查、登入失敗關連線、CountDownLatch 取代 wait/notify、
-下載長度邊界檢查；pom 加 log4j-jul 橋接 JUL；.gitignore 忽略
-attachments/；
+下載長度邊界檢查；pom 加 log4j 橋接（AS 誤用 log4j-jul，
+AT 更正為 log4j-to-jul 將 log4j-api 導向 JUL，消除 Log4j2
+實作警告）；.gitignore 忽略 attachments/；
+AT 批（不升 schema）：log4j 橋接方向修正，見上；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。
