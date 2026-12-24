@@ -46,7 +46,22 @@ public class AuthService {
 
     /** 使用者帳號庫路徑（單一來源：DbManager 輔助租賃白名單）。 */
     private static final String DB_PATH = DbManager.USER_AUTH_DB_PATH;
-    private static final int PBKDF2_ITERATIONS = 210_000;
+    /** 正式環境 PBKDF2 迭代數（Batch AU 第 10 項：正式值不動，測試驗證釘住）。 */
+    static final int PBKDF2_ITERATIONS_PRODUCTION = 210_000;
+    /** 測試環境迭代數：僅 LEDGER_ENV=TEST 且 test mode 時使用，加速全套測試。 */
+    static final int PBKDF2_ITERATIONS_TEST = 1_000;
+
+    /**
+     * 目前生效迭代數。雙條件（SessionContext.isTestMode() 且
+     * LEDGER_ENV=TEST）才調低；DEMO、正式、僅 ledger.test 屬性
+     * 皆維持正式值，避免測試加速外溢到非測試部署。
+     */
+    static int pbkdf2Iterations() {
+        boolean testEnv = "TEST".equalsIgnoreCase(
+                System.getenv().getOrDefault("LEDGER_ENV", "PRODUCTION"));
+        return (testEnv && SessionContext.isTestMode())
+                ? PBKDF2_ITERATIONS_TEST : PBKDF2_ITERATIONS_PRODUCTION;
+    }
     private static final int MAX_FAILED_ATTEMPTS = 5;
     private static final long LOCKOUT_MILLIS = 15 * 60 * 1000L;
     private static final int SALT_LEN = 16;
@@ -542,8 +557,9 @@ public class AuthService {
         try {
             byte[] salt = new byte[SALT_LEN];
             new SecureRandom().nextBytes(salt);
-            byte[] hash = pbkdf2(plain.toCharArray(), salt, PBKDF2_ITERATIONS);
-            return "pbkdf2$" + PBKDF2_ITERATIONS + "$"
+            int iterations = pbkdf2Iterations();
+            byte[] hash = pbkdf2(plain.toCharArray(), salt, iterations);
+            return "pbkdf2$" + iterations + "$"
                     + Base64.getEncoder().encodeToString(salt) + "$"
                     + Base64.getEncoder().encodeToString(hash);
         } catch (Exception e) {

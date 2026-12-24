@@ -375,13 +375,13 @@ public class BatchAsTest {
         SystemServer shortServer = new SystemServer(
                 TlsSupport.serverContext(KEYSTORE, KS_PW), shortDb.toString(),
                 signingKeys.getPublic(), "sysadmin", "SysAdmin123",
-                Duration.ofMillis(60));
+                Duration.ofMillis(800)); // Batch AV：60ms 在節流 CPU 下首請求即逾時，放寬門檻意圖不變
         int shortPort = shortServer.start(0);
         try (WorkstationClient admin = WorkstationClient.connect("::1", shortPort,
                 fp -> fp.equals(fingerprint))) {
             admin.login("sysadmin", "SysAdmin123");
             admin.request(Protocol.MSG_TENANT_LIST, Payload.create());
-            Thread.sleep(150);
+            Thread.sleep(1000);
             WorkstationClient.RemoteException ex = assertThrows(
                     WorkstationClient.RemoteException.class, () ->
                             admin.request(Protocol.MSG_TENANT_LIST, Payload.create()));

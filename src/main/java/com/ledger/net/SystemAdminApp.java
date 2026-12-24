@@ -64,12 +64,29 @@ public class SystemAdminApp extends Application {
     }
 
     private void connect(Stage stage, String host, String portText, String user, String pass) {
-        String pinned = System.getProperty("ledger.systemPinnedFingerprint", "");
+        String pinnedProp = System.getProperty("ledger.systemPinnedFingerprint", "");
+        PinnedFingerprints pins = new PinnedFingerprints();
+        int parsedPort;
+        try { parsedPort = Integer.parseInt(portText); } catch (NumberFormatException e) {
+            statusLabel.setText("埠格式錯誤"); return;
+        }
         new Thread(() -> {
             WorkstationClient c = null;
             try {
-                c = WorkstationClient.connect(host, Integer.parseInt(portText), fp -> {
-                    if (!pinned.isEmpty()) return fp.equalsIgnoreCase(pinned);
+                c = WorkstationClient.connect(host, parsedPort, fp -> {
+                    // Batch AV 第 3 項：指紋持久化比對；變更＝疑似 MITM，警告並拒絕
+                    try {
+                        if (!pinnedProp.isEmpty()) return fp.equalsIgnoreCase(pinnedProp);
+                        PinnedFingerprints.Verdict verdict = pins.verify(host, parsedPort, fp);
+                        if (verdict == PinnedFingerprints.Verdict.MATCH) return true;
+                        if (verdict == PinnedFingerprints.Verdict.MISMATCH) {
+                            Platform.runLater(() -> statusLabel.setText(
+                                    "警告：系統伺服器憑證指紋與釘選不符，疑似中間人攻擊，已拒絕連線"));
+                            return false;
+                        }
+                    } catch (Exception e) {
+                        return false;
+                    }
                     // Batch AS（健檢 P2）：CountDownLatch 取代 wait/notify，避免 lost-wakeup
                     AtomicBoolean accepted = new AtomicBoolean(false);
                     CountDownLatch latch = new CountDownLatch(1);
@@ -87,7 +104,9 @@ public class SystemAdminApp extends Application {
                         Thread.currentThread().interrupt();
                         return false;
                     }
-                    if (accepted.get()) System.setProperty("ledger.systemPinnedFingerprint", fp);
+                    if (accepted.get()) {
+                        try { pins.pin(host, parsedPort, fp); } catch (Exception ignored) { }
+                    }
                     return accepted.get();
                 });
                 c.login(user, pass);

@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,11 +47,28 @@ public final class WorkstationClient implements AutoCloseable {
     private volatile Consumer<String> pushListener = kind -> { };
     private volatile boolean open = true;
 
+    private final java.util.concurrent.ScheduledExecutorService keepAlive =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "workstation-client-keepalive");
+                t.setDaemon(true);
+                return t;
+            });
+
     private WorkstationClient(SSLSocket socket) {
         this.socket = socket;
         Thread reader = new Thread(this::readLoop, "workstation-client-reader");
         reader.setDaemon(true);
         reader.start();
+        // Batch AV 第 4 項：60 秒心跳保活，配合伺服器 180 秒讀取逾時
+        // 釋放殭屍連線；心跳不刷新 session 閒置計時（伺服器端不更新 lastSeen）。
+        keepAlive.scheduleWithFixedDelay(() -> {
+            if (!open) return;
+            try {
+                heartbeat();
+            } catch (Exception ignored) {
+                // 連線已斷，reader 執行緒會收尾
+            }
+        }, 60, 60, TimeUnit.SECONDS);
     }
 
     /**
@@ -368,6 +386,7 @@ public final class WorkstationClient implements AutoCloseable {
 
     @Override
     public void close() {
+        keepAlive.shutdownNow();
         open = false;
         try { socket.close(); } catch (IOException ignored) { }
     }

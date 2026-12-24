@@ -1155,7 +1155,7 @@ public class VoucherTabController {
         colCredit.setPrefWidth(120);
         colCredit.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().credit.compareTo(BigDecimal.ZERO) > 0 ? MoneyUtil.format(d.getValue().credit) : ""));
 
-        table.getColumns().addAll(colAcc, colMemo, colDebit, colCredit);
+        table.getColumns().setAll(java.util.List.of(colAcc, colMemo, colDebit, colCredit));
         table.setItems(entryList);
 
         if (existing != null) {

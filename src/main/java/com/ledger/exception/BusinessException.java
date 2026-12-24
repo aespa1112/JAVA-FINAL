@@ -9,6 +9,8 @@ package com.ledger.exception;
  */
 public class BusinessException extends RuntimeException {
 
+    private static final long serialVersionUID = 1L;
+
     /**
      * 結構化拒絕原因碼。僅登記需要程式化判別的原因（目前為每月折舊
      * 提列的可跳過拒絕，與批次折舊跳過分類對應）；一般業務拒絕不標記。

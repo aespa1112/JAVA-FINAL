@@ -71,9 +71,12 @@ public class BatchAnTest {
         }
         try (WorkstationClient admin = adminClient();
              SystemLink link = SystemLink.connect("::1", port, fp -> fp.equals(fingerprint))) {
+            // Batch AV 第 4 項：管理員核發節點 token（僅存雜湊）
             admin.request(Protocol.MSG_TENANT_SET_STATUS, Payload.create()
                     .putString(SystemServer.F_TENANT_ID, "tenant-a")
-                    .putString(SystemServer.F_TENANT_STATUS, "ACTIVE"));
+                    .putString(SystemServer.F_TENANT_STATUS, "ACTIVE")
+                    .putString(SystemServer.F_NODE_TOKEN, "node-token-a"));
+            link.withNodeCredentials("tenant-a", "node-token-a");
             Payload hb = link.heartbeat("tenant-a", "1.0.0");
             assertEquals("ACTIVE", hb.getString(SystemServer.F_TENANT_STATUS));
 
@@ -112,6 +115,12 @@ public class BatchAnTest {
                     .putBool(SystemServer.F_MANDATORY, false)
                     .putBytes(com.ledger.net.Operations.F_CHUNK_DATA, pkg));
 
+            // Batch AV 第 4 項：節點 token 核發後才可檢查／下載更新
+            admin.request(Protocol.MSG_TENANT_SET_STATUS, Payload.create()
+                    .putString(SystemServer.F_TENANT_ID, "tenant-a")
+                    .putString(SystemServer.F_TENANT_STATUS, "ACTIVE")
+                    .putString(SystemServer.F_NODE_TOKEN, "node-token-a"));
+            link.withNodeCredentials("tenant-a", "node-token-a");
             Path dir = Files.createTempDirectory("an-update-");
             Path target = dir.resolve("app.jar");
             Path versionFile = dir.resolve("version.txt");

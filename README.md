@@ -210,6 +210,24 @@ F_SHA256 強制、數字格式錯誤回業務錯誤；keytool 密碼改環境變
 AT 更正為 log4j-to-jul 將 log4j-api 導向 JUL，消除 Log4j2
 實作警告）；.gitignore 忽略 attachments/；
 AT 批（不升 schema）：log4j 橋接方向修正，見上；
+AU 批（不升 schema）：優化建議第 1/2/8/10 項——GitHub Actions CI
+（fetch-depth 0 供 migration 歷史 schema）、客戶伺服器 bind 位址
+可設定（CLI/LEDGER_SERVER_BIND，預設 loopback）、javac 警告清零、
+測試環境 PBKDF2 迭代調低加速（正式 210,000 不動）；
+AV 批（不升 schema）：TOFU 指紋持久化（~/.ledger_security，
+變更警告拒絕）、SystemServer 節點 token 認證（心跳／更新檢查／
+下載 fail-closed，管理員核發僅存雜湊）、雙伺服器連線池上限
+64＋讀取逾時 180 秒＋client 60 秒心跳保活；
+AW 批（不升 schema）：遠端工作站補齊長尾分頁（制單與附件上傳／
+下載、期間、報表查詢、稅務匯出多檔下載、附註、固定資產、使用者
+管理、銷毀批次、本地租戶授權），僅呈現輸入、伺服器強制角色；
+AX 批（不升 schema）：發行打包 profile（shade fat jar＋Launcher
+入口，jpackage 以此 jar 為輸入）、Windows 更新 staging＋
+bootstrapper 換檔重啟、啟動時套用待更新；
+AY 批（不升 schema）：超大類拆分——DbManager 遷移實作拆至
+DbMigrationRunner（3560→2388 行）、BackupService manifest 編解碼
+拆至 BackupBundleCodec、DestructionExecutionService 靜態輔助拆至
+LedgerDestructionExecutor，公開 API 與行為不變；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。

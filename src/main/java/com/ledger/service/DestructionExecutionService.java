@@ -549,14 +549,7 @@ public class DestructionExecutionService {
 
     private static int countQuery(Connection conn, String sql, String... params)
             throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            for (int i = 0; i < params.length; i++) {
-                ps.setString(i + 1, params[i]);
-            }
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
-            }
-        }
+        return LedgerDestructionExecutor.countQuery(conn, sql, params);
     }
 
     /**
@@ -657,26 +650,12 @@ public class DestructionExecutionService {
     }
 
     private static boolean tableExists(Connection conn, String table) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
-            ps.setString(1, table);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next();
-            }
-        }
+        return LedgerDestructionExecutor.tableExists(conn, table);
     }
 
     private static boolean columnExists(Connection conn, String table, String column)
             throws SQLException {
-        try (Statement st = conn.createStatement();
-             ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
-            while (rs.next()) {
-                if (column.equalsIgnoreCase(rs.getString("name"))) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return LedgerDestructionExecutor.columnExists(conn, table, column);
     }
 
     /**
@@ -1752,37 +1731,18 @@ public class DestructionExecutionService {
     }
 
     private static String triggerSql(Connection conn, String trigger) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")) {
-            ps.setString(1, trigger);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getString(1) : null;
-            }
-        }
+        return LedgerDestructionExecutor.triggerSql(conn, trigger);
     }
 
     private static int executeUpdate(Connection conn, String sql, String... params)
             throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            for (int i = 0; i < params.length; i++) {
-                ps.setString(i + 1, params[i]);
-            }
-            return ps.executeUpdate();
-        }
+        return LedgerDestructionExecutor.executeUpdate(conn, sql, params);
     }
 
     private static void assertForeignKeyCheck(Connection conn) throws SQLException {
-        try (Statement st = conn.createStatement();
-             ResultSet rs = st.executeQuery("PRAGMA foreign_key_check")) {
-            if (rs.next()) {
-                throw new BusinessException("帳冊銷毀後 foreign_key_check 違規：table="
-                        + rs.getString(1) + " rowid=" + rs.getString(2)
-                        + " parent=" + rs.getString(3) + "，整筆回滾");
-            }
-        }
+        LedgerDestructionExecutor.assertForeignKeyCheck(conn);
     }
 
-    /** 帳冊銷毀同步 destruction_log（data_type=BOOK，retention_years=10）。 */
     private void upsertLedgerDestructionLog(Connection conn, DestructionBatch batch)
             throws SQLException {
         retentionService.ensureTables(conn);
@@ -2421,42 +2381,16 @@ public class DestructionExecutionService {
     }
 
     private static DestructionBatch mapBatch(ResultSet rs) throws SQLException {
-        return new DestructionBatch(rs.getString("id"), rs.getString("batch_type"),
-                rs.getInt("fiscal_year"),
-                rs.getString("reason"), rs.getString("requested_by"),
-                rs.getString("requested_at"), rs.getString("status"),
-                rs.getString("approved_by"), rs.getString("approved_at"),
-                rs.getString("executed_by"), rs.getString("executed_at"),
-                rs.getString("backup_path"), rs.getString("backup_sha256"));
+        return LedgerDestructionExecutor.mapBatch(rs);
     }
 
     private static DestructionItem mapItem(ResultSet rs) throws SQLException {
-        long attachVal = rs.getLong("attachment_id");
-        Long attachmentId = rs.wasNull() ? null : attachVal;
-        long custodyVal = rs.getLong("custody_id");
-        Long custodyId = rs.wasNull() ? null : custodyVal;
-        long voucherVal = rs.getLong("voucher_id");
-        Long voucherId = rs.wasNull() ? null : voucherVal;
-        long signatureVal = rs.getLong("signature_id");
-        Long signatureId = rs.wasNull() ? null : signatureVal;
-        int signatureVersionVal = rs.getInt("signature_version");
-        Integer signatureVersion = rs.wasNull() ? null : signatureVersionVal;
-        return new DestructionItem(rs.getLong("id"), rs.getString("batch_id"),
-                rs.getString("item_key"), rs.getString("item_type"),
-                attachmentId, custodyId, voucherId, rs.getString("voucher_date"),
-                rs.getString("custody_no"), rs.getString("file_name"),
-                rs.getString("stored_path"), rs.getString("sha256_hex"),
-                rs.getString("status"), rs.getString("error_message"),
-                rs.getString("destroyed_at"), signatureId,
-                rs.getString("signature_username"), signatureVersion);
+        return LedgerDestructionExecutor.mapItem(rs);
     }
 
     private static void setNullableLong(PreparedStatement ps, int index, Long value)
             throws SQLException {
-        if (value != null) {
-            ps.setLong(index, value);
-        } else {
-            ps.setNull(index, Types.INTEGER);
-        }
+        LedgerDestructionExecutor.setNullableLong(ps, index, value);
     }
+
 }

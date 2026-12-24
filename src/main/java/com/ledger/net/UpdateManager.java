@@ -132,6 +132,93 @@ public final class UpdateManager {
         return backup;
     }
 
+    // ---------- Batch AX 第 6 項：Windows staging＋bootstrapper 換檔 ----------
+
+    /** staging 檔路徑（與 target 同目錄）。 */
+    public static Path stagingFile(Path targetFile) {
+        return targetFile.resolveSibling(targetFile.getFileName() + ".update-staging");
+    }
+
+    /** 待更新標記檔路徑（內容為新版本號）。 */
+    public static Path pendingMarker(Path targetFile) {
+        return targetFile.resolveSibling(targetFile.getFileName() + ".update-pending");
+    }
+
+    /**
+     * 將已驗證更新包寫入 staging 並產生 bootstrapper 腳本。
+     * Windows 上執行中 jar 被 OS 鎖定無法直接覆蓋：先 staging，
+     * bootstrapper 等主程式退出後換檔並重啟；或下次啟動時由
+     * Launcher 呼叫 {@link #applyPendingUpdate} 換檔。
+     *
+     * @return bootstrapper 腳本路徑（.bat 或 .sh）
+     */
+    public static Path stageUpdate(Path targetFile, Path versionFile, ReleaseInfo release,
+                                   byte[] packageBytes, PublicKey publicKey) throws IOException {
+        if (!sha256Hex(packageBytes).equalsIgnoreCase(release.sha256())) {
+            throw new IOException("更新包雜湊不符，拒絕 staging");
+        }
+        if (!verify(publicKey, release.version(), packageBytes, release.signatureBase64())) {
+            throw new IOException("更新包簽章驗證失敗，拒絕 staging");
+        }
+        String currentVersion = Files.exists(versionFile)
+                ? Files.readString(versionFile).trim() : "unknown";
+        if (Files.exists(targetFile)) {
+            Files.copy(targetFile, targetFile.resolveSibling(
+                    targetFile.getFileName() + ".bak-" + currentVersion),
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
+        Files.write(stagingFile(targetFile), packageBytes);
+        Files.writeString(pendingMarker(targetFile), release.version());
+        boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+        Path script = targetFile.resolveSibling(
+                "apply-update" + (windows ? ".bat" : ".sh"));
+        String staging = stagingFile(targetFile).getFileName().toString();
+        String target = targetFile.getFileName().toString();
+        String marker = pendingMarker(targetFile).getFileName().toString();
+        String versionName = versionFile.getFileName().toString();
+        String content = windows
+                ? "@echo off\r\n"
+                        + "rem JAVA-FINAL update bootstrapper: wait for app exit, swap, restart\r\n"
+                        + ":retry\r\n"
+                        + "move /Y \"" + staging + "\" \"" + target + "\" >nul 2>&1\r\n"
+                        + "if errorlevel 1 (timeout /t 2 /nobreak >nul & goto retry)\r\n"
+                        + "set /p NEWVER=<\"" + marker + "\"\r\n"
+                        + "echo %NEWVER% > \"" + versionName + "\"\r\n"
+                        + "del \"" + marker + "\"\r\n"
+                        + "start \"\" java -jar \"" + target + "\"\r\n"
+                : "#!/bin/sh\n"
+                        + "# JAVA-FINAL update bootstrapper: wait for app exit, swap, restart\n"
+                        + "while ! mv -f \"" + staging + "\" \"" + target + "\" 2>/dev/null; do sleep 2; done\n"
+                        + "cat \"" + marker + "\" > \"" + versionName + "\"\n"
+                        + "rm -f \"" + marker + "\"\n"
+                        + "exec java -jar \"" + target + "\"\n";
+        Files.writeString(script, content);
+        if (!windows) script.toFile().setExecutable(true);
+        return script;
+    }
+
+    /**
+     * 啟動時套用待更新 staging（Launcher 呼叫）：有標記才換檔，
+     * 換檔前保留 .bak 備份；無標記回 false 不做事。
+     */
+    public static boolean applyPendingUpdate(Path targetFile, Path versionFile) throws IOException {
+        Path marker = pendingMarker(targetFile);
+        Path staging = stagingFile(targetFile);
+        if (!Files.exists(marker) || !Files.exists(staging)) return false;
+        String newVersion = Files.readString(marker).trim();
+        String currentVersion = Files.exists(versionFile)
+                ? Files.readString(versionFile).trim() : "unknown";
+        if (Files.exists(targetFile)) {
+            Files.copy(targetFile, targetFile.resolveSibling(
+                    targetFile.getFileName() + ".bak-" + currentVersion),
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
+        Files.move(staging, targetFile, StandardCopyOption.REPLACE_EXISTING);
+        Files.writeString(versionFile, newVersion);
+        Files.deleteIfExists(marker);
+        return true;
+    }
+
     /** 手動回復至備份檔（更新後異常時）。 */
     public static void rollback(Path targetFile, Path versionFile, Path backup,
                                 String backupVersion) throws IOException {

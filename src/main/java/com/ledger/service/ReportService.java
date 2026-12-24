@@ -799,8 +799,7 @@ public class ReportService {
             Files.deleteIfExists(tmp);
             throw e;
         } finally {
-            wb.dispose();
-            wb.close();
+            wb.close(); // POI close() 一併清除 SXSSF 暫存檔（dispose 已 deprecated）
         }
         try {
             Files.move(tmp, targetFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
