@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -132,6 +133,34 @@ public final class CustomerServer implements AutoCloseable {
     private ScheduledExecutorService backupScheduler;
     private final BackupService backupService = new BackupService();
     private Thread acceptThread;
+    // Batch AZ：客戶伺服器後台資訊（綁定位址／埠／啟動時間／憑證指紋）
+    private volatile InetAddress boundAddress;
+    private volatile int boundPort = -1;
+    private volatile Instant startedAt;
+    private volatile String certFingerprint;
+    // Batch AZ：系統伺服器連結（選配；未設定時後台顯示未設定，不假裝連線）
+    private volatile SystemLinkConfig systemLinkConfig;
+    private volatile SystemLink systemLink;
+    private volatile SystemLinkStatus systemLinkStatus;
+    private ScheduledExecutorService systemLinkScheduler;
+
+    /**
+     * 系統伺服器連結設定（Batch AZ）：nodeToken 僅供心跳／更新檢查附帶，
+     * 不回傳後台、不入 log。fingerprintAcceptor 為系統伺服器憑證
+     * TOFU 釘選判斷（由啟動入口以 PinnedFingerprints 提供）。
+     */
+    public record SystemLinkConfig(String host, int port, String tenantId,
+                                   String nodeToken, String currentVersion,
+                                   Predicate<String> fingerprintAcceptor) {
+    }
+
+    /** 最近一次系統連結心跳結果快取（後台唯讀呈現；心跳由排程執行）。 */
+    public record SystemLinkStatus(boolean configured, String host, int port,
+                                   String tenantId, String currentVersion,
+                                   String tenantStatus, String latestVersion,
+                                   boolean mandatory, Instant lastHeartbeatAt,
+                                   String lastError) {
+    }
 
     /**
      * @param sslContext 伺服器 TLS context（自簽憑證，見 {@link TlsSupport}）
@@ -172,6 +201,9 @@ public final class CustomerServer implements AutoCloseable {
         }
         serverSocket = (SSLServerSocket) sslContext.getServerSocketFactory()
                 .createServerSocket(port, 50, bindAddress);
+        boundAddress = bindAddress;
+        boundPort = serverSocket.getLocalPort();
+        startedAt = Instant.now();
         // Batch AV 第 4 項：有上限連線池，防殭屍連線耗盡執行緒
         executor = SystemServer.boundedPool("customer-server-conn");
         running.set(true);
@@ -207,6 +239,8 @@ public final class CustomerServer implements AutoCloseable {
         connections.clear();
         if (executor != null) executor.shutdownNow();
         if (backupScheduler != null) backupScheduler.shutdownNow();
+        if (systemLinkScheduler != null) systemLinkScheduler.shutdownNow();
+        if (systemLink != null) systemLink.close();
         sessions.clear();
         pendingWarnings.clear();
         operations.clearUploads();
@@ -214,6 +248,103 @@ public final class CustomerServer implements AutoCloseable {
 
     public String dbPath() {
         return dbPath;
+    }
+
+    /** 綁定位址（未啟動回 null；客戶伺服器後台呈現用，Batch AZ）。 */
+    public InetAddress boundAddress() {
+        return boundAddress;
+    }
+
+    /** 實際綁定埠（未啟動回 -1）。 */
+    public int boundPort() {
+        return boundPort;
+    }
+
+    /** 啟動時間（未啟動回 null）。 */
+    public Instant startedAt() {
+        return startedAt;
+    }
+
+    /** 設定本伺服器憑證指紋（啟動入口自 keystore 計算後注入，供後台核對）。 */
+    public void setCertFingerprint(String fingerprint) {
+        this.certFingerprint = fingerprint;
+    }
+
+    public String certFingerprint() {
+        return certFingerprint;
+    }
+
+    /**
+     * 設定系統伺服器連結並啟動心跳排程（Batch AZ）：每 60 秒心跳
+     * 回報租戶／版本並快取授權狀態與最新版本，供客戶伺服器後台
+     * 唯讀呈現。僅交換租戶識別／版本，不傳帳務資料（邊界寫死）。
+     * 心跳失敗記錄錯誤摘要並於下次排程重連；token 不入 log。
+     */
+    public synchronized void configureSystemLink(SystemLinkConfig config) {
+        this.systemLinkConfig = config;
+        this.systemLinkStatus = new SystemLinkStatus(true, config.host(), config.port(),
+                config.tenantId(), config.currentVersion(), null, null, false, null, null);
+        if (systemLinkScheduler != null) systemLinkScheduler.shutdownNow();
+        systemLinkScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "customer-server-system-link");
+            t.setDaemon(true);
+            return t;
+        });
+        systemLinkScheduler.scheduleWithFixedDelay(() -> {
+            try {
+                refreshSystemLinkStatus();
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "系統伺服器心跳失敗: " + e.getMessage());
+            }
+        }, 0, 60, TimeUnit.SECONDS);
+    }
+
+    /**
+     * 立即執行一次系統連結心跳並更新快取（排程與測試呼叫；
+     * 不在請求分派鎖內執行網路 IO）。未設定連結回 configured=false。
+     */
+    public SystemLinkStatus refreshSystemLinkStatus() {
+        SystemLinkConfig config = systemLinkConfig;
+        if (config == null) {
+            return new SystemLinkStatus(false, null, -1, null, null,
+                    null, null, false, null, null);
+        }
+        try {
+            if (systemLink == null) {
+                systemLink = SystemLink.connect(config.host(), config.port(),
+                        config.fingerprintAcceptor())
+                        .withNodeCredentials(config.tenantId(), config.nodeToken());
+            }
+            Payload p = systemLink.heartbeat(config.tenantId(), config.currentVersion());
+            systemLinkStatus = new SystemLinkStatus(true, config.host(), config.port(),
+                    config.tenantId(), config.currentVersion(),
+                    p.getString(SystemServer.F_TENANT_STATUS),
+                    p.getString(SystemServer.F_LATEST_VERSION),
+                    Boolean.TRUE.equals(p.getBool(SystemServer.F_MANDATORY)),
+                    Instant.now(), null);
+        } catch (Exception e) {
+            if (systemLink != null) {
+                systemLink.close();
+                systemLink = null;
+            }
+            SystemLinkStatus prev = systemLinkStatus;
+            systemLinkStatus = new SystemLinkStatus(true, config.host(), config.port(),
+                    config.tenantId(), config.currentVersion(),
+                    prev == null ? null : prev.tenantStatus(),
+                    prev == null ? null : prev.latestVersion(),
+                    prev != null && prev.mandatory(),
+                    prev == null ? null : prev.lastHeartbeatAt(),
+                    e.getMessage());
+        }
+        return systemLinkStatus;
+    }
+
+    /** 系統連結狀態快取（未設定回 configured=false；不觸發網路 IO）。 */
+    public SystemLinkStatus systemLinkStatus() {
+        SystemLinkStatus status = systemLinkStatus;
+        if (status != null) return status;
+        return new SystemLinkStatus(false, null, -1, null, null,
+                null, null, false, null, null);
     }
 
     /** 串流回傳（如檔案下載分塊）：以同一 requestId 送出中間幀，最終仍回 MSG_RESPONSE。 */

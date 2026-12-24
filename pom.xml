@@ -132,9 +132,12 @@
         </plugins>
     </build>
 
-    <!-- Batch AX 第 6 項：發行打包 profile。mvn -Prelease package 產生
-         shade fat jar（Main-Class=com.ledger.Launcher）；jpackage 可再以
-         此 jar 為輸入製作平台安裝包（須於目標平台執行）。 -->
+    <!-- Batch AX 第 6 項發行打包＋AZ 五單元拆分：mvn -Prelease package
+         產生桌面單機版 fat jar（Main-Class=com.ledger.Launcher）與五個
+         部署單元 classifier fat jar（accountant-ledger-1.0.0-<unit>.jar，
+         Main-Class 為 com.ledger.launch wrapper）；jpackage 可再以各 jar
+         為輸入製作平台安裝包（須於目標平台執行）。五單元共用同一
+         codebase，邊界為邏輯邊界（見 docs/deployment-units.md）。 -->
     <profiles>
         <profile>
             <id>release</id>
@@ -145,7 +148,9 @@
                         <artifactId>maven-shade-plugin</artifactId>
                         <version>3.5.3</version>
                         <executions>
+                            <!-- 桌面單機版（預設 artifact，無 classifier） -->
                             <execution>
+                                <id>shade-desktop</id>
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
@@ -153,6 +158,91 @@
                                     <transformers>
                                         <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                             <mainClass>com.ledger.Launcher</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                            <!-- 系統server -->
+                            <execution>
+                                <id>shade-system-server</id>
+                                <phase>package</phase>
+                                <goals><goal>shade</goal></goals>
+                                <configuration>
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                                    <shadedClassifierName>system-server</shadedClassifierName>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>com.ledger.launch.SystemServerLauncher</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                            <!-- 系統後台 -->
+                            <execution>
+                                <id>shade-system-admin</id>
+                                <phase>package</phase>
+                                <goals><goal>shade</goal></goals>
+                                <configuration>
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                                    <shadedClassifierName>system-admin</shadedClassifierName>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>com.ledger.launch.SystemAdminLauncher</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                            <!-- 客戶伺服器 -->
+                            <execution>
+                                <id>shade-customer-server</id>
+                                <phase>package</phase>
+                                <goals><goal>shade</goal></goals>
+                                <configuration>
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                                    <shadedClassifierName>customer-server</shadedClassifierName>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>com.ledger.launch.CustomerServerLauncher</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                            <!-- 客戶伺服器後台 -->
+                            <execution>
+                                <id>shade-customer-admin</id>
+                                <phase>package</phase>
+                                <goals><goal>shade</goal></goals>
+                                <configuration>
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                                    <shadedClassifierName>customer-admin</shadedClassifierName>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>com.ledger.launch.CustomerAdminLauncher</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                            <!-- 工作站 -->
+                            <execution>
+                                <id>shade-workstation</id>
+                                <phase>package</phase>
+                                <goals><goal>shade</goal></goals>
+                                <configuration>
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <shadedArtifactAttached>true</shadedArtifactAttached>
+                                    <shadedClassifierName>workstation</shadedClassifierName>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>com.ledger.launch.WorkstationLauncher</mainClass>
                                         </transformer>
                                         <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                     </transformers>

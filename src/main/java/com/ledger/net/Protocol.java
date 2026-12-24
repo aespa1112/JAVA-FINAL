@@ -81,6 +81,11 @@ public final class Protocol {
     public static final int MSG_TENANT_GRANT = 433;
     public static final int MSG_TENANT_REVOKE = 434;
     public static final int MSG_TENANT_GRANT_USER = 435;
+    // 客戶伺服器後台組 436-438（AZ 批：伺服器資訊／備份狀態／系統連結狀態，
+    // ADMIN／CHECKER 唯讀，伺服器強制；不回傳任何密碼／token）
+    public static final int MSG_SERVER_INFO = 436;
+    public static final int MSG_BACKUP_STATUS = 437;
+    public static final int MSG_SYSTEM_LINK_STATUS = 438;
     // 檔案傳輸組 5xx（AL 批）
     public static final int MSG_FILE_BEGIN = 501;
     public static final int MSG_FILE_CHUNK = 502;

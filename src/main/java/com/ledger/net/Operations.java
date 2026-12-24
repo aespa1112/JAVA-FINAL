@@ -111,6 +111,16 @@ public final class Operations {
     public static final int F_NOTE = 248;          // string 備註
     public static final int F_FILE_COUNT = 249;    // long：串流檔案數（CIT_OFFICIAL 多檔）
     public static final int F_FILE_LINE = 250;     // 重複字串 fileName|totalLen|sha256
+    // 客戶伺服器後台欄位（AZ 批，251 起；值皆為狀態呈現，不含密碼／token）
+    public static final int F_BIND_ADDRESS = 251;  // string 綁定位址
+    public static final int F_PORT = 252;          // long 綁定埠
+    public static final int F_STARTED_AT = 253;    // string 啟動時間 ISO-8601
+    public static final int F_FINGERPRINT = 254;   // string 伺服器憑證指紋
+    public static final int F_SESSION_COUNT = 255; // long 目前連線 session 數
+    public static final int F_DB_NAME = 256;       // string 帳套檔名（不回完整路徑）
+    public static final int F_CONFIGURED = 257;    // bool 系統連結是否已設定
+    public static final int F_LAST_AT = 258;       // string 最近心跳／備份時間
+    public static final int F_LAST_ERROR = 259;    // string 最近錯誤摘要（無個資）
 
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final long MAX_UPLOAD_BYTES = 10L * 1024 * 1024;
@@ -267,6 +277,108 @@ public final class Operations {
         });
         registerFileTransfer();
         registerLongTail();
+        registerCustomerAdmin();
+    }
+
+    /**
+     * 客戶伺服器後台操作（Batch AZ，436-438）：ADMIN／CHECKER 唯讀，
+     * 伺服器強制（MAKER／AUDITOR 拒絕）。僅回狀態呈現資訊，不回傳
+     * 密碼、session token、節點 token 或完整檔案路徑；寫入類管理
+     * （強制登出、使用者、租戶授權、觸發備份）沿用既有操作與其
+     * 角色強制，後台不直連 DB 繞過職責分離。
+     */
+    private void registerCustomerAdmin() {
+        server.registerHandler(Protocol.MSG_SERVER_INFO, (s, req, confirmed, rid) -> {
+            requireAdminOrCheckerSession(s);
+            Payload out = Payload.create()
+                    .putLong(F_PORT, server.boundPort())
+                    .putLong(F_SESSION_COUNT, server.sessionCount())
+                    .putLong(Protocol.F_VERSION_MAJOR, Protocol.VERSION_MAJOR)
+                    .putLong(Protocol.F_VERSION_MINOR, Protocol.VERSION_MINOR);
+            if (server.boundAddress() != null) {
+                out.putString(F_BIND_ADDRESS, server.boundAddress().getHostAddress());
+            }
+            if (server.startedAt() != null) {
+                out.putString(F_STARTED_AT, server.startedAt().toString());
+            }
+            if (server.certFingerprint() != null) {
+                out.putString(F_FINGERPRINT, server.certFingerprint());
+            }
+            if (server.dbPath() != null) {
+                Path db = Path.of(server.dbPath());
+                out.putString(F_DB_NAME, db.getFileName() == null
+                        ? server.dbPath() : db.getFileName().toString());
+            }
+            return out;
+        });
+        server.registerHandler(Protocol.MSG_BACKUP_STATUS, (s, req, confirmed, rid) -> {
+            requireAdminOrCheckerSession(s);
+            var settings = backupService.getScheduleSettings();
+            Payload out = Payload.create()
+                    .putBool(F_ENABLED, settings.enabled())
+                    .putString(F_KIND, settings.mode())
+                    .putLong(F_YEAR, settings.intervalHours())
+                    .putString(F_NOTE, settings.dailyTime())
+                    .putLong(F_AMOUNT_MINOR, settings.retentionCount());
+            if (settings.lastRunAt() != null) out.putString(F_LAST_AT, settings.lastRunAt());
+            if (settings.lastResult() != null) {
+                out.putString(F_STATUS_FILTER, settings.lastResult());
+            }
+            if (settings.lastFailure() != null && !settings.lastFailure().isBlank()) {
+                out.putString(F_LAST_ERROR, settings.lastFailure());
+            }
+            // 最近備份檔（僅檔名＋修改時間，不回完整路徑）
+            Path backupDir = Path.of("data", "backups");
+            if (Files.isDirectory(backupDir)) {
+                try (var stream = Files.list(backupDir)) {
+                    var latest = stream.filter(Files::isRegularFile)
+                            .max(java.util.Comparator.comparingLong(p -> {
+                                try {
+                                    return Files.getLastModifiedTime(p).toMillis();
+                                } catch (IOException e) {
+                                    return 0L;
+                                }
+                            }));
+                    latest.ifPresent(p -> out.putString(F_RESULT_PATH,
+                            p.getFileName().toString()));
+                } catch (IOException ignored) {
+                    // 備份目錄不可讀時僅回排程設定，不阻擋狀態查詢
+                }
+            }
+            return out;
+        });
+        server.registerHandler(Protocol.MSG_SYSTEM_LINK_STATUS, (s, req, confirmed, rid) -> {
+            requireAdminOrCheckerSession(s);
+            var status = server.systemLinkStatus();
+            Payload out = Payload.create()
+                    .putBool(F_CONFIGURED, status.configured())
+                    .putBool(SystemServer.F_MANDATORY, status.mandatory());
+            if (status.configured()) {
+                out.putString(F_BIND_ADDRESS, status.host())
+                        .putLong(F_PORT, status.port())
+                        .putString(F_TENANT_LOCAL_ID, status.tenantId())
+                        .putString(SystemServer.F_VERSION, status.currentVersion());
+                if (status.tenantStatus() != null) {
+                    out.putString(SystemServer.F_TENANT_STATUS, status.tenantStatus());
+                }
+                if (status.latestVersion() != null) {
+                    out.putString(SystemServer.F_LATEST_VERSION, status.latestVersion());
+                }
+                if (status.lastHeartbeatAt() != null) {
+                    out.putString(F_LAST_AT, status.lastHeartbeatAt().toString());
+                }
+                if (status.lastError() != null) {
+                    out.putString(F_LAST_ERROR, status.lastError());
+                }
+            }
+            return out;
+        });
+    }
+
+    private static void requireAdminOrCheckerSession(CustomerServer.Session s) {
+        if (s.role() != OperatorRole.ADMIN && s.role() != OperatorRole.CHECKER) {
+            throw new CustomerServer.ForbiddenException("權限不足: " + s.role());
+        }
     }
 
     // =====================================================================
