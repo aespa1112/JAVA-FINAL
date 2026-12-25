@@ -182,7 +182,7 @@ jobs:
           }
       - name: Upload screenshots and diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-visual
           path: windows-visual-out/
