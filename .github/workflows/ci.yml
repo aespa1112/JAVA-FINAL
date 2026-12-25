@@ -50,3 +50,20 @@ jobs:
           verify "-customer-server" "com.ledger.launch.CustomerServerLauncher"
           verify "-customer-admin" "com.ledger.launch.CustomerAdminLauncher"
           verify "-workstation" "com.ledger.launch.WorkstationLauncher"
+          # Batch BB 物理隔離：各 jar 不得含禁止套件／類別
+          forbid() {
+            jar="target/accountant-ledger-1.0.0$1.jar"
+            if unzip -l "$jar" | grep -E "$2" > /dev/null; then
+              echo "FORBIDDEN content in $jar matching $2"
+              unzip -l "$jar" | grep -E "$2"
+              exit 1
+            fi
+            echo "$jar clean of $2"
+          }
+          CORE='com/ledger/(service|dao|config|controller)/|com/ledger/App\.class|sql/'
+          forbid "-workstation" "$CORE"
+          forbid "-customer-admin" "$CORE"
+          forbid "-system-admin" "$CORE"
+          forbid "-system-server" 'com/ledger/(service|dao|config|controller|model|policy)/|com/ledger/App\.class|sql/|javafx/'
+          forbid "-customer-server" 'com/ledger/controller/|com/ledger/App\.class|com/ledger/net/(SystemServer|SystemAdminApp|CustomerAdminApp|RemoteWorkstationApp)|javafx/|fxml/'
+          forbid "" 'com/ledger/net/(CustomerServer|SystemServer|Operations|RemoteWorkstationApp)'

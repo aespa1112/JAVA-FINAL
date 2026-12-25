@@ -180,7 +180,7 @@ public final class WorkstationClient implements AutoCloseable {
                 .putString(Operations.F_TARGET, target)
                 .putString(Operations.F_FILE_NAME, fileName)
                 .putLong(Operations.F_TOTAL_LEN, all.length)
-                .putString(Operations.F_SHA256, Operations.sha256Hex(all)));
+                .putString(Operations.F_SHA256, UpdateManager.sha256Hex(all)));
         String uploadId = begin.getString(Operations.F_UPLOAD_ID);
         int seq = 0;
         for (int pos = 0; pos < all.length; pos += 256 * 1024) {
@@ -320,7 +320,7 @@ public final class WorkstationClient implements AutoCloseable {
             pos += c.length;
         }
         if (pos != total || expectedSha256 == null
-                || !Operations.sha256Hex(all).equalsIgnoreCase(expectedSha256)) {
+                || !UpdateManager.sha256Hex(all).equalsIgnoreCase(expectedSha256)) {
             throw new IOException("下載檔案核對失敗");
         }
         return all;

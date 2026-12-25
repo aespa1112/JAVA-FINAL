@@ -1096,10 +1096,26 @@ public final class DbManager {
         }
     }
 
+    /**
+     * Batch BB 測試加速：僅 LEDGER_ENV=TEST 且 test mode 時，
+     * synchronous 降為 OFF（測試 DB 為可拋棄暫存，fsync 是全套
+     * 測試主要瓶頸）；正式／DEMO 維持 FULL 耐久性不變。雙條件
+     * 與 PBKDF2 測試加速一致，避免外溢到非測試部署。
+     */
+    public static boolean testSynchronousOff() {
+        boolean testEnv = "TEST".equalsIgnoreCase(
+                System.getenv().getOrDefault("LEDGER_ENV", "PRODUCTION"));
+        return testEnv && SessionContext.isTestMode();
+    }
+
     public static void applyPragmas(Connection conn) throws SQLException {
         try (Statement st = conn.createStatement()) {
             for (String pragma : PRAGMAS) {
-                st.execute(pragma);
+                if (testSynchronousOff() && pragma.startsWith("PRAGMA synchronous")) {
+                    st.execute("PRAGMA synchronous = OFF;");
+                } else {
+                    st.execute(pragma);
+                }
             }
         }
     }

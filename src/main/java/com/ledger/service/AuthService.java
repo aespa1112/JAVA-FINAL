@@ -7,15 +7,9 @@ import com.ledger.model.OperatorRole;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
-import java.security.spec.KeySpec;
 import java.sql.*;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
 
 public class AuthService {
 
@@ -64,8 +58,6 @@ public class AuthService {
     }
     private static final int MAX_FAILED_ATTEMPTS = 5;
     private static final long LOCKOUT_MILLIS = 15 * 60 * 1000L;
-    private static final int SALT_LEN = 16;
-    private static final int KEY_LEN = 256;
     private static final Object AUTH_LOCK = new Object();
 
     public AuthService() { initDb(); }
@@ -84,7 +76,7 @@ public class AuthService {
         try (Statement st = conn.createStatement()) {
             st.execute("PRAGMA journal_mode = WAL;");
             st.execute("PRAGMA busy_timeout = 15000;");
-            st.execute("PRAGMA synchronous = NORMAL;");
+            st.execute(DbManager.testSynchronousOff() ? "PRAGMA synchronous = OFF;" : "PRAGMA synchronous = NORMAL;");
         } catch (SQLException e) {
             // pragma 失敗不得洩漏租賃連線（舊直連寫法會洩漏實體連線）。
             try {
@@ -290,7 +282,7 @@ public class AuthService {
                                     ups.executeUpdate();
                                 }
 
-                                if (!isHashed(stored)) {
+                                if (stored == null || !stored.startsWith("pbkdf2$")) {
                                     try (PreparedStatement ups = conn.prepareStatement(
                                             "UPDATE users SET password = ? WHERE lower(username) = ?")) {
                                         ups.setString(1, hashPassword(password));
@@ -555,41 +547,15 @@ public class AuthService {
 
     public static String hashPassword(String plain) {
         try {
-            byte[] salt = new byte[SALT_LEN];
-            new SecureRandom().nextBytes(salt);
-            int iterations = pbkdf2Iterations();
-            byte[] hash = pbkdf2(plain.toCharArray(), salt, iterations);
-            return "pbkdf2$" + iterations + "$"
-                    + Base64.getEncoder().encodeToString(salt) + "$"
-                    + Base64.getEncoder().encodeToString(hash);
-        } catch (Exception e) {
-            throw new BusinessException("密碼雜湊失敗: " + e.getMessage(), e);
+            return com.ledger.util.PasswordHasher.hash(plain, pbkdf2Iterations());
+        } catch (IllegalStateException e) {
+            throw new BusinessException(e.getMessage(), e);
         }
     }
 
     public static boolean verifyPassword(String plain, String stored) {
-        if (stored == null) return false;
-        if (!isHashed(stored)) return stored.equals(plain);
-        try {
-            String[] parts = stored.split("\\$");
-            if (parts.length != 4) return false;
-            int iter = Integer.parseInt(parts[1]);
-            byte[] salt = Base64.getDecoder().decode(parts[2]);
-            byte[] expected = Base64.getDecoder().decode(parts[3]);
-            byte[] actual = pbkdf2(plain.toCharArray(), salt, iter);
-            return MessageDigest.isEqual(expected, actual);
-        } catch (Exception e) {
-            return false;
-        }
+        return com.ledger.util.PasswordHasher.verify(plain, stored);
     }
 
-    private static boolean isHashed(String stored) {
-        return stored != null && stored.startsWith("pbkdf2$");
-    }
 
-    private static byte[] pbkdf2(char[] password, byte[] salt, int iterations) throws Exception {
-        KeySpec spec = new PBEKeySpec(password, salt, iterations, KEY_LEN);
-        SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
-        return skf.generateSecret(spec).getEncoded();
-    }
 }

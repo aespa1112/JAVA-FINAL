@@ -33,9 +33,7 @@ public final class CustomerServerMain {
      * 位址字串以 InetAddress.getByName 解析（IP 字面值為主）。
      */
     static InetAddress resolveBindAddress(String cliArg, String envValue) throws Exception {
-        String chosen = (cliArg != null && !cliArg.isBlank()) ? cliArg.trim()
-                : (envValue != null && !envValue.isBlank()) ? envValue.trim() : null;
-        return chosen == null ? InetAddress.getByName("::1") : InetAddress.getByName(chosen);
+        return TlsSupport.resolveBindAddress(cliArg, envValue);
     }
 
     /**

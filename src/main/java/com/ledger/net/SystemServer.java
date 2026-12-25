@@ -1,6 +1,6 @@
 package com.ledger.net;
 
-import com.ledger.service.AuthService;
+import com.ledger.util.PasswordHasher;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
@@ -163,7 +163,7 @@ public final class SystemServer implements AutoCloseable {
                 try (PreparedStatement ps = c.prepareStatement(
                         "INSERT OR IGNORE INTO sys_admins (username, password) VALUES (?,?)")) {
                     ps.setString(1, adminUsername);
-                    ps.setString(2, AuthService.hashPassword(adminPassword));
+                    ps.setString(2, PasswordHasher.hash(adminPassword, PasswordHasher.systemServerIterations()));
                     ps.executeUpdate();
                 }
             }
@@ -177,7 +177,7 @@ public final class SystemServer implements AutoCloseable {
     public synchronized int start(int port, InetAddress bind) throws IOException {
         serverSocket = (SSLServerSocket) sslContext.getServerSocketFactory()
                 .createServerSocket(port, 50, bind);
-        executor = boundedPool("system-server-conn");
+        executor = ConnectionPools.boundedPool("system-server-conn");
         running.set(true);
         Thread accept = new Thread(() -> {
             while (running.get()) {
@@ -214,17 +214,6 @@ public final class SystemServer implements AutoCloseable {
         if (executor != null) executor.shutdownNow();
     }
 
-    /** 有上限連線池（Batch AV 第 4 項）：64 執行緒＋64 佇列，超過拒絕。 */
-    static ExecutorService boundedPool(String name) {
-        return new java.util.concurrent.ThreadPoolExecutor(
-                MAX_CONNECTIONS, MAX_CONNECTIONS, 60, java.util.concurrent.TimeUnit.SECONDS,
-                new java.util.concurrent.ArrayBlockingQueue<>(MAX_CONNECTIONS),
-                r -> {
-                    Thread t = new Thread(r, name);
-                    t.setDaemon(true);
-                    return t;
-                });
-    }
 
     /**
      * 節點 token 認證（Batch AV 第 4 項）：租戶須先由管理員核發 token
@@ -320,7 +309,7 @@ public final class SystemServer implements AutoCloseable {
                          "SELECT password FROM sys_admins WHERE username=?")) {
                 ps.setString(1, user);
                 try (ResultSet rs = ps.executeQuery()) {
-                    ok = rs.next() && pass != null && AuthService.verifyPassword(pass, rs.getString(1));
+                    ok = rs.next() && pass != null && PasswordHasher.verify(pass, rs.getString(1));
                 }
             }
         }

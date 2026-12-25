@@ -5,6 +5,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,6 +30,17 @@ public final class TlsSupport {
 
     private TlsSupport() {
     }
+
+    /**
+     * 綁定位址解析（Batch AU 第 2 項、BB 抽離共用）：CLI 參數優先，
+     * 其次環境變數值，皆未設定回 loopback ::1（fail-safe）。
+     */
+    static InetAddress resolveBindAddress(String cliArg, String envValue) throws Exception {
+        String chosen = (cliArg != null && !cliArg.isBlank()) ? cliArg.trim()
+                : (envValue != null && !envValue.isBlank()) ? envValue.trim() : null;
+        return chosen == null ? InetAddress.getByName("::1") : InetAddress.getByName(chosen);
+    }
+
 
     /** keytool 密碼環境變數名（Batch AS 健檢 P1）：密碼經子程序環境傳入，不出現在命令列。 */
     static final String KEYSTORE_PASSWORD_ENV = "LEDGER_KEYSTORE_PASSWORD";
