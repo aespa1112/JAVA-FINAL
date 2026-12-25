@@ -1,6 +1,9 @@
 # Batch AU 第 1 項：GitHub Actions 自動化測試。
 # MigrationV9–V17Test 以 git show <commit>:.../schema.sql 讀歷史 schema，
 # checkout 必須 fetch-depth: 0，否則歷史物件缺失測試會失敗。
+# Batch BA：actions 升至最新穩定 major（checkout v7／setup-java v6，
+# Node 24 runtime，消除 Node 20 棄用警告）；新增 package job 以
+# release profile 實跑 shade 打包並驗證六個 fat jar 產物與 Main-Class。
 name: CI
 on:
   push:
@@ -10,13 +13,40 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
       - name: Run tests
         run: mvn -B test
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build release fat jars
+        run: mvn -B -Prelease package -DskipTests
+      - name: Verify fat jars and Main-Class
+        run: |
+          set -euo pipefail
+          verify() {
+            jar="target/accountant-ledger-1.0.0$1.jar"
+            test -s "$jar"
+            main_class=$(unzip -p "$jar" META-INF/MANIFEST.MF | tr -d '\r' | sed -n 's/^Main-Class: //p')
+            echo "$jar Main-Class=$main_class"
+            test "$main_class" = "$2"
+          }
+          verify "" "com.ledger.Launcher"
+          verify "-system-server" "com.ledger.launch.SystemServerLauncher"
+          verify "-system-admin" "com.ledger.launch.SystemAdminLauncher"
+          verify "-customer-server" "com.ledger.launch.CustomerServerLauncher"
+          verify "-customer-admin" "com.ledger.launch.CustomerAdminLauncher"
+          verify "-workstation" "com.ledger.launch.WorkstationLauncher"
