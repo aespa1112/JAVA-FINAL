@@ -143,23 +143,50 @@ public final class CustomerServer implements AutoCloseable {
     private volatile SystemLink systemLink;
     private volatile SystemLinkStatus systemLinkStatus;
     private ScheduledExecutorService systemLinkScheduler;
+    // Batch BA：離線寬限（GraceTracker 接入連線流程）。僅在系統連結
+    // 已設定時啟用登入閘門；未設定維持單機行為不設閘。
+    private volatile SystemLink.GraceTracker graceTracker;
+    private volatile boolean lastHeartbeatActive;
+    private volatile java.util.function.Supplier<Instant> clock = Instant::now;
 
     /**
      * 系統伺服器連結設定（Batch AZ）：nodeToken 僅供心跳／更新檢查附帶，
      * 不回傳後台、不入 log。fingerprintAcceptor 為系統伺服器憑證
      * TOFU 釘選判斷（由啟動入口以 PinnedFingerprints 提供）。
+     * graceStateFile（Batch BA）：離線寬限 lastSuccess 持久化檔；
+     * 6 參數建構子預設 ~/.ledger_security/system-link-grace-&lt;tenant&gt;.txt。
      */
     public record SystemLinkConfig(String host, int port, String tenantId,
                                    String nodeToken, String currentVersion,
-                                   Predicate<String> fingerprintAcceptor) {
+                                   Predicate<String> fingerprintAcceptor,
+                                   Path graceStateFile) {
+        public SystemLinkConfig(String host, int port, String tenantId,
+                                String nodeToken, String currentVersion,
+                                Predicate<String> fingerprintAcceptor) {
+            this(host, port, tenantId, nodeToken, currentVersion, fingerprintAcceptor,
+                    defaultGraceStateFile(tenantId));
+        }
+
+        static Path defaultGraceStateFile(String tenantId) {
+            String safe = tenantId == null ? "tenant"
+                    : tenantId.replaceAll("[^A-Za-z0-9._-]", "_");
+            return Path.of(System.getProperty("user.home"), ".ledger_security",
+                    "system-link-grace-" + safe + ".txt");
+        }
     }
 
-    /** 最近一次系統連結心跳結果快取（後台唯讀呈現；心跳由排程執行）。 */
+    /**
+     * 最近一次系統連結心跳結果快取（後台唯讀呈現；心跳由排程執行）。
+     * graceState（Batch BA）：NOT_CONFIGURED／ONLINE（最近心跳成功且
+     * 租戶 ACTIVE）／GRACE（停用或不可達但在 7 天寬限內，新登入允許）／
+     * EXPIRED（逾寬限或從未成功，拒絕新登入，既有 session 不受影響）。
+     */
     public record SystemLinkStatus(boolean configured, String host, int port,
                                    String tenantId, String currentVersion,
                                    String tenantStatus, String latestVersion,
                                    boolean mandatory, Instant lastHeartbeatAt,
-                                   String lastError) {
+                                   String lastError, String graceState,
+                                   Instant graceLastSuccessAt, Instant graceExpiresAt) {
     }
 
     /**
@@ -282,8 +309,9 @@ public final class CustomerServer implements AutoCloseable {
      */
     public synchronized void configureSystemLink(SystemLinkConfig config) {
         this.systemLinkConfig = config;
-        this.systemLinkStatus = new SystemLinkStatus(true, config.host(), config.port(),
-                config.tenantId(), config.currentVersion(), null, null, false, null, null);
+        this.graceTracker = new SystemLink.GraceTracker(config.graceStateFile());
+        this.lastHeartbeatActive = false;
+        this.systemLinkStatus = buildStatus(config, null, null, false, null, null);
         if (systemLinkScheduler != null) systemLinkScheduler.shutdownNow();
         systemLinkScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "customer-server-system-link");
@@ -299,6 +327,71 @@ public final class CustomerServer implements AutoCloseable {
         }, 0, 60, TimeUnit.SECONDS);
     }
 
+    /** 測試注入時鐘（寬限到期判斷）；正式路徑維持 Instant::now。 */
+    void setClockForTest(java.util.function.Supplier<Instant> clock) {
+        this.clock = clock;
+    }
+
+    /**
+     * 離線寬限狀態計算（Batch BA，設計預設揭露）：
+     * 最近心跳成功且租戶 ACTIVE → ONLINE；租戶 DISABLED 或系統伺服器
+     * 不可達時，以上次 ACTIVE 心跳成功時間起算 7 天寬限，內為 GRACE
+     * （既有連線與新登入皆允許）、逾限或從未成功為 EXPIRED
+     * （fail-closed，拒絕新登入；既有 session 不強制登出）。
+     * DISABLED 心跳不刷新 lastSuccess，寬限自停用前最後 ACTIVE 起算。
+     * 未設定系統連結回 NOT_CONFIGURED（不設登入閘門，單機行為不變）。
+     */
+    String graceState(Instant now) {
+        if (systemLinkConfig == null || graceTracker == null) return "NOT_CONFIGURED";
+        if (lastHeartbeatActive) return "ONLINE";
+        try {
+            graceTracker.checkOffline(now);
+            return "GRACE";
+        } catch (SystemLink.GraceTracker.GraceExpiredException e) {
+            return "EXPIRED";
+        }
+    }
+
+    /**
+     * 新登入寬限閘門（Batch BA）：允許回 null；逾寬限回拒絕訊息
+     * （含原因與恢復方式）。僅擋新登入，不影響既有 session 與
+     * 帳務權限（職責分離仍由 service 層強制，不因寬限放寬）。
+     */
+    String graceLoginBlockReason() {
+        if (systemLinkConfig == null) return null;
+        Instant now = clock.get();
+        if (!"EXPIRED".equals(graceState(now))) return null;
+        SystemLinkStatus status = systemLinkStatus;
+        String cause = status != null && "DISABLED".equals(status.tenantStatus())
+                ? "租戶授權已停用"
+                : status != null && status.lastError() != null
+                        ? "系統伺服器不可達"
+                        : "授權狀態無法確認";
+        Instant last = graceTracker == null ? null : graceTracker.lastSuccess();
+        return cause + "且離線寬限（7 天）已逾"
+                + (last == null ? "（從未成功連線系統伺服器）"
+                        : "（上次授權確認 " + last + "）")
+                + "，拒絕新登入；既有連線不受影響，"
+                + "請聯絡管理員恢復授權／系統伺服器連線後再登入";
+    }
+
+    private SystemLinkStatus buildStatus(SystemLinkConfig config, String tenantStatus,
+                                         String latestVersion, boolean mandatory,
+                                         Instant lastHeartbeatAt, String lastError) {
+        Instant lastSuccess = graceTracker == null ? null : graceTracker.lastSuccess();
+        Instant expires = lastSuccess == null ? null
+                : lastSuccess.plus(SystemLink.GraceTracker.GRACE_PERIOD);
+        return new SystemLinkStatus(true, config.host(), config.port(),
+                config.tenantId(), config.currentVersion(), tenantStatus,
+                latestVersion, mandatory, lastHeartbeatAt, lastError,
+                graceState(clock.get()), lastSuccess, expires);
+    }
+
+    private static SystemLinkStatus notConfiguredStatus() {
+        return new SystemLinkStatus(false, null, -1, null, null,
+                null, null, false, null, null, "NOT_CONFIGURED", null, null);
+    }
+
     /**
      * 立即執行一次系統連結心跳並更新快取（排程與測試呼叫；
      * 不在請求分派鎖內執行網路 IO）。未設定連結回 configured=false。
@@ -306,8 +399,7 @@ public final class CustomerServer implements AutoCloseable {
     public SystemLinkStatus refreshSystemLinkStatus() {
         SystemLinkConfig config = systemLinkConfig;
         if (config == null) {
-            return new SystemLinkStatus(false, null, -1, null, null,
-                    null, null, false, null, null);
+            return notConfiguredStatus();
         }
         try {
             if (systemLink == null) {
@@ -316,20 +408,28 @@ public final class CustomerServer implements AutoCloseable {
                         .withNodeCredentials(config.tenantId(), config.nodeToken());
             }
             Payload p = systemLink.heartbeat(config.tenantId(), config.currentVersion());
-            systemLinkStatus = new SystemLinkStatus(true, config.host(), config.port(),
-                    config.tenantId(), config.currentVersion(),
-                    p.getString(SystemServer.F_TENANT_STATUS),
+            String tenantStatus = p.getString(SystemServer.F_TENANT_STATUS);
+            lastHeartbeatActive = "ACTIVE".equals(tenantStatus);
+            if (lastHeartbeatActive && graceTracker != null) {
+                // Batch BA：僅 ACTIVE 心跳刷新寬限起算點；DISABLED 不刷新
+                try {
+                    graceTracker.recordSuccess(clock.get());
+                } catch (IOException e) {
+                    LOG.log(Level.WARNING, "寬限狀態寫入失敗: " + e.getMessage());
+                }
+            }
+            systemLinkStatus = buildStatus(config, tenantStatus,
                     p.getString(SystemServer.F_LATEST_VERSION),
                     Boolean.TRUE.equals(p.getBool(SystemServer.F_MANDATORY)),
                     Instant.now(), null);
         } catch (Exception e) {
+            lastHeartbeatActive = false;
             if (systemLink != null) {
                 systemLink.close();
                 systemLink = null;
             }
             SystemLinkStatus prev = systemLinkStatus;
-            systemLinkStatus = new SystemLinkStatus(true, config.host(), config.port(),
-                    config.tenantId(), config.currentVersion(),
+            systemLinkStatus = buildStatus(config,
                     prev == null ? null : prev.tenantStatus(),
                     prev == null ? null : prev.latestVersion(),
                     prev != null && prev.mandatory(),
@@ -342,9 +442,16 @@ public final class CustomerServer implements AutoCloseable {
     /** 系統連結狀態快取（未設定回 configured=false；不觸發網路 IO）。 */
     public SystemLinkStatus systemLinkStatus() {
         SystemLinkStatus status = systemLinkStatus;
-        if (status != null) return status;
-        return new SystemLinkStatus(false, null, -1, null, null,
-                null, null, false, null, null);
+        if (status == null) return notConfiguredStatus();
+        // 寬限狀態隨時間推進（心跳失敗期間到期），呈現時即時重算
+        if (status.configured()) {
+            SystemLinkConfig config = systemLinkConfig;
+            if (config != null) {
+                return buildStatus(config, status.tenantStatus(), status.latestVersion(),
+                        status.mandatory(), status.lastHeartbeatAt(), status.lastError());
+            }
+        }
+        return status;
     }
 
     /** 串流回傳（如檔案下載分塊）：以同一 requestId 送出中間幀，最終仍回 MSG_RESPONSE。 */
@@ -611,6 +718,14 @@ public final class CustomerServer implements AutoCloseable {
             synchronized (dispatchLock) {
                 try {
                     authService.login(username, password);
+                    // Batch BA：離線寬限閘門（憑證驗證後、核發 session 前；
+                    // 逾寬限拒絕新登入，既有 session 不受影響）
+                    String graceBlock = graceLoginBlockReason();
+                    if (graceBlock != null) {
+                        replyError(frame.requestId(),
+                                Protocol.ERR_TENANT_GRACE_EXPIRED, graceBlock);
+                        return;
+                    }
                     String canonical = SessionContext.getUser();
                     String display = SessionContext.getUserDisplay();
                     AuthService.UserAccount account = authService.getAccount(canonical);

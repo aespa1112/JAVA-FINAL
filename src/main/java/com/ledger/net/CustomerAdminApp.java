@@ -351,6 +351,19 @@ public class CustomerAdminApp extends Application {
                         + "（每 60 秒自動心跳，本頁為快取呈現）");
                 String error = p.getString(Operations.F_LAST_ERROR);
                 if (error != null) lines.add("最近心跳錯誤: " + error);
+                // Batch BA：離線寬限狀態（ONLINE／GRACE 允許登入、EXPIRED 拒絕新登入）
+                String grace = orDash(p.getString(Operations.F_GRACE_STATE));
+                lines.add("離線寬限狀態: " + grace
+                        + " 上次授權確認: "
+                        + orDash(p.getString(Operations.F_GRACE_LAST_SUCCESS_AT))
+                        + " 寬限到期: "
+                        + orDash(p.getString(Operations.F_GRACE_EXPIRES_AT)));
+                if ("GRACE".equals(grace)) {
+                    lines.add("（寬限期內既有連線與新登入允許，逾限將拒絕新登入）");
+                } else if ("EXPIRED".equals(grace)) {
+                    lines.add("（寬限已逾：拒絕新登入，既有連線不受影響，"
+                            + "請恢復授權／系統伺服器連線）");
+                }
             }
             Platform.runLater(() -> list.setItems(FXCollections.observableArrayList(lines)));
         }));
