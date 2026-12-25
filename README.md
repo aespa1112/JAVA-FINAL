@@ -260,6 +260,11 @@ BC 批（不升 schema）：修正 CI package job 攔截的 customer-server
 jar 漏入 JavaFX——桌面版 shade 先執行取代主 artifact，客戶伺服器
 黑名單 filter 明排除 javafx/**、com/sun/javafx/** 與原生庫，
 artifactSet 補含 classifier 的 org.openjfx 排除；
+BD 批（不升 schema）：GitHub Actions Windows runner 視覺驗證——
+tools/windows-visual harness 種子伺服器登入遠端工作站／兩後台
+主畫面（含系統連結 Grace 顯示）截圖、表頭 JhengHei 命中診斷、
+範例傳票 PDF 以 Edge headless 截圖，artifact 上傳判讀，
+見 docs/windows-visual.md；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。
