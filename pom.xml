@@ -136,8 +136,11 @@
          產生桌面單機版 fat jar（Main-Class=com.ledger.Launcher）與五個
          部署單元 classifier fat jar（accountant-ledger-1.0.0-<unit>.jar，
          Main-Class 為 com.ledger.launch wrapper）；jpackage 可再以各 jar
-         為輸入製作平台安裝包（須於目標平台執行）。五單元共用同一
-         codebase，邊界為邏輯邊界（見 docs/deployment-units.md）。 -->
+         為輸入製作平台安裝包（須於目標平台執行）。Batch BB 物理隔離：
+         各 shade execution 以 filters 只納入該單元所需類別、artifactSet
+         排除不需要的相依（工作站／後台無 DB 與帳務 service、系統server
+         無帳務邏輯、客戶伺服器無 GUI）；CI package job 驗證各 jar 不含
+         禁止套件。邊界見 docs/deployment-units.md。 -->
     <profiles>
         <profile>
             <id>release</id>
@@ -154,6 +157,30 @@
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <excludes>
+                                                <exclude>com/ledger/launch/**</exclude>
+                                                <exclude>com/ledger/net/CustomerServer*</exclude>
+                                                <exclude>com/ledger/net/CustomerServerMain*</exclude>
+                                                <exclude>com/ledger/net/Operations*</exclude>
+                                                <exclude>com/ledger/net/SystemServer*</exclude>
+                                                <exclude>com/ledger/net/SystemServerMain*</exclude>
+                                                <exclude>com/ledger/net/SystemLink*</exclude>
+                                                <exclude>com/ledger/net/SystemAdminApp*</exclude>
+                                                <exclude>com/ledger/net/CustomerAdminApp*</exclude>
+                                                <exclude>com/ledger/net/RemoteWorkstationApp*</exclude>
+                                                <exclude>com/ledger/net/RemoteLongTailTabs*</exclude>
+                                                <exclude>com/ledger/net/WorkstationClient*</exclude>
+                                                <exclude>com/ledger/net/Protocol*</exclude>
+                                                <exclude>com/ledger/net/Payload*</exclude>
+                                                <exclude>com/ledger/net/PinnedFingerprints*</exclude>
+                                                <exclude>com/ledger/net/TlsSupport*</exclude>
+                                                <exclude>com/ledger/net/ConnectionPools*</exclude>
+                                            </excludes>
+                                        </filter>
+                                    </filters>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <transformers>
                                         <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
@@ -169,6 +196,34 @@
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <includes>
+                                                <include>com/ledger/Launcher*</include>
+                                                <include>com/ledger/DeploymentUnit*</include>
+                                                <include>com/ledger/launch/SystemServerLauncher*</include>
+                                                <include>com/ledger/net/SystemServer*</include>
+                                                <include>com/ledger/net/SystemServerMain*</include>
+                                                <include>com/ledger/net/ConnectionPools*</include>
+                                                <include>com/ledger/net/TlsSupport*</include>
+                                                <include>com/ledger/net/UpdateManager*</include>
+                                                <include>com/ledger/net/Protocol*</include>
+                                                <include>com/ledger/net/Payload*</include>
+                                                <include>com/ledger/util/PasswordHasher*</include>
+                                            </includes>
+                                        </filter>
+                                    </filters>
+                                    <artifactSet>
+                                        <excludes>
+                                            <exclude>org.openjfx:*</exclude>
+                                            <exclude>org.apache.poi:*</exclude>
+                                            <exclude>org.apache.commons:*</exclude>
+                                            <exclude>commons-io:commons-io</exclude>
+                                            <exclude>org.apache.xmlbeans:xmlbeans</exclude>
+                                            <exclude>org.apache.logging.log4j:*</exclude>
+                                        </excludes>
+                                    </artifactSet>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>system-server</shadedClassifierName>
@@ -186,6 +241,33 @@
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <includes>
+                                                <include>com/ledger/Launcher*</include>
+                                                <include>com/ledger/DeploymentUnit*</include>
+                                                <include>com/ledger/net/WorkstationClient*</include>
+                                                <include>com/ledger/net/Protocol*</include>
+                                                <include>com/ledger/net/Payload*</include>
+                                                <include>com/ledger/net/PinnedFingerprints*</include>
+                                                <include>com/ledger/net/TlsSupport*</include>
+                                                <include>com/ledger/net/UpdateManager*</include>
+                                                <include>com/ledger/launch/SystemAdminLauncher*</include>
+                                                <include>com/ledger/net/SystemAdminApp*</include>
+                                            </includes>
+                                        </filter>
+                                    </filters>
+                                    <artifactSet>
+                                        <excludes>
+                                            <exclude>org.xerial:sqlite-jdbc</exclude>
+                                            <exclude>org.apache.poi:*</exclude>
+                                            <exclude>org.apache.commons:*</exclude>
+                                            <exclude>commons-io:commons-io</exclude>
+                                            <exclude>org.apache.xmlbeans:xmlbeans</exclude>
+                                            <exclude>org.apache.logging.log4j:*</exclude>
+                                        </excludes>
+                                    </artifactSet>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>system-admin</shadedClassifierName>
@@ -203,6 +285,34 @@
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <excludes>
+                                                <exclude>com/ledger/App*</exclude>
+                                                <exclude>com/ledger/controller/**</exclude>
+                                                <exclude>com/ledger/launch/SystemServerLauncher*</exclude>
+                                                <exclude>com/ledger/launch/SystemAdminLauncher*</exclude>
+                                                <exclude>com/ledger/launch/CustomerAdminLauncher*</exclude>
+                                                <exclude>com/ledger/launch/WorkstationLauncher*</exclude>
+                                                <exclude>com/ledger/net/SystemAdminApp*</exclude>
+                                                <exclude>com/ledger/net/SystemServer*</exclude>
+                                                <exclude>com/ledger/net/SystemServerMain*</exclude>
+                                                <exclude>com/ledger/net/CustomerAdminApp*</exclude>
+                                                <exclude>com/ledger/net/RemoteWorkstationApp*</exclude>
+                                                <exclude>com/ledger/net/RemoteLongTailTabs*</exclude>
+                                                <exclude>com/ledger/util/HeaderFont*</exclude>
+                                                <exclude>com/ledger/util/DataSeeder*</exclude>
+                                                <exclude>fxml/**</exclude>
+                                                <exclude>css/**</exclude>
+                                            </excludes>
+                                        </filter>
+                                    </filters>
+                                    <artifactSet>
+                                        <excludes>
+                                            <exclude>org.openjfx:*</exclude>
+                                        </excludes>
+                                    </artifactSet>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>customer-server</shadedClassifierName>
@@ -220,6 +330,33 @@
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <includes>
+                                                <include>com/ledger/Launcher*</include>
+                                                <include>com/ledger/DeploymentUnit*</include>
+                                                <include>com/ledger/net/WorkstationClient*</include>
+                                                <include>com/ledger/net/Protocol*</include>
+                                                <include>com/ledger/net/Payload*</include>
+                                                <include>com/ledger/net/PinnedFingerprints*</include>
+                                                <include>com/ledger/net/TlsSupport*</include>
+                                                <include>com/ledger/net/UpdateManager*</include>
+                                                <include>com/ledger/launch/CustomerAdminLauncher*</include>
+                                                <include>com/ledger/net/CustomerAdminApp*</include>
+                                            </includes>
+                                        </filter>
+                                    </filters>
+                                    <artifactSet>
+                                        <excludes>
+                                            <exclude>org.xerial:sqlite-jdbc</exclude>
+                                            <exclude>org.apache.poi:*</exclude>
+                                            <exclude>org.apache.commons:*</exclude>
+                                            <exclude>commons-io:commons-io</exclude>
+                                            <exclude>org.apache.xmlbeans:xmlbeans</exclude>
+                                            <exclude>org.apache.logging.log4j:*</exclude>
+                                        </excludes>
+                                    </artifactSet>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>customer-admin</shadedClassifierName>
@@ -237,6 +374,34 @@
                                 <phase>package</phase>
                                 <goals><goal>shade</goal></goals>
                                 <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <includes>
+                                                <include>com/ledger/Launcher*</include>
+                                                <include>com/ledger/DeploymentUnit*</include>
+                                                <include>com/ledger/net/WorkstationClient*</include>
+                                                <include>com/ledger/net/Protocol*</include>
+                                                <include>com/ledger/net/Payload*</include>
+                                                <include>com/ledger/net/PinnedFingerprints*</include>
+                                                <include>com/ledger/net/TlsSupport*</include>
+                                                <include>com/ledger/net/UpdateManager*</include>
+                                                <include>com/ledger/launch/WorkstationLauncher*</include>
+                                                <include>com/ledger/net/RemoteWorkstationApp*</include>
+                                                <include>com/ledger/net/RemoteLongTailTabs*</include>
+                                            </includes>
+                                        </filter>
+                                    </filters>
+                                    <artifactSet>
+                                        <excludes>
+                                            <exclude>org.xerial:sqlite-jdbc</exclude>
+                                            <exclude>org.apache.poi:*</exclude>
+                                            <exclude>org.apache.commons:*</exclude>
+                                            <exclude>commons-io:commons-io</exclude>
+                                            <exclude>org.apache.xmlbeans:xmlbeans</exclude>
+                                            <exclude>org.apache.logging.log4j:*</exclude>
+                                        </excludes>
+                                    </artifactSet>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
                                     <shadedArtifactAttached>true</shadedArtifactAttached>
                                     <shadedClassifierName>workstation</shadedClassifierName>

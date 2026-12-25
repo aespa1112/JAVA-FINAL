@@ -73,10 +73,16 @@ loopback `::1`（fail-safe），區網部署以 bind 參數／環境變數指定
 bind／port 為啟動參數，後台僅呈現實際綁定值，修改須調整
 腳本／環境變數後重啟伺服器。
 
-## 邊界揭露（邏輯邊界）
+## 邊界揭露（Batch BB 物理隔離）
 
-五單元共用同一 codebase 與相依函式庫，各 fat jar 內含全部
-類別，無法以打包方式物理隔離。程式路徑邊界如下：工作站與
+五單元共用同一 codebase，但 release 打包以 shade filters／
+artifactSet 物理隔離各 fat jar 內容：工作站與兩後台只含
+socket client 與 GUI 類別（無 service／dao／config／controller、
+無 SQL 資源、無 SQLite／POI 相依）；系統server 只含租戶／
+更新邏輯（無帳務 service／dao／model／policy、無 JavaFX）；
+客戶伺服器含帳務核心（無 GUI controller／JavaFX／系統server
+類別）；桌面版含本機 GUI 與核心（無 socket 伺服器類別）。
+CI package job 逐 jar 驗證不含禁止套件。程式路徑邊界如下：工作站與
 兩後台僅經 socket client 連伺服器（不直連 DB、不持有業務
 規則、角色由伺服器強制）；系統server 不載入帳務邏輯、不接收
 帳務資料；帳套 DB 與金鑰僅在客戶伺服器。部署時請以檔案權限

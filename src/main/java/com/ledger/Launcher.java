@@ -58,10 +58,8 @@ public final class Launcher {
     }
 
     private static void launch(DeploymentUnit unit, String[] args) throws Exception {
-        if (unit == DeploymentUnit.DESKTOP) {
-            App.main(args);
-            return;
-        }
+        // Batch BB 物理隔離：桌面 App 亦以反射載入，Launcher 不直接
+        // 參照 App，五單元 jar 不必含桌面 GUI 類別即可載入 Launcher。
         Class<?> mainClass = Class.forName(unit.mainClassName());
         Method main = mainClass.getMethod("main", String[].class);
         try {

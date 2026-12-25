@@ -232,7 +232,7 @@ public final class CustomerServer implements AutoCloseable {
         boundPort = serverSocket.getLocalPort();
         startedAt = Instant.now();
         // Batch AV 第 4 項：有上限連線池，防殭屍連線耗盡執行緒
-        executor = SystemServer.boundedPool("customer-server-conn");
+        executor = ConnectionPools.boundedPool("customer-server-conn");
         running.set(true);
         acceptThread = new Thread(this::acceptLoop, "customer-server-accept");
         acceptThread.setDaemon(true);
@@ -628,7 +628,7 @@ public final class CustomerServer implements AutoCloseable {
         public void run() {
             try (socket) {
                 socket.setUseClientMode(false);
-                socket.setSoTimeout(SystemServer.READ_TIMEOUT_MILLIS); // Batch AV：搭配 client 心跳保活
+                socket.setSoTimeout(ConnectionPools.READ_TIMEOUT_MILLIS); // Batch AV：搭配 client 心跳保活
                 while (running.get()) {
                     Protocol.Frame frame = Protocol.readFrame(socket.getInputStream());
                     if (frame == null) break;

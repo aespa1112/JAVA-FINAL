@@ -95,7 +95,7 @@ public final class SystemServerMain {
         SystemServer server = new SystemServer(
                 TlsSupport.serverContext(keyStore, pw.toCharArray()),
                 dbPath, releasePublicKey, adminUser.trim(), adminPassword);
-        InetAddress bind = CustomerServerMain.resolveBindAddress(
+        InetAddress bind = TlsSupport.resolveBindAddress(
                 args.length > 3 ? args[3] : null, System.getenv("LEDGER_SYSTEM_BIND"));
         int bound = server.start(port, bind);
         System.out.println("系統server 已啟動（" + bind.getHostAddress() + ":" + bound
