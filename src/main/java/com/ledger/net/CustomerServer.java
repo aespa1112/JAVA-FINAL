@@ -147,6 +147,8 @@ public final class CustomerServer implements AutoCloseable {
     // 已設定時啟用登入閘門；未設定維持單機行為不設閘。
     private volatile SystemLink.GraceTracker graceTracker;
     private volatile boolean lastHeartbeatActive;
+    // Batch BE：最近心跳成功且租戶明確 DISABLED（與不可達區分，立即拒絕新登入）
+    private volatile boolean lastHeartbeatDisabled;
     private volatile java.util.function.Supplier<Instant> clock = Instant::now;
 
     /**
@@ -177,8 +179,9 @@ public final class CustomerServer implements AutoCloseable {
 
     /**
      * 最近一次系統連結心跳結果快取（後台唯讀呈現；心跳由排程執行）。
-     * graceState（Batch BA）：NOT_CONFIGURED／ONLINE（最近心跳成功且
-     * 租戶 ACTIVE）／GRACE（停用或不可達但在 7 天寬限內，新登入允許）／
+     * graceState（Batch BA／BE）：NOT_CONFIGURED／ONLINE（最近心跳成功且
+     * 租戶 ACTIVE）／DISABLED（心跳成功且租戶明確停用，立即拒絕新登入）／
+     * GRACE（系統伺服器不可達但在 7 天寬限內，新登入允許）／
      * EXPIRED（逾寬限或從未成功，拒絕新登入，既有 session 不受影響）。
      */
     public record SystemLinkStatus(boolean configured, String host, int port,
@@ -311,6 +314,7 @@ public final class CustomerServer implements AutoCloseable {
         this.systemLinkConfig = config;
         this.graceTracker = new SystemLink.GraceTracker(config.graceStateFile());
         this.lastHeartbeatActive = false;
+        this.lastHeartbeatDisabled = false;
         this.systemLinkStatus = buildStatus(config, null, null, false, null, null);
         if (systemLinkScheduler != null) systemLinkScheduler.shutdownNow();
         systemLinkScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -333,17 +337,19 @@ public final class CustomerServer implements AutoCloseable {
     }
 
     /**
-     * 離線寬限狀態計算（Batch BA，設計預設揭露）：
-     * 最近心跳成功且租戶 ACTIVE → ONLINE；租戶 DISABLED 或系統伺服器
-     * 不可達時，以上次 ACTIVE 心跳成功時間起算 7 天寬限，內為 GRACE
-     * （既有連線與新登入皆允許）、逾限或從未成功為 EXPIRED
-     * （fail-closed，拒絕新登入；既有 session 不強制登出）。
-     * DISABLED 心跳不刷新 lastSuccess，寬限自停用前最後 ACTIVE 起算。
+     * 離線寬限狀態計算（Batch BA／BE 政策）：
+     * 最近心跳成功且租戶 ACTIVE → ONLINE；心跳成功且租戶明確
+     * DISABLED → DISABLED（立即拒絕新登入，不享寬限；既有 session
+     * 不強制登出）。僅系統伺服器不可達時，以上次 ACTIVE 心跳成功
+     * 時間起算 7 天寬限，內為 GRACE（既有連線與新登入皆允許）、
+     * 逾限或從未成功為 EXPIRED（fail-closed，拒絕新登入）。
+     * DISABLED 心跳不刷新 lastSuccess。
      * 未設定系統連結回 NOT_CONFIGURED（不設登入閘門，單機行為不變）。
      */
     String graceState(Instant now) {
         if (systemLinkConfig == null || graceTracker == null) return "NOT_CONFIGURED";
         if (lastHeartbeatActive) return "ONLINE";
+        if (lastHeartbeatDisabled) return "DISABLED";
         try {
             graceTracker.checkOffline(now);
             return "GRACE";
@@ -360,7 +366,13 @@ public final class CustomerServer implements AutoCloseable {
     String graceLoginBlockReason() {
         if (systemLinkConfig == null) return null;
         Instant now = clock.get();
-        if (!"EXPIRED".equals(graceState(now))) return null;
+        String state = graceState(now);
+        if ("DISABLED".equals(state)) {
+            // Batch BE：明確停用立即拒絕，不等寬限到期
+            return "租戶授權已停用，拒絕新登入；既有連線不受影響，"
+                    + "請聯絡管理員恢復授權後再登入";
+        }
+        if (!"EXPIRED".equals(state)) return null;
         SystemLinkStatus status = systemLinkStatus;
         String cause = status != null && "DISABLED".equals(status.tenantStatus())
                 ? "租戶授權已停用"
@@ -410,6 +422,7 @@ public final class CustomerServer implements AutoCloseable {
             Payload p = systemLink.heartbeat(config.tenantId(), config.currentVersion());
             String tenantStatus = p.getString(SystemServer.F_TENANT_STATUS);
             lastHeartbeatActive = "ACTIVE".equals(tenantStatus);
+            lastHeartbeatDisabled = "DISABLED".equals(tenantStatus);
             if (lastHeartbeatActive && graceTracker != null) {
                 // Batch BA：僅 ACTIVE 心跳刷新寬限起算點；DISABLED 不刷新
                 try {
@@ -424,6 +437,8 @@ public final class CustomerServer implements AutoCloseable {
                     Instant.now(), null);
         } catch (Exception e) {
             lastHeartbeatActive = false;
+            // 不可達不等於明確停用：改走 7 天離線寬限判斷
+            lastHeartbeatDisabled = false;
             if (systemLink != null) {
                 systemLink.close();
                 systemLink = null;

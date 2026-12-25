@@ -122,7 +122,7 @@ public final class Operations {
     public static final int F_LAST_AT = 258;       // string 最近心跳／備份時間
     public static final int F_LAST_ERROR = 259;    // string 最近錯誤摘要（無個資）
     // 離線寬限狀態（BA 批，260 起；GraceTracker 接入連線流程後台呈現）
-    public static final int F_GRACE_STATE = 260;   // string ONLINE/GRACE/EXPIRED/NOT_CONFIGURED
+    public static final int F_GRACE_STATE = 260;   // string ONLINE/DISABLED/GRACE/EXPIRED/NOT_CONFIGURED
     public static final int F_GRACE_LAST_SUCCESS_AT = 261; // string 上次 ACTIVE 心跳成功 ISO-8601
     public static final int F_GRACE_EXPIRES_AT = 262;      // string 寬限到期 ISO-8601
 

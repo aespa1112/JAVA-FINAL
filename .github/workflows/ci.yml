@@ -65,5 +65,5 @@ jobs:
           forbid "-customer-admin" "$CORE"
           forbid "-system-admin" "$CORE"
           forbid "-system-server" 'com/ledger/(service|dao|config|controller|model|policy)/|com/ledger/App\.class|sql/|javafx/'
-          forbid "-customer-server" 'com/ledger/controller/|com/ledger/App\.class|com/ledger/net/(SystemServer|SystemAdminApp|CustomerAdminApp|RemoteWorkstationApp)|javafx/|fxml/'
+          forbid "-customer-server" 'com/ledger/controller/|com/ledger/App\.class|com/ledger/net/(SystemServer|SystemAdminApp|CustomerAdminApp|RemoteWorkstationApp)|javafx/|com/sun/(javafx|prism|glass|scenario|marlin)/|fxml/'
           forbid "" 'com/ledger/net/(CustomerServer|SystemServer|Operations|RemoteWorkstationApp)'

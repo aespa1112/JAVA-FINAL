@@ -151,45 +151,6 @@
                         <artifactId>maven-shade-plugin</artifactId>
                         <version>3.5.3</version>
                         <executions>
-                            <!-- 桌面單機版（預設 artifact，無 classifier） -->
-                            <execution>
-                                <id>shade-desktop</id>
-                                <phase>package</phase>
-                                <goals><goal>shade</goal></goals>
-                                <configuration>
-                                    <filters>
-                                        <filter>
-                                            <artifact>com.ledger:accountant-ledger</artifact>
-                                            <excludes>
-                                                <exclude>com/ledger/launch/**</exclude>
-                                                <exclude>com/ledger/net/CustomerServer*</exclude>
-                                                <exclude>com/ledger/net/CustomerServerMain*</exclude>
-                                                <exclude>com/ledger/net/Operations*</exclude>
-                                                <exclude>com/ledger/net/SystemServer*</exclude>
-                                                <exclude>com/ledger/net/SystemServerMain*</exclude>
-                                                <exclude>com/ledger/net/SystemLink*</exclude>
-                                                <exclude>com/ledger/net/SystemAdminApp*</exclude>
-                                                <exclude>com/ledger/net/CustomerAdminApp*</exclude>
-                                                <exclude>com/ledger/net/RemoteWorkstationApp*</exclude>
-                                                <exclude>com/ledger/net/RemoteLongTailTabs*</exclude>
-                                                <exclude>com/ledger/net/WorkstationClient*</exclude>
-                                                <exclude>com/ledger/net/Protocol*</exclude>
-                                                <exclude>com/ledger/net/Payload*</exclude>
-                                                <exclude>com/ledger/net/PinnedFingerprints*</exclude>
-                                                <exclude>com/ledger/net/TlsSupport*</exclude>
-                                                <exclude>com/ledger/net/ConnectionPools*</exclude>
-                                            </excludes>
-                                        </filter>
-                                    </filters>
-                                    <createDependencyReducedPom>false</createDependencyReducedPom>
-                                    <transformers>
-                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                                            <mainClass>com.ledger.Launcher</mainClass>
-                                        </transformer>
-                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
-                                    </transformers>
-                                </configuration>
-                            </execution>
                             <!-- 系統server -->
                             <execution>
                                 <id>shade-system-server</id>
@@ -305,13 +266,17 @@
                                                 <exclude>com/ledger/util/DataSeeder*</exclude>
                                                 <exclude>fxml/**</exclude>
                                                 <exclude>css/**</exclude>
-                                                <!-- Batch BC：桌面版 shade 先執行並取代主
-                                                     artifact（含 JavaFX），本 execution 以
-                                                     黑名單 filter 取主 artifact，須明排除
-                                                     JavaFX 類別與原生庫，否則漏入本 jar
-                                                     （CI package job forbid 驗證攔截）。 -->
+                                                <!-- Batch BC／BE：BE 起桌面版 shade 移至
+                                                     executions 最後，本 execution 取乾淨主
+                                                     JAR；下列 JavaFX 排除保留為防禦
+                                                     （含 prism/glass/scenario/marlin 內部
+                                                     套件，CI forbid 驗證攔截）。 -->
                                                 <exclude>javafx/**</exclude>
                                                 <exclude>com/sun/javafx/**</exclude>
+                                                <exclude>com/sun/prism/**</exclude>
+                                                <exclude>com/sun/glass/**</exclude>
+                                                <exclude>com/sun/scenario/**</exclude>
+                                                <exclude>com/sun/marlin/**</exclude>
                                                 <exclude>lib*.so</exclude>
                                                 <exclude>lib*.dylib</exclude>
                                                 <exclude>*.dll</exclude>
@@ -419,6 +384,47 @@
                                     <transformers>
                                         <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                             <mainClass>com.ledger.launch.WorkstationLauncher</mainClass>
+                                        </transformer>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                    </transformers>
+                                </configuration>
+                            </execution>
+                            <!-- 桌面單機版（預設 artifact，無 classifier；Batch BE：須排
+                                 executions 最後，否則其 fat jar 取代主 artifact 後，
+                                 後續 classifier 單元會漏入 JavaFX 內部套件） -->
+                            <execution>
+                                <id>shade-desktop</id>
+                                <phase>package</phase>
+                                <goals><goal>shade</goal></goals>
+                                <configuration>
+                                    <filters>
+                                        <filter>
+                                            <artifact>com.ledger:accountant-ledger</artifact>
+                                            <excludes>
+                                                <exclude>com/ledger/launch/**</exclude>
+                                                <exclude>com/ledger/net/CustomerServer*</exclude>
+                                                <exclude>com/ledger/net/CustomerServerMain*</exclude>
+                                                <exclude>com/ledger/net/Operations*</exclude>
+                                                <exclude>com/ledger/net/SystemServer*</exclude>
+                                                <exclude>com/ledger/net/SystemServerMain*</exclude>
+                                                <exclude>com/ledger/net/SystemLink*</exclude>
+                                                <exclude>com/ledger/net/SystemAdminApp*</exclude>
+                                                <exclude>com/ledger/net/CustomerAdminApp*</exclude>
+                                                <exclude>com/ledger/net/RemoteWorkstationApp*</exclude>
+                                                <exclude>com/ledger/net/RemoteLongTailTabs*</exclude>
+                                                <exclude>com/ledger/net/WorkstationClient*</exclude>
+                                                <exclude>com/ledger/net/Protocol*</exclude>
+                                                <exclude>com/ledger/net/Payload*</exclude>
+                                                <exclude>com/ledger/net/PinnedFingerprints*</exclude>
+                                                <exclude>com/ledger/net/TlsSupport*</exclude>
+                                                <exclude>com/ledger/net/ConnectionPools*</exclude>
+                                            </excludes>
+                                        </filter>
+                                    </filters>
+                                    <createDependencyReducedPom>false</createDependencyReducedPom>
+                                    <transformers>
+                                        <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                            <mainClass>com.ledger.Launcher</mainClass>
                                         </transformer>
                                         <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                     </transformers>

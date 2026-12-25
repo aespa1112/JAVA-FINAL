@@ -53,18 +53,20 @@ public final class PasswordHasher {
     }
 
     /**
-     * 系統 server 用的迭代數：正式 210,000；僅 LEDGER_ENV=TEST 且
-     * 測試模式訊號（ledger.test 屬性或 LEDGER_ENV=TEST 本身）時調低，
-     * 與 AuthService 雙條件等效（系統 server 為獨立程序，看不到
-     * SessionContext 的 testIdentityProvider 旗標，該旗標僅同程序測試用）。
+     * 系統 server 用的迭代數：正式 210,000；僅 LEDGER_ENV=TEST 時
+     * 調低至 1,000（Batch BE 精簡：原「雙條件」中 testMode 內含
+     * testEnv，布林上恆等於單一 testEnv 條件；AuthService 的
+     * testEnv && SessionContext.isTestMode() 因 isTestMode() 亦含
+     * LEDGER_ENV=TEST，實際等效條件同為 LEDGER_ENV=TEST，兩邊一致。
+     * 系統 server 為獨立程序，看不到 SessionContext 旗標。）
      */
     public static int systemServerIterations() {
-        boolean testEnv = "TEST".equalsIgnoreCase(
-                System.getenv().getOrDefault("LEDGER_ENV", "PRODUCTION"));
-        boolean testMode = Boolean.getBoolean("ledger.test") || testEnv
-                || "DEMO".equalsIgnoreCase(System.getenv().getOrDefault("LEDGER_ENV", ""))
-                || "1".equals(System.getenv("LEDGER_ALLOW_ANON"));
-        return (testEnv && testMode) ? 1_000 : 210_000;
+        return iterationsForEnv(System.getenv().getOrDefault("LEDGER_ENV", "PRODUCTION"));
+    }
+
+    /** 純函式供測試釘住政策：TEST（不分大小寫）→1,000，其餘→210,000。 */
+    static int iterationsForEnv(String env) {
+        return "TEST".equalsIgnoreCase(env) ? 1_000 : 210_000;
     }
 
     private static byte[] pbkdf2(char[] password, byte[] salt, int iterations) throws Exception {
