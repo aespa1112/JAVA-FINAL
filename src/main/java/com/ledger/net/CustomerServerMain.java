@@ -46,6 +46,19 @@ public final class CustomerServerMain {
     static CustomerServer.SystemLinkConfig systemLinkConfig(
             String host, String portText, String tenantId, String nodeToken,
             String currentVersion, Predicate<String> fingerprintAcceptor) {
+        return systemLinkConfig(host, portText, tenantId, nodeToken, currentVersion,
+                fingerprintAcceptor, null);
+    }
+
+    /**
+     * 同上，另可指定離線寬限狀態檔（Batch BA，env
+     * LEDGER_GRACE_STATE_FILE）；未指定用預設
+     * ~/.ledger_security/system-link-grace-&lt;tenant&gt;.txt。
+     */
+    static CustomerServer.SystemLinkConfig systemLinkConfig(
+            String host, String portText, String tenantId, String nodeToken,
+            String currentVersion, Predicate<String> fingerprintAcceptor,
+            String graceStateFile) {
         if (host == null || host.isBlank() || tenantId == null || tenantId.isBlank()
                 || nodeToken == null || nodeToken.isBlank()) {
             return null;
@@ -56,8 +69,13 @@ public final class CustomerServerMain {
         }
         String version = (currentVersion == null || currentVersion.isBlank())
                 ? "1.0.0" : currentVersion.trim();
+        if (graceStateFile == null || graceStateFile.isBlank()) {
+            return new CustomerServer.SystemLinkConfig(host.trim(), port, tenantId.trim(),
+                    nodeToken, version, fingerprintAcceptor);
+        }
         return new CustomerServer.SystemLinkConfig(host.trim(), port, tenantId.trim(),
-                nodeToken, version, fingerprintAcceptor);
+                nodeToken, version, fingerprintAcceptor,
+                Path.of(graceStateFile.trim()));
     }
 
     /** 系統server 指紋釘選判斷（首次自動釘選並印出、變更拒絕）。 */
@@ -113,7 +131,8 @@ public final class CustomerServerMain {
                 systemHost, systemPort, System.getenv("LEDGER_TENANT_ID"),
                 System.getenv("LEDGER_NODE_TOKEN"), System.getenv("LEDGER_CURRENT_VERSION"),
                 systemHost == null ? fp -> false
-                        : systemFingerprintAcceptor(systemHost.trim(), systemPortNum));
+                        : systemFingerprintAcceptor(systemHost.trim(), systemPortNum),
+                System.getenv("LEDGER_GRACE_STATE_FILE"));
         if (link != null) {
             server.configureSystemLink(link);
             System.out.println("系統伺服器連結已啟用（租戶 " + link.tenantId()

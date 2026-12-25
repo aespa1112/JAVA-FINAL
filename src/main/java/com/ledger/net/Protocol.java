@@ -120,6 +120,9 @@ public final class Protocol {
     public static final int ERR_UNAUTHENTICATED = 2001;
     public static final int ERR_BAD_CREDENTIALS = 2002;
     public static final int ERR_SESSION_EXPIRED = 2003;
+    // Batch BA：租戶停用／系統伺服器不可達且離線寬限（7 天）已逾，
+    // 拒絕新登入（既有 session 不受影響）
+    public static final int ERR_TENANT_GRACE_EXPIRED = 2004;
     // 3xxx 權限／職責分離
     public static final int ERR_FORBIDDEN = 3001;
     // 4xxx 業務規則

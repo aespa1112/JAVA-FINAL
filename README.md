@@ -239,6 +239,17 @@ socket 操作不直連 DB，新增後台操作 436-438 ADMIN／CHECKER
 pom release profile 產五單元 classifier fat jar、run-* 啟動
 腳本各一（桌面單機版 run.bat 保留），部署拓撲與邊界揭露
 （邏輯邊界）見 docs/deployment-units.md；
+BA 批（不升 schema）：CI actions 升至 checkout v7／setup-java
+v6（消除 Node 20 棄用警告）並新增 package job 以 release
+profile 實跑 shade 打包、驗證桌面＋五單元 fat jar 產物與
+Main-Class；GraceTracker 離線寬限接入連線流程——系統連結
+已設定時，租戶停用或系統伺服器不可達以最後 ACTIVE 心跳
+起算 7 天寬限，寬限內既有連線與新登入允許、逾寬限（或
+從未成功）拒絕新登入並提示（既有 session 不受影響、帳務
+權限不放寬），寬限狀態於客戶伺服器後台系統連結分頁可見，
+狀態檔預設 ~/.ledger_security/system-link-grace-<tenant>.txt
+（LEDGER_GRACE_STATE_FILE 可覆寫）；未設定系統連結維持
+單機行為不設閘門；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。
