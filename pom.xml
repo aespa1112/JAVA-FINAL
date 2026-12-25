@@ -305,12 +305,23 @@
                                                 <exclude>com/ledger/util/DataSeeder*</exclude>
                                                 <exclude>fxml/**</exclude>
                                                 <exclude>css/**</exclude>
+                                                <!-- Batch BC：桌面版 shade 先執行並取代主
+                                                     artifact（含 JavaFX），本 execution 以
+                                                     黑名單 filter 取主 artifact，須明排除
+                                                     JavaFX 類別與原生庫，否則漏入本 jar
+                                                     （CI package job forbid 驗證攔截）。 -->
+                                                <exclude>javafx/**</exclude>
+                                                <exclude>com/sun/javafx/**</exclude>
+                                                <exclude>lib*.so</exclude>
+                                                <exclude>lib*.dylib</exclude>
+                                                <exclude>*.dll</exclude>
                                             </excludes>
                                         </filter>
                                     </filters>
                                     <artifactSet>
                                         <excludes>
                                             <exclude>org.openjfx:*</exclude>
+                                            <exclude>org.openjfx:*:*:*</exclude>
                                         </excludes>
                                     </artifactSet>
                                     <createDependencyReducedPom>false</createDependencyReducedPom>
