@@ -265,6 +265,15 @@ tools/windows-visual harness 種子伺服器登入遠端工作站／兩後台
 主畫面（含系統連結 Grace 顯示）截圖、表頭 JhengHei 命中診斷、
 範例傳票 PDF 以 Edge headless 截圖，artifact 上傳判讀，
 見 docs/windows-visual.md；
+BE 批（不升 schema，BA–BD 檢查報告修正）：shade-desktop 移至
+executions 最後根治 customer-server jar 漏入 JavaFX 內部套件
+（prism/glass/scenario/marlin，CI forbid 同步補強）；租戶明確
+DISABLED 改立即拒絕新登入（不享寬限，既有 session 不踢，
+僅系統伺服器不可達維持 7 天離線寬限，BA 批原政策 superseded）；
+PasswordHasher 迭代數條件精簡為 LEDGER_ENV=TEST 單條件
+（與 AuthService 實際等效條件一致，正式 210,000 不變）；
+upload-artifact 升 v7、run-*.sh 加執行權限、傳票 PDF 簽核列
+長帳號名截斷至欄寬；
 但本系統 **仍不構成** 可交付執業會計師或
 記帳士對外申報使用的完整合規產品。對外申報、報稅仍須經財政部官方平台
 與專業人員覆核。

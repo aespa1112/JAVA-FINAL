@@ -322,8 +322,10 @@ public class VoucherPdfExportService {
 
     private static void drawSignatureBlock(PdfDoc doc, PdfPage page, int x, int yTop, int w,
             String roleLabel, String name, String signedAt, VoucherSignatureView view) {
-        page.textCjk(x, yTop, 11,
-                roleLabel + "：" + (name == null || name.isBlank() ? "（未記錄）" : name));
+        // Batch BE：簽核列長帳號名截斷至欄寬，避免與下一欄重疊
+        page.textCjk(x, yTop, 11, clip(
+                roleLabel + "：" + (name == null || name.isBlank() ? "（未記錄）" : name),
+                11, w));
         int imgY = yTop - 52;
         boolean drawn = false;
         if (view != null && view.imageBytes() != null && view.imageBytes().length > 0) {

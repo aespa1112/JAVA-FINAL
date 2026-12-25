@@ -144,7 +144,7 @@ public class BatchBaTest {
     }
 
     @Test
-    @DisplayName("BA03: 租戶停用寬限自最後 ACTIVE 起算，恢復 ACTIVE 後 ONLINE 可登入")
+    @DisplayName("BA03/BE: 租戶明確停用立即拒絕新登入（不享寬限），恢復 ACTIVE 後 ONLINE")
     void ba03_disabledTenantGraceAndRecovery() throws Exception {
         KeyPair signingKeys = UpdateManager.generateSigningKeyPair();
         systemServer = new SystemServer(TlsSupport.serverContext(KEYSTORE, KS_PW), SYS_DB,
@@ -152,25 +152,36 @@ public class BatchBaTest {
         int systemPort = systemServer.start(0);
         setTenantStatus(systemPort, "DISABLED");
 
-        // 最後 ACTIVE 在 1 天前：停用但寬限內，登入允許
+        // Batch BE 政策變更（原 BA：停用享 7 天寬限）：明確 DISABLED
+        // 立即拒絕新登入，即使最後 ACTIVE 僅 1 天前；既有 session 不踢。
         writeGraceLastSuccess(NOW.minus(Duration.ofDays(1)));
-        server.configureSystemLink(new CustomerServer.SystemLinkConfig(
-                "::1", systemPort, "tenant-ba", "node-token-ba", "1.0.0",
-                fp -> fp.equals(fingerprint), GRACE_FILE));
-        CustomerServer.SystemLinkStatus status = server.refreshSystemLinkStatus();
-        assertEquals("DISABLED", status.tenantStatus());
-        assertEquals("GRACE", status.graceState());
-        // DISABLED 心跳不得刷新寬限起算點
-        assertEquals(NOW.minus(Duration.ofDays(1)).toString(),
-                Files.readString(GRACE_FILE).trim());
-        try (WorkstationClient checker = connect()) {
-            checker.login("ba_checker", "BaChecker123");
+        try (WorkstationClient existing = connect()) {
+            existing.login("ba_checker", "BaChecker123");
+            server.configureSystemLink(new CustomerServer.SystemLinkConfig(
+                    "::1", systemPort, "tenant-ba", "node-token-ba", "1.0.0",
+                    fp -> fp.equals(fingerprint), GRACE_FILE));
+            CustomerServer.SystemLinkStatus status = server.refreshSystemLinkStatus();
+            assertEquals("DISABLED", status.tenantStatus());
+            assertEquals("DISABLED", status.graceState());
+            // DISABLED 心跳不得刷新寬限起算點
+            assertEquals(NOW.minus(Duration.ofDays(1)).toString(),
+                    Files.readString(GRACE_FILE).trim());
+            Payload who = existing.request(Protocol.MSG_WHOAMI, Payload.create());
+            assertTrue("ba_checker".equalsIgnoreCase(who.getString(Protocol.F_USERNAME)));
+            try (WorkstationClient fresh = connect()) {
+                WorkstationClient.RemoteException ex = assertThrows(
+                        WorkstationClient.RemoteException.class,
+                        () -> fresh.login("ba_checker", "BaChecker123"));
+                assertEquals(Protocol.ERR_TENANT_GRACE_EXPIRED, ex.errorCode);
+                assertTrue(ex.getMessage().contains("停用"), ex.getMessage());
+                assertTrue(ex.getMessage().contains("既有連線不受影響"), ex.getMessage());
+            }
         }
 
-        // 最後 ACTIVE 逾 7 天：停用且逾寬限，拒絕新登入
+        // 最後 ACTIVE 逾 7 天：仍為 DISABLED（明確停用優先於寬限判斷）
         writeGraceLastSuccess(NOW.minus(Duration.ofDays(8)));
-        status = server.refreshSystemLinkStatus();
-        assertEquals("EXPIRED", status.graceState());
+        CustomerServer.SystemLinkStatus status = server.refreshSystemLinkStatus();
+        assertEquals("DISABLED", status.graceState());
         try (WorkstationClient fresh = connect()) {
             WorkstationClient.RemoteException ex = assertThrows(
                     WorkstationClient.RemoteException.class,
