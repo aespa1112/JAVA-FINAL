@@ -40,7 +40,7 @@ jobs:
             Add-Type -AssemblyName System.Drawing
             $names = [System.Drawing.FontFamily]::Families | ForEach-Object { $_.Name }
             $hit = $names | Where-Object { $_ -match 'JhengHei' }
-            "fontFamilies.jhenghei=$($hit -join ',')" | Tee-Object -Append $diag
+            "fontFamilies.jhenghei=$($hit -join ',')" | Tee-Object -Append $diag | Out-Null
             return [bool]$hit
           }
           if (-not (Test-JhengHei)) {
@@ -59,7 +59,7 @@ jobs:
         shell: pwsh
         run: |
           mvn -B -q compile org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath `
-            -Dmdep.outputFile=target/cp.txt -DincludeScope=runtime
+            "-Dmdep.outputFile=target/cp.txt" "-DincludeScope=runtime"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cp = Get-Content target/cp.txt -Raw
           New-Item -ItemType Directory -Force target/visual-classes | Out-Null
@@ -74,8 +74,8 @@ jobs:
           $cp = Get-Content target/cp.txt -Raw
           $fx = ($cp -split ';' | Where-Object { $_ -match 'javafx-(base|graphics|controls|fxml)-' }) -join ';'
           "javafxModulePath=$fx"
-          java -Dfile.encoding=UTF-8 -Dledger.test=true -Dprism.order=sw `
-            -Dshots.dir=windows-visual-out `
+          java "-Dfile.encoding=UTF-8" "-Dledger.test=true" "-Dprism.order=sw" `
+            "-Dshots.dir=windows-visual-out" `
             --module-path $fx --add-modules javafx.controls,javafx.fxml `
             -cp "target/visual-classes;target/classes;$cp" WindowsVisualHarness
           exit $LASTEXITCODE
